@@ -7,7 +7,6 @@ import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiVariableResource } from '@/mcp-server/resources/definitions/brapi-variable.resource.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindGermplasm } from '@/mcp-server/tools/definitions/brapi-find-germplasm.tool.js';
 import { brapiFindVariables } from '@/mcp-server/tools/definitions/brapi-find-variables.tool.js';
 import { brapiGetGermplasm } from '@/mcp-server/tools/definitions/brapi-get-germplasm.tool.js';
@@ -19,13 +18,14 @@ import {
 import { initOntologyResolver } from '@/services/ontology-resolver/index.js';
 import { readResourceError } from '../resources/_resource-factory.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  runWireContract,
 } from './_tool-test-helpers.js';
 
 describe('client error contracts', () => {
@@ -42,7 +42,7 @@ describe('client error contracts', () => {
         : jsonResponse(envelope({ data: [] }, { totalCount: 0 })),
     );
     const ctx = createMockContext({ errors: brapiGetGermplasm.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
     return ctx;
   }
@@ -55,7 +55,10 @@ describe('client error contracts', () => {
       brapiGetGermplasm.handler(brapiGetGermplasm.input.parse({ germplasmDbId: 'missing' }), ctx),
     ).rejects.toMatchObject({ data: { reason: 'germplasm_not_found' } });
     fetcher.mockImplementation(async () => jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
-    const result = await brapiRawGet.handler(brapiRawGet.input.parse({ path: '/germplasm' }), ctx);
+    const result = await brapiRawGet.handler(brapiRawGet.input.parse({ path: '/germplasm' }), {
+      ...createMockContext({ errors: brapiRawGet.errors }),
+      state: ctx.state,
+    });
     expect(result.result).toEqual({ data: [] });
     expect(brapiRawGet.format!(result)).toEqual(
       expect.arrayContaining([expect.objectContaining({ type: 'text' })]),
@@ -77,11 +80,12 @@ describe('client error contracts', () => {
       } satisfies typeof brapiRawGet;
       const result = await runToolContract(definition, { path: '/germplasm' });
       expect(result.isError).toBe(true);
-      const declared = definition.errors.find((e) => e.reason === reason);
+      const declared = definition.errors?.find((e) => e.reason === reason);
       expect(declared).toBeDefined();
+      expect.assert(declared);
       expect(JSON.stringify(result.structuredContent)).toContain(reason);
-      expect(JSON.stringify(result.structuredContent)).toContain(declared!.recovery);
-      expect(JSON.stringify(result.content)).toContain(declared!.recovery);
+      expect(JSON.stringify(result.structuredContent)).toContain(declared.recovery);
+      expect(JSON.stringify(result.content)).toContain(declared.recovery);
     });
   }
   for (const [server, service, methods, reason] of [
@@ -96,7 +100,8 @@ describe('client error contracts', () => {
           brapiFindGermplasm.handler(input, { ...contractCtx, state: ctx.state }),
       } satisfies typeof brapiFindGermplasm;
       const result = await runToolContract(definition, {});
-      const declared = definition.errors.find((e) => e.reason === reason)!;
+      const declared = definition.errors?.find((e) => e.reason === reason);
+      expect.assert(declared);
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.structuredContent)).toContain(reason);
       expect(JSON.stringify(result.structuredContent)).toContain(declared.recovery);
@@ -114,10 +119,12 @@ describe('client error contracts', () => {
       throw serviceUnavailable('HTTP 429', { status: 429 });
     });
     const limited = await readResourceError(resource, 'brapi://variable/v');
+    const declared = resource.errors?.find((e) => e.reason === 'upstream_rate_limited');
+    expect.assert(declared);
     expect(limited?.data).toMatchObject({
       reason: 'upstream_rate_limited',
       recovery: {
-        hint: resource.errors.find((e) => e.reason === 'upstream_rate_limited')!.recovery,
+        hint: declared.recovery,
       },
     });
     fetcher.mockImplementation(async () => {
@@ -143,15 +150,17 @@ describe('client error contracts', () => {
         handler: (input, contractCtx) =>
           brapiFindVariables.handler(input, { ...contractCtx, state: ctx.state }),
       } satisfies typeof brapiFindVariables;
-      const result = await runToolContract(definition, { studyDbIds: ['s1', 's2'] });
+      const result = await runWireContract(definition, { studyDbIds: ['s1', 's2'] });
       const structured = JSON.stringify(result.structuredContent);
       const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
       expect(fetcher).toHaveBeenCalledTimes(2);
       if (failedStudies.length === 2) {
         expect(result.isError).toBe(true);
-        const recovery = definition.errors.find(
+        const declared = definition.errors?.find(
           (error) => error.reason === 'upstream_rate_limited',
-        )!.recovery;
+        );
+        expect.assert(declared);
+        const { recovery } = declared;
         expect(structured).toContain('upstream_rate_limited');
         expect(structured).toContain(recovery);
         expect(text).toContain(recovery);

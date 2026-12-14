@@ -10,11 +10,11 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { forbidden, JsonRpcErrorCode, timeout, unauthorized } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindStudies } from '@/mcp-server/tools/definitions/brapi-find-studies.tool.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -22,6 +22,7 @@ import {
   pathnameOf,
   resetTestServices,
   stalledResponse,
+  warningsOf,
   withCallRemaining,
 } from './_tool-test-helpers.js';
 
@@ -64,8 +65,8 @@ async function connect(fetcher: MockFetcher, calls: TestCall[] = ['studies'], se
     }
     throw new Error(`Unexpected connect path: ${path}`);
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindStudies.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -180,7 +181,7 @@ describe('brapi_find_studies tool', () => {
       'Yam Breeding': 1,
     });
     expect(result.distributions.seasons).toEqual({ '2022': 2, '2021': 1 });
-    expect(getEnrichment(ctx).appliedFilters.commonCropNames).toEqual(['Cassava']);
+    expect(getEnrichment(ctx).appliedFilters).toHaveProperty('commonCropNames', ['Cassava']);
     // Inside both inline bounds: no truncation disclosure.
     for (const key of ['truncated', 'shown', 'cap', 'notice']) {
       expect(getEnrichment(ctx)).not.toHaveProperty(key);
@@ -227,8 +228,8 @@ describe('brapi_find_studies tool', () => {
       page: 0,
       pageSize: 10,
     });
-    expect(getEnrichment(ctx).appliedFilters.commonCropNames).toEqual(['Cassava']);
-    expect(getEnrichment(ctx).warnings.some((w) => w.includes('POST /search/studies'))).toBe(true);
+    expect(getEnrichment(ctx).appliedFilters).toHaveProperty('commonCropNames', ['Cassava']);
+    expect(warningsOf(ctx).some((w) => w.includes('POST /search/studies'))).toBe(true);
   });
 
   it('merges extraFilters with named params and warns on overrides', async () => {
@@ -276,7 +277,7 @@ describe('brapi_find_studies tool', () => {
     );
 
     expect(
-      getEnrichment(ctx).warnings.some(
+      warningsOf(ctx).some(
         (w) =>
           w.includes("Filter 'extraFilters.locationName'") &&
           w.includes('returned row(s) carried other values'),
@@ -298,7 +299,7 @@ describe('brapi_find_studies tool', () => {
     );
 
     expect(
-      getEnrichment(ctx).warnings.some(
+      warningsOf(ctx).some(
         (w) => w.includes('Could not verify these extraFilters keys') && w.includes('madeUpFilter'),
       ),
     ).toBe(true);
@@ -503,9 +504,9 @@ describe('brapi_find_studies tool', () => {
       seasonDbId: ['2022', '2023', '2024'],
       programDbId: '162',
     });
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /'seasonDbIds' downcast to 'seasonDbId'/.test(w)),
-    ).toBe(false);
+    expect(warningsOf(ctx).some((w) => /'seasonDbIds' downcast to 'seasonDbId'/.test(w))).toBe(
+      false,
+    );
   });
 
   it('warns when locations / programs / trials filter requested but no rows match', async () => {
@@ -545,15 +546,13 @@ describe('brapi_find_studies tool', () => {
       ctx,
     );
 
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /Filter 'locations' requested .*\["3"\]/.test(w)),
-    ).toBe(true);
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /Filter 'programs' requested .*\["99"\]/.test(w)),
-    ).toBe(true);
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /Filter 'trials' requested .*\["88"\]/.test(w)),
-    ).toBe(true);
+    expect(warningsOf(ctx).some((w) => /Filter 'locations' requested .*\["3"\]/.test(w))).toBe(
+      true,
+    );
+    expect(warningsOf(ctx).some((w) => /Filter 'programs' requested .*\["99"\]/.test(w))).toBe(
+      true,
+    );
+    expect(warningsOf(ctx).some((w) => /Filter 'trials' requested .*\["88"\]/.test(w))).toBe(true);
   });
 
   // Cassavabase returns null for many optional string fields rather than
@@ -1110,12 +1109,11 @@ describe('brapi_find_studies variables (#130)', () => {
     async (_label, failure) => {
       const ctx = await connect(fetcher, TEST_SERVER_CALLS, 'BrAPI Community Test Server');
       const requests = serveVariableStudies(testServerStudies(), TEST_SERVER_RECORDED);
-      const serve = fetcher.getMockImplementation() as
-        | ((url: string, ...rest: unknown[]) => Promise<Response>)
-        | undefined;
-      fetcher.mockImplementation(async (url: string, ...rest: unknown[]) => {
+      const serve = fetcher.getMockImplementation();
+      expect.assert(serve);
+      fetcher.mockImplementation(async (url, ...rest) => {
         if (!new URL(String(url)).searchParams.has('observationVariableDbId')) throw failure();
-        return serve?.(url, ...rest);
+        return serve(url, ...rest);
       });
 
       const { result, structured } = await callContract(ctx, { variables: ['variable1'] });

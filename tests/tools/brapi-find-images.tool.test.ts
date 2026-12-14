@@ -10,11 +10,11 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindImages } from '@/mcp-server/tools/definitions/brapi-find-images.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
+  firstText,
   initTestServices,
   jsonResponse,
   type MockFetcher,
@@ -53,8 +53,8 @@ async function connect(fetcher: MockFetcher, calls = ['images'], serverName = 'T
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindImages.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -202,7 +202,7 @@ describe('brapi_find_images tool', () => {
     const ctx = await connect(fetcher);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [imgRow()] }, { totalCount: 1 })));
     const result = await brapiFindImages.handler(brapiFindImages.input.parse({}), ctx);
-    const text = (brapiFindImages.format!(result)[0] as { text: string }).text;
+    const text = firstText(brapiFindImages.format?.(brapiFindImages.output.parse(result)));
     expect(text).toContain('img-1');
     expect(text).toContain('image/jpeg');
     expect(text).toContain('1024×768');

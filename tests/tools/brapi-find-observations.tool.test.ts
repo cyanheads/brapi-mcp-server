@@ -9,17 +9,17 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindObservations } from '@/mcp-server/tools/definitions/brapi-find-observations.tool.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  warningsOf,
 } from './_tool-test-helpers.js';
 
 function obsRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -54,7 +54,7 @@ async function connect(fetcher: MockFetcher, calls = ['observations'], serverNam
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiFindObservations.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -236,9 +236,7 @@ describe('brapi_find_observations tool', () => {
     expect(url.searchParams.has('studyDbIds')).toBe(false);
     expect(url.searchParams.has('germplasmDbIds')).toBe(false);
     expect(url.searchParams.has('observationVariableDbIds')).toBe(false);
-    expect(getEnrichment(ctx).warnings.some((w) => /dropped filter 'studyDbIds'/.test(w))).toBe(
-      true,
-    );
+    expect(warningsOf(ctx).some((w) => /dropped filter 'studyDbIds'/.test(w))).toBe(true);
   });
 
   // Issue 1 follow-up: when *all* agent-provided filters get dropped by the
@@ -308,9 +306,7 @@ describe('brapi_find_observations tool', () => {
     expect(url.searchParams.getAll('observationUnitDbId')).toEqual(['observation_unit1']);
     expect(url.searchParams.has('observationLevels')).toBe(false);
     expect(url.searchParams.has('observationLevel')).toBe(false);
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /dropped filter 'observationLevels'/.test(w)),
-    ).toBe(true);
+    expect(warningsOf(ctx).some((w) => /dropped filter 'observationLevels'/.test(w))).toBe(true);
   });
 
   // An unanchored query (no study / trial / observationUnit / observation) is
@@ -371,10 +367,10 @@ describe('brapi_find_observations tool', () => {
     expect(result.hasMore).toBe(true);
     expect(getEnrichment(ctx).returnedCount).toBe(0);
     expect(getEnrichment(ctx).totalCount).toBe(0);
-    expect(
-      getEnrichment(ctx).warnings.some((w) => /Observations preflight count probe stalled/.test(w)),
-    ).toBe(true);
-    expect(getEnrichment(ctx).warnings.join('\n')).toContain('brapi_germplasm_performance');
+    expect(warningsOf(ctx).some((w) => /Observations preflight count probe stalled/.test(w))).toBe(
+      true,
+    );
+    expect(warningsOf(ctx).join('\n')).toContain('brapi_germplasm_performance');
   });
 
   it('skips preflight when the query has a study scope', async () => {

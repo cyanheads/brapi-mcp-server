@@ -8,10 +8,9 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiRawSearch } from '@/mcp-server/tools/definitions/brapi-raw-search.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -30,7 +29,7 @@ async function connect(fetcher: MockFetcher, serverName = 'Test') {
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiRawSearch.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }

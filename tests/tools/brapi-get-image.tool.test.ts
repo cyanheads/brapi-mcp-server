@@ -9,10 +9,10 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiGetImage } from '@/mcp-server/tools/definitions/brapi-get-image.tool.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -52,7 +52,7 @@ async function connect(
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiGetImage.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -320,7 +320,7 @@ describe('brapi_get_image tool', () => {
     );
     expect(result.images.map((image) => image.imageDbId)).toEqual(['a', 'b', 'c', 'd', 'e']);
     expect(result).toMatchObject({ deferredImageDbIds: ['later2', 'later1'] });
-    const rendered = JSON.stringify(brapiGetImage.format?.(result));
+    const rendered = JSON.stringify(brapiGetImage.format?.(brapiGetImage.output.parse(result)));
     expect(rendered).toMatch(/later2.*later1/);
     expect(fetcher.mock.calls.every(([url]) => !String(url).includes('later'))).toBe(true);
   });
@@ -469,7 +469,7 @@ describe('brapi_get_image tool', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiGetImage.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
 
     fetcher.mockImplementation(async (url: string) => {
@@ -572,7 +572,8 @@ describe('brapi_get_image tool', () => {
       brapiGetImage.input.parse({ imageDbIds: ['img-1'] }),
       ctx,
     );
-    const blocks = brapiGetImage.format!(result);
+    const blocks = brapiGetImage.format?.(brapiGetImage.output.parse(result));
+    expect.assert(blocks);
     expect(blocks.some((b) => b.type === 'text')).toBe(true);
     expect(blocks.every((b) => b.type === 'text')).toBe(true);
   });

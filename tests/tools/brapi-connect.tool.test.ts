@@ -13,7 +13,7 @@ import { resetConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiServerInfo } from '@/mcp-server/tools/definitions/brapi-server-info.tool.js';
 import { type Fetcher, initBrapiClient, resetBrapiClient } from '@/services/brapi-client/index.js';
@@ -30,6 +30,7 @@ import { initServerRegistry, resetServerRegistry } from '@/services/server-regis
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -65,7 +66,7 @@ const realFetch = globalThis.fetch;
 
 /** Global fetch that rejects everything except the given local origin. */
 function unmockedGlobalFetch(allowOrigin?: string) {
-  return vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+  return vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     return allowOrigin && url.startsWith(allowOrigin)
       ? realFetch(input, init)
@@ -144,7 +145,7 @@ describe('brapi_connect tool', () => {
       throw new Error(`Unexpected URL: ${url}`);
     });
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const input = brapiConnect.input.parse({ baseUrl: BASE_URL });
 
     const result = await brapiConnect.handler(input, ctx);
@@ -201,7 +202,7 @@ describe('brapi_connect tool', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
 
     expect(result.dialect.id).toBe('cassavabase');
@@ -228,7 +229,7 @@ describe('brapi_connect tool', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
 
     expect(result.dialect.id).toBe('spec');
@@ -242,7 +243,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const input = brapiConnect.input.parse({
       baseUrl: BASE_URL,
       auth: { mode: 'bearer', token: 'tok-123' },
@@ -260,7 +261,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     await brapiConnect.handler(
       brapiConnect.input.parse({ baseUrl: BASE_URL, alias: 'cassava' }),
       ctx,
@@ -275,7 +276,7 @@ describe('brapi_connect tool', () => {
   });
 
   it('rejects invalid base URLs via ValidationError', async () => {
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     await expect(
       brapiConnect.handler(
         {
@@ -294,7 +295,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(brapiConnect.input.parse({}), ctx);
 
     expect(result.baseUrl).toBe('https://env-default.example.org/brapi/v2');
@@ -308,7 +309,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(brapiConnect.input.parse({ alias: 'cgiar' }), ctx);
 
     expect(result.baseUrl).toBe(BASE_URL);
@@ -326,7 +327,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(brapiConnect.input.parse({ alias: 'prod' }), ctx);
 
     expect(result.auth.mode).toBe('api_key');
@@ -343,7 +344,7 @@ describe('brapi_connect tool', () => {
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(
       brapiConnect.input.parse({
         alias: 'cassava',
@@ -364,7 +365,7 @@ describe('brapi_connect tool', () => {
     // Bun auto-loads .env, so explicitly clear any baseUrl env var that may
     // be present from the developer's local .env.
     vi.stubEnv('BRAPI_DEFAULT_BASE_URL', '');
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     await expect(brapiConnect.handler(brapiConnect.input.parse({}), ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       message: expect.stringMatching(/No baseUrl provided/),
@@ -487,9 +488,9 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
     routes['/commoncropnames'] = ok({ data: ['Wheat'] });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
 
-    const error = await brapiConnect
-      .handler(brapiConnect.input.parse({ baseUrl, alias: 'walled' }), ctx)
-      .catch((e: unknown) => e);
+    const error = await Promise.resolve(
+      brapiConnect.handler(brapiConnect.input.parse({ baseUrl, alias: 'walled' }), ctx),
+    ).catch((e: unknown) => e);
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.Unauthorized,
       data: { reason: 'upstream_unauthorized', status: 401 },
@@ -661,7 +662,7 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
       initBrapiClient(guarded);
       initCapabilityRegistry(guarded);
       initServerRegistry(guarded);
-      const ctx = createMockContext({ tenantId: 't1' });
+      const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
       const definition = {
         ...brapiConnect,
         handler: (parsed, contractCtx) =>
@@ -674,7 +675,7 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
         { context: { tenantId: 't1' } },
       );
 
-      const declared = brapiConnect.errors.find((e) => e.reason === 'private_address_blocked');
+      const declared = brapiConnect.errors?.find((e) => e.reason === 'private_address_blocked');
       expect(declared).toBeDefined();
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -740,10 +741,10 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
 
       // The surviving registration still works without another connect.
       const hitsBefore = hits.length;
-      const info = await brapiServerInfo.handler(
-        brapiServerInfo.input.parse({ alias: 'walled' }),
-        ctx,
-      );
+      const info = await brapiServerInfo.handler(brapiServerInfo.input.parse({ alias: 'walled' }), {
+        ...createMockContext({ tenantId: 't1', errors: brapiServerInfo.errors }),
+        state: ctx.state,
+      });
       expect(info.auth.mode).toBe('bearer');
       expect(info.capabilities.supported).toEqual(['studies']);
       expect(hits.slice(hitsBefore)).not.toContain('/serverinfo');
@@ -805,12 +806,12 @@ describe('brapi_connect env credential pairing', () => {
     vi.stubEnv('BRAPI_CASSAVA_PASSWORD', 'envpass');
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
 
-    const error = await brapiConnect
-      .handler(
+    const error = await Promise.resolve(
+      brapiConnect.handler(
         brapiConnect.input.parse({ alias: 'cassava', baseUrl: 'https://other.example/brapi/v2' }),
         ctx,
-      )
-      .catch((e: unknown) => e);
+      ),
+    ).catch((e: unknown) => e);
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.Forbidden,
       data: {
@@ -830,15 +831,15 @@ describe('brapi_connect env credential pairing', () => {
     vi.stubEnv('BRAPI_CASSAVA_PASSWORD', 'envpass');
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
 
-    const error = await brapiConnect
-      .handler(
+    const error = await Promise.resolve(
+      brapiConnect.handler(
         brapiConnect.input.parse({
           alias: 'cassava',
           baseUrl: 'https://someone:url-secret@other.example/brapi/v2',
         }),
         ctx,
-      )
-      .catch((e: unknown) => e);
+      ),
+    ).catch((e: unknown) => e);
     expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
     const { message, data } = error as { message: string; data?: unknown };
     expect(JSON.stringify({ message, data })).not.toContain('url-secret');
@@ -892,9 +893,9 @@ describe('brapi_connect env credential pairing', () => {
     vi.stubEnv('BRAPI_CGIAR_BEARER_TOKEN', 'orphan-tok');
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
 
-    const error = await brapiConnect
-      .handler(brapiConnect.input.parse({ alias: 'cgiar' }), ctx)
-      .catch((e: unknown) => e);
+    const error = await Promise.resolve(
+      brapiConnect.handler(brapiConnect.input.parse({ alias: 'cgiar' }), ctx),
+    ).catch((e: unknown) => e);
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.ConfigurationError,
       data: {
@@ -993,7 +994,9 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
   it('refuses caller credentials on session-less HTTP with no per-user auth', async () => {
     const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
 
-    const error = await brapiConnect.handler(bearerInput(), ctx).catch((e: unknown) => e);
+    const error = await Promise.resolve(brapiConnect.handler(bearerInput(), ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.Forbidden,
       data: { reason: 'auth_session_required', retryable: false },

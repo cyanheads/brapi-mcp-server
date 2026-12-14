@@ -15,7 +15,7 @@ import {
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { BrapiClient, type BrapiEnvelope, type Fetcher } from '@/services/brapi-client/index.js';
 import { breedbaseDialect, cassavabaseDialect } from '@/services/brapi-dialect/index.js';
 import type { BrapiDialect } from '@/services/brapi-dialect/types.js';
@@ -26,6 +26,7 @@ import type { Location, Program, Trial } from '@/services/reference-data-cache/t
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -541,7 +542,10 @@ describe('ReferenceDataCache foreign-key routes (#125)', () => {
   it('warns and returns nothing for an ID the list response omits (ignored filter)', async () => {
     // SGN /programs ignores the ID filter and answers its first page.
     fetcher.mockImplementation(async () =>
-      json(envelope({ data: [{ programDbId: '1288', programName: 'First' }] }, { totalCount: 31 })),
+      json({
+        metadata: { pagination: { totalCount: 31 } },
+        result: { data: [{ programDbId: '1288', programName: 'First' }] },
+      }),
     );
     const ctx = createMockContext({ tenantId: 'test-tenant' });
     const warnings: string[] = [];

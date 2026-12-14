@@ -56,7 +56,10 @@ export class FakeDataCanvas {
     if (opts.exportRoot !== undefined) this.exportRoot = opts.exportRoot;
   }
 
-  async acquire(maybeId: string | undefined, ctx: { tenantId?: string }): Promise<CanvasInstance> {
+  async acquire(
+    maybeId: string | undefined,
+    ctx: Pick<Context, 'tenantId'>,
+  ): Promise<CanvasInstance> {
     const tenantId = ctx.tenantId ?? 'default';
     if (maybeId !== undefined) {
       const existing = this.canvases.get(maybeId);
@@ -98,7 +101,7 @@ export class FakeDataCanvas {
     return this.canvases.delete(canvasId);
   }
 
-  countForTenant(ctx: { tenantId?: string }): number {
+  countForTenant(ctx: Pick<Context, 'tenantId'>): number {
     const tenantId = ctx.tenantId ?? 'default';
     let count = 0;
     for (const state of this.canvases.values()) if (state.tenantId === tenantId) count++;
@@ -203,6 +206,7 @@ function makeInstance(
       for (const [name, table] of state.tables) {
         if (opts?.tableName && opts.tableName !== name) continue;
         out.push({
+          kind: 'table',
           name,
           rowCount: table.rows.length,
           columns: table.columns.map((c) => ({ name: c, type: 'VARCHAR' })),

@@ -9,7 +9,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, type MockContextOptions } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindGermplasm } from '@/mcp-server/tools/definitions/brapi-find-germplasm.tool.js';
@@ -18,6 +18,7 @@ import { brapiRawGet } from '@/mcp-server/tools/definitions/brapi-raw-get.tool.j
 import { brapiRawSearch } from '@/mcp-server/tools/definitions/brapi-raw-search.tool.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -38,7 +39,7 @@ function rejectUnmocked(fetcher: MockFetcher): MockFetcher {
 beforeEach(() => {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       throw new Error(`Unmocked global fetch: ${String(input)}`);
     }),
   );
@@ -77,13 +78,16 @@ async function connectWithAuth(fetcher: MockFetcher) {
   vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
   vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', FAKE_BEARER_TOKEN);
 
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindGermplasm.errors });
+  await connectTestServer(ctx);
   rejectUnmocked(fetcher);
   return ctx;
 }
 
-async function connectBasic(fetcher: MockFetcher) {
+async function connectBasic<const E extends MockContextOptions['errors']>(
+  fetcher: MockFetcher,
+  errors: E,
+) {
   fetcher.mockImplementation(async (url: string) => {
     const path = pathnameOf(url);
     if (path.endsWith('/serverinfo')) {
@@ -100,32 +104,8 @@ async function connectBasic(fetcher: MockFetcher) {
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
-  rejectUnmocked(fetcher);
-  return ctx;
-}
-
-/** Connect with brapi_raw_get error contracts wired so ctx.fail is available. */
-async function connectForRawGet(fetcher: MockFetcher) {
-  fetcher.mockImplementation(async (url: string) => {
-    const path = pathnameOf(url);
-    if (path.endsWith('/serverinfo')) {
-      return jsonResponse(
-        envelope({
-          serverName: 'Test',
-          calls: [
-            { service: 'germplasm', methods: ['GET'], versions: ['2.1'] },
-            { service: 'studies', methods: ['GET'], versions: ['2.1'] },
-          ],
-        }),
-      );
-    }
-    if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
-    return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
-  });
-  const ctx = createMockContext({ tenantId: 't1', errors: brapiRawGet.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: errors });
+  await connectTestServer(ctx);
   rejectUnmocked(fetcher);
   return ctx;
 }
@@ -156,7 +136,7 @@ describe('credential non-disclosure', () => {
       if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(
       brapiConnect.input.parse({
         baseUrl: BASE_URL,
@@ -183,7 +163,7 @@ describe('credential non-disclosure', () => {
       if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     const result = await brapiConnect.handler(
       brapiConnect.input.parse({
         baseUrl: BASE_URL,
@@ -200,7 +180,7 @@ describe('credential non-disclosure', () => {
     vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
     vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', FAKE_BEARER_TOKEN);
 
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     fetcher.mockResolvedValue(
       jsonResponse(
         envelope({ data: [{ germplasmDbId: 'g1', germplasmName: 'TME419' }] }, { totalCount: 1 }),
@@ -242,7 +222,7 @@ describe('credential non-disclosure', () => {
   });
 
   it('brapi_connect error message does not include auth credentials on ValidationError', async () => {
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     vi.stubEnv('BRAPI_DEFAULT_BASE_URL', '');
 
     try {
@@ -261,7 +241,7 @@ describe('credential non-disclosure', () => {
   });
 
   it('brapi_connect error message does not leak password on auth misconfiguration', async () => {
-    const ctx = createMockContext({ tenantId: 't1' });
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
     // ftp:// is not a valid URL — the input schema should reject before
     // any auth resolution so the password never reaches an error message.
     try {
@@ -296,7 +276,7 @@ describe('path traversal and injection guards', () => {
     // The URL constructor normalises `/../etc/passwd` to `/brapi/etc/passwd` —
     // it stays on the registered host. The handler does not need to block `..`
     // segments because they cannot escape the base URL's origin.
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiRawGet.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
     const result = await brapiRawGet.handler(
       brapiRawGet.input.parse({ path: '/../etc/passwd' }),
@@ -307,7 +287,7 @@ describe('path traversal and injection guards', () => {
   });
 
   it('brapi_raw_get rejects a fully-qualified cross-origin URL', async () => {
-    const ctx = await connectForRawGet(fetcher);
+    const ctx = await connectBasic(fetcher, brapiRawGet.errors);
     await expect(
       brapiRawGet.handler(
         brapiRawGet.input.parse({ path: 'https://attacker.example.com/steal?key=secret' }),
@@ -347,7 +327,7 @@ describe('path traversal and injection guards', () => {
   });
 
   it('brapi_find_germplasm does not forward searchText/text in query params (no server-side injection)', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
     // text with SQL-like injection pattern — but since text is a client-side
@@ -374,7 +354,7 @@ describe('oversized input handling', () => {
   });
 
   it('brapi_find_germplasm accepts a very long germplasm name without crashing', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
     // 1024-char name — should process without throwing
     const longName = 'A'.repeat(1024);
@@ -384,7 +364,7 @@ describe('oversized input handling', () => {
   });
 
   it('brapi_find_studies accepts very long season strings without crashing', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindStudies.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
     const longSeason = '2022-'.repeat(100);
     await expect(
@@ -396,7 +376,7 @@ describe('oversized input handling', () => {
     // The tool itself doesn't cap param value length at the Zod layer — the
     // upstream HTTP fetch will fail. Verify the fetcher is called with the param
     // and the tool does not panic or corrupt other state.
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiRawGet.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
     const bigValue = 'x'.repeat(10_000);
     const result = await brapiRawGet.handler(
@@ -421,7 +401,7 @@ describe('unicode and encoding edge cases', () => {
   });
 
   it('brapi_find_germplasm returns rows with Unicode names without corruption', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     const rows = [
       {
         germplasmDbId: 'g-uni',
@@ -447,7 +427,7 @@ describe('unicode and encoding edge cases', () => {
   });
 
   it('brapi_raw_get encodes special characters in path segments correctly', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiRawGet.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
     // The tool normalizes path — non-ASCII chars in path segments must not crash.
     await brapiRawGet.handler(brapiRawGet.input.parse({ path: '/germplasm/accession-niño' }), ctx);
@@ -456,7 +436,7 @@ describe('unicode and encoding edge cases', () => {
   });
 
   it('brapi_find_germplasm text filter handles Unicode search terms', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     const rows = [
       { germplasmDbId: 'g1', germplasmName: 'TME419' },
       { germplasmDbId: 'g2', germplasmName: 'Variété niño' },
@@ -485,7 +465,7 @@ describe('empty result-set edge cases', () => {
   });
 
   it('brapi_find_germplasm with zero results returns empty distributions and hasMore=false', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
     const result = await brapiFindGermplasm.handler(brapiFindGermplasm.input.parse({}), ctx);
@@ -511,8 +491,8 @@ describe('empty result-set edge cases', () => {
       if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
-    const ctx = createMockContext({ tenantId: 't1' });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiFindStudies.errors });
+    await connectTestServer(ctx);
     rejectUnmocked(fetcher);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
@@ -526,7 +506,7 @@ describe('empty result-set edge cases', () => {
   });
 
   it('brapi_find_germplasm format() renders "No germplasm found" variant on empty results', async () => {
-    const ctx = await connectBasic(fetcher);
+    const ctx = await connectBasic(fetcher, brapiFindGermplasm.errors);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
     const result = await brapiFindGermplasm.handler(brapiFindGermplasm.input.parse({}), ctx);

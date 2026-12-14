@@ -11,7 +11,7 @@ import { brapiDescribeFilters } from '@/mcp-server/tools/definitions/brapi-descr
 
 describe('brapi_describe_filters tool', () => {
   it('returns the studies filter catalog with pagination filters included', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiDescribeFilters.errors });
     const result = await brapiDescribeFilters.handler(
       brapiDescribeFilters.input.parse({ endpoint: 'studies' }),
       ctx,
@@ -28,7 +28,7 @@ describe('brapi_describe_filters tool', () => {
   });
 
   it('lists observationVariableDbIds for studies on both surfaces', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiDescribeFilters.errors });
     const result = await brapiDescribeFilters.handler(
       brapiDescribeFilters.input.parse({ endpoint: 'studies' }),
       ctx,
@@ -42,7 +42,7 @@ describe('brapi_describe_filters tool', () => {
   });
 
   it('returns the germplasm catalog distinct from studies', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiDescribeFilters.errors });
     const result = await brapiDescribeFilters.handler(
       brapiDescribeFilters.input.parse({ endpoint: 'germplasm' }),
       ctx,
@@ -58,7 +58,7 @@ describe('brapi_describe_filters tool', () => {
   });
 
   it('format() renders a markdown table with every filter', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiDescribeFilters.errors });
     const result = await brapiDescribeFilters.handler(
       brapiDescribeFilters.input.parse({ endpoint: 'locations' }),
       ctx,

@@ -51,7 +51,10 @@ function obs(studyDbId: string): NormObs {
 }
 
 /** A fake pull result carrying one observation for the study. */
-const pulled = (studyDbId: string): StudyPull => ({ observations: [obs(studyDbId)] });
+const pulled = (studyDbId: string): StudyPull => ({
+  observations: [obs(studyDbId)],
+  rawRows: [{ ...obs(studyDbId) }],
+});
 
 /**
  * Build the shared args. `client` / `connection` / `dialect` / `profile` / `input`
@@ -164,7 +167,7 @@ describe('pullObservationsForStudies', () => {
       totalCount: 50,
     };
     const pull = async (a: PullStudyObservationsArgs): Promise<StudyPull | null> =>
-      a.studyDbId === 's1' ? { observations: [obs('s1')], truncation } : pulled(a.studyDbId);
+      a.studyDbId === 's1' ? { ...pulled('s1'), truncation } : pulled(a.studyDbId);
 
     const outcomes = await pullObservationsForStudies(baseArgs(['s0', 's1'], 4, false), pull);
 
@@ -214,7 +217,7 @@ function upstream(route: Route): URL[] {
   const requests: URL[] = [];
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const u = new URL(input instanceof Request ? input.url : String(input));
       if (u.hostname !== HOST) throw new Error(`Unmocked global fetch: ${u.toString()}`);
       requests.push(u);
@@ -379,7 +382,7 @@ describe('pullStudyObservations', () => {
         label: 'a loadLimit stop mid-page on a later page counts only the rows examined',
         total: 25,
         // The matches sit at rows 21–23 (third page); loadLimit 2 stops on the third.
-        targets: [21, 23],
+        targets: [21, 23] as const,
         loadLimit: 2,
         values: ['21', '22'],
         requests: 3,
@@ -485,7 +488,7 @@ describe('pullStudyObservations', () => {
     it('a page repeating the previous one stops the walk instead of counting its rows twice', async () => {
       const rows = Array.from({ length: 25 }, (_, i) => row(i));
       // An upstream that ignores `page`: every request returns the first page.
-      const requests = upstream((u) =>
+      const requests = upstream(() =>
         jsonResponse(envelope({ data: rows.slice(0, 10) }, { totalCount: 25 })),
       );
 

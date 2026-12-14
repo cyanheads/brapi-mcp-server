@@ -11,13 +11,13 @@ import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/erro
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiBuildPhenotypeMatrix } from '@/mcp-server/tools/definitions/brapi-build-phenotype-matrix.tool.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { UPSTREAM_TIMEOUT_HINT } from '@/services/brapi-client/index.js';
 import { registerDialect, specDialect } from '@/services/brapi-dialect/index.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
+  firstText,
   initTestServices,
   jsonResponse,
   type MockFetcher,
@@ -29,14 +29,12 @@ import {
 /**
  * Connect with observations + observationunits advertised. Pass
  * `advertiseObservationPaths: false` to advertise a server that exposes neither
- * (drives the `no_observation_path` fail-fast path); pass `errors` to wire the
- * typed `ctx.fail` so that path's thrown reason is assertable.
+ * (drives the `no_observation_path` fail-fast path).
  */
 async function connect(
   fetcher: MockFetcher,
   opts: {
     advertiseObservationPaths?: boolean;
-    errors?: typeof brapiBuildPhenotypeMatrix.errors;
   } = {},
 ) {
   const advertise = opts.advertiseObservationPaths ?? true;
@@ -58,10 +56,8 @@ async function connect(
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext(
-    opts.errors ? { tenantId: 't1', errors: opts.errors } : { tenantId: 't1' },
-  );
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiBuildPhenotypeMatrix.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -445,9 +441,9 @@ describe('brapi_build_phenotype_matrix tool', () => {
 
     const { result } = await build(ctx, heights([['g1', '10']]), { shape: 'wide' });
 
-    const formatted = brapiBuildPhenotypeMatrix.format(result);
-    expect(formatted[0]?.text).toMatch(/1 germplasm × 1 variables/);
-    expect(formatted[0]?.text).toMatch(/tableName/);
+    const formatted = firstText(brapiBuildPhenotypeMatrix.format?.(result));
+    expect(formatted).toMatch(/1 germplasm × 1 variables/);
+    expect(formatted).toMatch(/tableName/);
   });
 
   // -------------------------------------------------------------------------
@@ -517,7 +513,6 @@ describe('brapi_build_phenotype_matrix tool', () => {
   it('fail-fast: throws no_observation_path when the server exposes neither observations endpoint', async () => {
     const ctx = await connect(fetcher, {
       advertiseObservationPaths: false,
-      errors: brapiBuildPhenotypeMatrix.errors,
     });
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
@@ -624,7 +619,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       studies: [{ status: 'contributed', observationCount: 1427 }],
     });
     expect(result.observationCount).toBe(1427);
-    expect(brapiBuildPhenotypeMatrix.format(result)[0]?.text).toContain('1427 observations');
+    expect(firstText(brapiBuildPhenotypeMatrix.format?.(result))).toContain('1427 observations');
   });
 
   it('an upstream ignoring every filter: pages past the first page to the germplasm’s rows, keeping only the requested study’s', async () => {
@@ -662,7 +657,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
     );
     const enrichment = enrichmentSchema.parse(getEnrichment(ctx));
     expect(enrichment.truncated).toBeUndefined();
-    const text = brapiBuildPhenotypeMatrix.format(result)[0]?.text;
+    const text = firstText(brapiBuildPhenotypeMatrix.format?.(result));
     expect(text).toMatch(/1 germplasm × 3 variables/);
     expect(text).toMatch(/from other studies/);
   });
@@ -776,7 +771,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       expect(warning).toMatch(
         /requested \["u1"\] but 1 returned row\(s\) carried other values \(u2\)/,
       );
-      expect(brapiBuildPhenotypeMatrix.format(result)[0]?.text).toContain(
+      expect(firstText(brapiBuildPhenotypeMatrix.format?.(result))).toContain(
         'extraFilters.observationUnitDbIds',
       );
     });
@@ -849,9 +844,12 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
 
-    const err = await brapiBuildPhenotypeMatrix
-      .handler(brapiBuildPhenotypeMatrix.input.parse({ studies: ['s1', 's2'] }), ctx)
-      .catch((e: unknown) => e);
+    const err = await Promise.resolve(
+      brapiBuildPhenotypeMatrix.handler(
+        brapiBuildPhenotypeMatrix.input.parse({ studies: ['s1', 's2'] }),
+        ctx,
+      ),
+    ).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(McpError);
     expect((err as McpError).code).toBe(JsonRpcErrorCode.Timeout);
@@ -901,13 +899,11 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
         { context: { tenantId: 't1' } },
       );
 
-      const declared = brapiBuildPhenotypeMatrix.errors.find(
-        (e) => e.reason === 'dialect_all_filters_dropped',
-      );
+      const { errors } = brapiBuildPhenotypeMatrix;
+      expect.assert(errors);
+      const declared = errors.find((e) => e.reason === 'dialect_all_filters_dropped');
       expect(declared).toBeDefined();
-      expect(brapiBuildPhenotypeMatrix.errors.map((e) => e.reason)).not.toContain(
-        'all_filters_dropped',
-      );
+      expect(errors.map((e) => e.reason)).not.toContain('all_filters_dropped');
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
         error: {

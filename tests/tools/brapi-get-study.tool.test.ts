@@ -14,10 +14,9 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiGetStudy } from '@/mcp-server/tools/definitions/brapi-get-study.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -64,7 +63,7 @@ async function connect(
     throw new Error(`Unexpected connect path: ${path}`);
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiGetStudy.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }

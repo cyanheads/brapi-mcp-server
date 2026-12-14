@@ -10,10 +10,9 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindVariants } from '@/mcp-server/tools/definitions/brapi-find-variants.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -51,8 +50,8 @@ async function connect(fetcher: MockFetcher, calls = ['variants'], serverName = 
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindVariants.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }

@@ -11,7 +11,7 @@ import { brapiFiltersResource } from '@/mcp-server/resources/definitions/brapi-f
 
 describe('brapi://filters/{endpoint} resource', () => {
   it('returns the filter catalog for a known endpoint', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiFiltersResource.errors });
     const result = (await brapiFiltersResource.handler({ endpoint: 'studies' }, ctx)) as {
       endpoint: string;
       filterCount: number;
@@ -25,7 +25,7 @@ describe('brapi://filters/{endpoint} resource', () => {
   });
 
   it('throws when the endpoint is unknown', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: brapiFiltersResource.errors });
     await expect(
       brapiFiltersResource.handler({ endpoint: 'unknown-endpoint' }, ctx),
     ).rejects.toThrow();

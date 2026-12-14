@@ -9,11 +9,11 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiRawGet } from '@/mcp-server/tools/definitions/brapi-raw-get.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
+  firstText,
   initTestServices,
   jsonResponse,
   type MockFetcher,
@@ -36,7 +36,7 @@ async function connect(fetcher: MockFetcher) {
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiRawGet.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -171,7 +171,7 @@ describe('brapi_raw_get tool', () => {
     expect(parsed.suggestion).toContain('variantSetDbId');
     expect(parsed.suggestion).toContain('brapi_find_genotype_calls');
     expect(parsed.suggestion).toContain('brapi_export_genotype_matrix');
-    expect(brapiRawGet.format(result)[0]?.text).toContain('brapi_export_genotype_matrix');
+    expect(firstText(brapiRawGet.format?.(result))).toContain('brapi_export_genotype_matrix');
   });
 
   it('normalizes a path missing the leading slash', async () => {

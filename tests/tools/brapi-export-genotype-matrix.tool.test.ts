@@ -7,18 +7,18 @@
  * @module tests/tools/brapi-export-genotype-matrix.tool.test
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import type { Context, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiExportGenotypeMatrix } from '@/mcp-server/tools/definitions/brapi-export-genotype-matrix.tool.js';
 import { registerDialect } from '@/services/brapi-dialect/registry.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
+  firstText,
   initTestServices,
   jsonResponse,
   type MockFetcher,
@@ -80,8 +80,7 @@ function renderExport(
     ...(overrides.ped !== undefined ? { ped: overrides.ped } : {}),
     ...(overrides.map !== undefined ? { map: overrides.map } : {}),
   };
-  const parts = brapiExportGenotypeMatrix.format(result) as { text: string }[];
-  return parts[0]!.text;
+  return firstText(brapiExportGenotypeMatrix.format?.(result));
 }
 
 /** An advertised call: a bare service name is advertised for POST. */
@@ -106,7 +105,7 @@ async function connect(fetcher: MockFetcher, calls: AdvertisedCall[] = ['search/
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiExportGenotypeMatrix.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -444,7 +443,11 @@ describe('brapi_export_genotype_matrix tool', () => {
     registerDialect({
       id: 'test-matrix-disabled-calls',
       disabledSearchEndpoints: new Set(['calls']),
-      adaptGetFilters: (_endpoint, filters) => ({ filters: { ...filters }, warnings: [] }),
+      adaptGetFilters: (_endpoint, filters) => ({
+        filters: { ...filters },
+        warnings: [],
+        dropped: [],
+      }),
     });
     vi.stubEnv('BRAPI_DEFAULT_DIALECT', 'test-matrix-disabled-calls');
     const ctx = await connect(fetcher);
@@ -729,7 +732,7 @@ describe('brapi_export_genotype_matrix tool', () => {
       ctx,
     );
     expect(result.map).toBe('0\tv-0\t0\t1\n0\tv-1\t0\t501');
-    expect(JSON.stringify(brapiExportGenotypeMatrix.format(result))).toContain('501');
+    expect(JSON.stringify(brapiExportGenotypeMatrix.format?.(result))).toContain('501');
     expect(
       fetcher.mock.calls.filter(([url]) => pathnameOf(url).endsWith('/variants')),
     ).toHaveLength(2);
@@ -993,7 +996,7 @@ describe('brapi_export_genotype_matrix tool', () => {
       result.warnings.some((w) => w.includes("deployment's genotype-matrix column ceiling (2)")),
     ).toBe(true);
     expect(JSON.stringify(result.warnings)).not.toContain('BRAPI_');
-    expect(JSON.stringify(brapiExportGenotypeMatrix.format(result))).toContain(
+    expect(JSON.stringify(brapiExportGenotypeMatrix.format?.(result))).toContain(
       'column ceiling (2)',
     );
     // The single call-set row survives; only beyond-cap variant columns drop.
@@ -1298,7 +1301,10 @@ function callsSearchBody(fetcher: MockFetcher): Record<string, unknown> {
 }
 
 /** Run the export through the real tool contract against the connection on `ctx`. */
-async function runExport(ctx: Context, input: Record<string, unknown>) {
+async function runExport(
+  ctx: Context,
+  input: Omit<z.input<typeof brapiExportGenotypeMatrix.input>, 'variantSetDbId'>,
+) {
   const definition = {
     ...brapiExportGenotypeMatrix,
     handler: (parsed, contractCtx) =>

@@ -6,11 +6,10 @@ import { timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it } from 'vitest';
 import { brapiBuildPhenotypeMatrix as matrix } from '@/mcp-server/tools/definitions/brapi-build-phenotype-matrix.tool.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindObservations as find } from '@/mcp-server/tools/definitions/brapi-find-observations.tool.js';
 import { brapiGermplasmPerformance as performance } from '@/mcp-server/tools/definitions/brapi-germplasm-performance.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -38,7 +37,7 @@ async function setup(sgn = true) {
       );
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return { fetcher, ctx };
 }
@@ -65,12 +64,12 @@ it('finder includes zero-valued embedded measurements and renders inherited meta
       ),
     ),
   );
-  const run = await runToolContract(
+  const run = await runToolContract<typeof find>(
     { ...find, handler: (input, c) => find.handler(input, { ...c, state: ctx.state }) },
     { studies: ['s1'] },
   );
   expect(run.isError).not.toBe(true);
-  expect(run.structuredContent.results).toMatchObject([
+  expect(find.output.parse(run.structuredContent).results).toMatchObject([
     { observationDbId: 's1', value: '0', studyDbId: 's1', germplasmDbId: 'g1' },
   ]);
   expect(JSON.stringify(run.content)).toContain('studyDbId=s1');
@@ -107,7 +106,7 @@ it('finder preserves multi-value and field-level filters after flattening, with 
       ),
     ),
   );
-  const run = await runToolContract(
+  const run = await runToolContract<typeof find>(
     { ...find, handler: (input, c) => find.handler(input, { ...c, state: ctx.state }) },
     {
       studies: ['s1'],
@@ -126,17 +125,17 @@ it('finder preserves multi-value and field-level filters after flattening, with 
   );
   expect(run.isError).not.toBe(true);
   expect(
-    (run.structuredContent.results as { observationDbId: string }[]).map(
-      (row) => row.observationDbId,
-    ),
+    find.output.parse(run.structuredContent).results.map((row) => row.observationDbId),
   ).toEqual(['keep', 'keep2']);
-  expect(run.structuredContent.appliedFilters).toMatchObject({
-    clientSide: {
-      germplasmDbIds: ['g1', 'g2'],
-      observationVariableDbIds: ['v1', 'v2'],
-      observationDbIds: ['keep', 'keep2'],
+  expect(run.structuredContent).toMatchObject({
+    appliedFilters: {
+      clientSide: {
+        germplasmDbIds: ['g1', 'g2'],
+        observationVariableDbIds: ['v1', 'v2'],
+        observationDbIds: ['keep', 'keep2'],
+      },
+      upstreamRequests: [{ studyDbId: 's1', includeObservations: true, locationDbId: 'loc' }],
     },
-    upstreamRequests: [{ studyDbId: 's1', includeObservations: true, locationDbId: 'loc' }],
   });
   expect(JSON.stringify(run.content)).toContain('id=`keep2`');
 });
@@ -173,17 +172,15 @@ it.each([
       ),
     ),
   );
-  const run = await runToolContract(
+  const run = await runToolContract<typeof find>(
     { ...find, handler: (input, c) => find.handler(input, { ...c, state: ctx.state }) },
     { studies: ['s1'], ...bounds },
   );
   expect(run.isError).not.toBe(true);
   expect(
-    (run.structuredContent.results as { observationDbId: string }[]).map(
-      (row) => row.observationDbId,
-    ),
+    find.output.parse(run.structuredContent).results.map((row) => row.observationDbId),
   ).toEqual(expectedIds);
-  expect(run.structuredContent.totalCount).toBe(expectedIds.length);
+  expect(run.structuredContent).toHaveProperty('totalCount', expectedIds.length);
 });
 
 it('germplasm auto mode bypasses study discovery and preserves contributor fields', async () => {
@@ -209,7 +206,7 @@ it('germplasm auto mode bypasses study discovery and preserves contributor field
     }
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const run = await runToolContract(
+  const run = await runToolContract<typeof performance>(
     {
       ...performance,
       handler: (input, c) => performance.handler(input, { ...c, state: ctx.state }),
@@ -243,7 +240,7 @@ it('matrix retains requested studies and exposes failed versus empty coverage on
       study === 'good' ? [{ ...child('one'), studyDbId: 'good', germplasmDbId: 'g1' }] : [];
     return jsonResponse(envelope({ data }, { totalCount: data.length }));
   });
-  const run = await runToolContract(
+  const run = await runToolContract<typeof matrix>(
     { ...matrix, handler: (input, c) => matrix.handler(input, { ...c, state: ctx.state }) },
     { studies: ['good', 'bad', 'empty'], shape: 'long' },
   );
@@ -274,7 +271,7 @@ it('performance applies the per-study override during a complete germplasm unit 
         : [unit('s2', [child('second', '2')])];
     return jsonResponse(envelope({ data }, { totalCount: 2 }));
   });
-  const run = await runToolContract(
+  const run = await runToolContract<typeof performance>(
     {
       ...performance,
       handler: (input, c) => performance.handler(input, { ...c, state: ctx.state }),

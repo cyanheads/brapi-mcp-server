@@ -8,16 +8,16 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindGermplasm } from '@/mcp-server/tools/definitions/brapi-find-germplasm.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  warningsOf,
 } from './_tool-test-helpers.js';
 
 async function connect(fetcher: MockFetcher, serverName = 'Test') {
@@ -34,8 +34,8 @@ async function connect(fetcher: MockFetcher, serverName = 'Test') {
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindGermplasm.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -336,7 +336,7 @@ describe('brapi_find_germplasm tool', () => {
     expect(getEnrichment(ctx).warnings).toContain(
       "Free-text 'TMS30572' matched 0 of the first 10 row(s) scanned out of 842000 upstream; the remaining rows were not scanned. Narrow with server-side filters (crops, genus, species, collections) to bring the set under the 500-row scan ceiling. For an exact name, accession number, or DbId, use names, accessionNumbers, or germplasmDbIds.",
     );
-    expect(getEnrichment(ctx).warnings.join('\n')).not.toContain('unlikely to surface hits');
+    expect(warningsOf(ctx).join('\n')).not.toContain('unlikely to surface hits');
   });
 
   it('downcasts plural filters to singular on CassavaBase and renders appliedFilters under the user param names', async () => {

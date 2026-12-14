@@ -7,13 +7,18 @@
 import { describe, expect, it } from 'vitest';
 import { brapiMetaAnalysis } from '@/mcp-server/prompts/definitions/brapi-meta-analysis.prompt.js';
 
+const schema = brapiMetaAnalysis.args;
+if (!schema) throw new Error('Missing prompt argument schema');
+
 describe('brapi_meta_analysis prompt', () => {
-  it('parses comma-separated germplasm IDs and inlines them', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('parses comma-separated germplasm IDs and inlines them', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1, g-2 ,g-3',
       traitName: 'Plant height',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     expect(text).toContain('Plant height');
     expect(text).toContain('"g-1"');
     expect(text).toContain('"g-2"');
@@ -21,12 +26,14 @@ describe('brapi_meta_analysis prompt', () => {
     expect(text).toContain('3 germplasm');
   });
 
-  it('cites the curated tools the playbook expects', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('cites the curated tools the playbook expects', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1',
       traitName: 'Dry matter content',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     expect(text).toContain('brapi_find_variables');
     expect(text).toContain('brapi_find_observations');
     expect(text).toContain('brapi_get_study');
@@ -34,12 +41,14 @@ describe('brapi_meta_analysis prompt', () => {
     expect(text).toContain('brapi_walk_pedigree');
   });
 
-  it('tells agents to pivot to study-anchored observation calls after preflight stalls', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('tells agents to pivot to study-anchored observation calls after preflight stalls', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1',
       traitName: 'Dry matter content',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     expect(text).toContain('unanchored observation query stalled');
     expect(text).toContain('`brapi_germplasm_performance`');
     expect(text).toContain('contributing `studyDbIds`');
@@ -47,23 +56,27 @@ describe('brapi_meta_analysis prompt', () => {
     expect(text).toContain('germplasm');
   });
 
-  it('reads past the top-10 ontologyCandidates through textMatchRank', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('reads past the top-10 ontologyCandidates through textMatchRank', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1',
       traitName: 'Dry matter content',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     expect(text).toContain('the top 10 text matches by `textMatchRank`');
     expect(text).toContain('When `textMatchCount` is above 10');
     expect(text).toContain('WHERE textMatchRank IS NOT NULL ORDER BY textMatchRank');
   });
 
-  it('discovers candidate studies through brapi_find_studies variables before anchoring observations', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('discovers candidate studies through brapi_find_studies variables before anchoring observations', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1',
       traitName: 'Dry matter content',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     const studiesCall = text.indexOf('`brapi_find_studies` with `variables:');
     const observationsCall = text.indexOf('`brapi_find_observations` with `germplasm:');
     expect(studiesCall).toBeGreaterThan(-1);
@@ -71,18 +84,20 @@ describe('brapi_meta_analysis prompt', () => {
     expect(text).toContain('`studies: ["<studyDbId>"]` for each candidate study');
   });
 
-  it('threads the alias arg through every tool call snippet', () => {
-    const args = brapiMetaAnalysis.args.parse({
+  it('threads the alias arg through every tool call snippet', async () => {
+    const args = schema.parse({
       germplasmDbIds: 'g-1',
       traitName: 'Yield',
       alias: 'bti-sweetpotato',
     });
-    const text = (brapiMetaAnalysis.generate(args)[0]!.content as { text: string }).text;
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
     const aliasOccurrences = text.match(/alias: "bti-sweetpotato"/g) ?? [];
     expect(aliasOccurrences.length).toBeGreaterThanOrEqual(3);
   });
 
   it('rejects empty traitName at parse time', () => {
-    expect(() => brapiMetaAnalysis.args.parse({ germplasmDbIds: 'g-1', traitName: '' })).toThrow();
+    expect(() => schema.parse({ germplasmDbIds: 'g-1', traitName: '' })).toThrow();
   });
 });

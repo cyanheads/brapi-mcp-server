@@ -19,7 +19,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import {
   BrapiClient,
   type BrapiEnvelope,
@@ -36,7 +36,7 @@ const realFetch = globalThis.fetch;
 beforeEach(() => {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       throw new Error(`Unmocked global fetch: ${String(input)}`);
     }),
   );
@@ -47,6 +47,7 @@ afterEach(() => {
 });
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -487,7 +488,7 @@ describe('CapabilityRegistry', () => {
     it.each([
       ['the service is missing', { service: 'genomics' }],
       ['a requested method is not supported', { service: 'observations', method: 'POST' }],
-    ])('throws ValidationError when %s', async (_label, call) => {
+    ] as const)('throws ValidationError when %s', async (_label, call) => {
       const ctx = createMockContext({ tenantId: 'test-tenant' });
       await expect(registry.ensure(BASE_URL, call, ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
@@ -563,7 +564,7 @@ describe('CapabilityRegistry auth rejections over a real socket', () => {
     const localOrigin = new URL(origin).origin;
     vi.stubGlobal(
       'fetch',
-      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
         String(input instanceof Request ? input.url : input).startsWith(localOrigin)
           ? realFetch(input, init)
           : Promise.reject(new Error(`Unmocked global fetch: ${String(input)}`)),
@@ -638,13 +639,15 @@ describe('CapabilityRegistry auth rejections over a real socket', () => {
   it('says whether credentials were sent when naming the auth rejection', async () => {
     routes['/serverinfo'] = status(403);
     const ctx = createMockContext({ tenantId: 'test-tenant' });
-    const anonymous = await registry.profile(origin, ctx).catch((e: Error) => e);
+    const anonymous = await registry.profile(origin, ctx).catch((e: unknown) => e);
+    expect.assert(anonymous instanceof Error);
     expect(anonymous.message).toContain('refused anonymous access');
     expect(anonymous.message).not.toContain('supplied credentials');
 
     routes['/serverinfo'] = status(401);
     const auth = { headerName: 'Authorization', headerValue: 'Bearer stale' };
-    const rejected = await registry.profile(origin, ctx, { auth }).catch((e: Error) => e);
+    const rejected = await registry.profile(origin, ctx, { auth }).catch((e: unknown) => e);
+    expect.assert(rejected instanceof Error);
     expect(rejected.message).toContain('rejected the supplied credentials');
   });
 

@@ -8,12 +8,15 @@
  * @module tests/tools/_tool-test-helpers
  */
 
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { timeout } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
 import { resetServerConfig } from '@/config/server-config.js';
-import type { Fetcher } from '@/services/brapi-client/index.js';
+import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
+import type { BrapiPagination, Fetcher } from '@/services/brapi-client/index.js';
 import {
   CALL_DEADLINE_MS,
   initBrapiClient,
@@ -37,6 +40,9 @@ import { FakeDataCanvas } from '../services/_fake-canvas.js';
 
 export const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
+/** Send aliases and intentionally invalid arguments through validation before canonical input types apply. */
+export const runWireContract = runToolContract<Parameters<typeof runToolContract>[0]>;
+
 export const TEST_CONFIG: ServerConfig = {
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
@@ -58,7 +64,27 @@ export const TEST_CONFIG: ServerConfig = {
   canvasDropEnabled: false,
   canvasMaxRows: 10_000,
   canvasQueryTimeoutMs: 30_000,
+  sessionIsolation: true,
 };
+
+/** Register in the caller's state using the connect tool's own error contract. */
+export function connectTestServer(
+  ctx: Context,
+  input: z.input<typeof brapiConnect.input> = { baseUrl: BASE_URL },
+) {
+  const { fail, recoveryFor } = createMockContext({ errors: brapiConnect.errors });
+  return brapiConnect.handler(brapiConnect.input.parse(input), { ...ctx, fail, recoveryFor });
+}
+
+/** Narrow the untyped enrichment bag before inspecting individual warnings. */
+export function warningsOf(ctx: Context) {
+  return z.array(z.string()).parse(getEnrichment(ctx).warnings);
+}
+
+/** Assert a formatter emitted a leading text block before inspecting it. */
+export function firstText(blocks: readonly unknown[] | undefined): string {
+  return z.object({ type: z.literal('text'), text: z.string() }).parse(blocks?.[0]).text;
+}
 
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -67,23 +93,33 @@ export function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-export function envelope(result: unknown, pagination?: { totalCount: number }) {
+export function envelope<T>(result: T, pagination?: Partial<BrapiPagination>) {
   return {
     metadata: pagination ? { pagination } : {},
     result,
   };
 }
 
-export type MockFetcher = ReturnType<typeof vi.fn>;
+/** BrapiClient dispatches absolute URL strings with request options on every call. */
+type ScriptedFetch = (
+  url: string,
+  timeoutMs: number,
+  ctx: Context,
+  options: NonNullable<Parameters<Fetcher>[3]>,
+) => Promise<Response>;
+export type MockFetcher = ReturnType<typeof vi.fn<ScriptedFetch>>;
 
 export function initTestServices(config: ServerConfig = TEST_CONFIG): MockFetcher {
-  const fetcher = vi.fn() as MockFetcher;
+  const fetcher = vi.fn<ScriptedFetch>();
   // Seed BRAPI_PAGE_SIZE in the getServerConfig() singleton so spillToCanvas
   // uses the test-friendly small pageSize rather than the 1000-row production
   // default. Reset first so the lazy cache re-reads from the stubbed env.
   resetServerConfig();
   vi.stubEnv('BRAPI_PAGE_SIZE', String(config.pageSize));
-  initBrapiClient(config, fetcher as unknown as Fetcher);
+  initBrapiClient(config, (url, timeoutMs, ctx, options) => {
+    if (!options) throw new Error('Missing BrAPI request options');
+    return fetcher(String(url), timeoutMs, ctx, options);
+  });
   initCapabilityRegistry(config);
   initBrapiDialectRegistry();
   initReferenceDataCache(config);

@@ -11,7 +11,7 @@ import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/err
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { marked } from 'marked';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiServerInfo } from '@/mcp-server/tools/definitions/brapi-server-info.tool.js';
 import { type Fetcher, initBrapiClient, resetBrapiClient } from '@/services/brapi-client/index.js';
@@ -25,6 +25,7 @@ import {
 } from '@/services/capability-registry/index.js';
 import { initServerRegistry, resetServerRegistry } from '@/services/server-registry/index.js';
 import {
+  connectTestServer,
   initTestServices,
   type MockFetcher,
   envelope as pagedEnvelope,
@@ -36,6 +37,7 @@ import {
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -75,7 +77,7 @@ describe('brapi_server_info tool', () => {
     });
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: Parameters<typeof fetch>[0]) => {
         throw new Error(`Unmocked global fetch: ${String(input)}`);
       }),
     );
@@ -95,7 +97,7 @@ describe('brapi_server_info tool', () => {
 
   it('returns the orientation envelope for the default connection', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiServerInfo.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
 
     const result = await brapiServerInfo.handler(brapiServerInfo.input.parse({}), ctx);
     expect(result.alias).toBe('default');
@@ -104,7 +106,7 @@ describe('brapi_server_info tool', () => {
 
   it('honors forceRefresh by re-fetching the capability profile', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiServerInfo.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     const callsAfterConnect = fetcher.mock.calls.length;
 
     // Non-refreshed follow-up should reuse the cached profile — no new /serverinfo hit.
@@ -140,10 +142,7 @@ describe('brapi_server_info tool', () => {
       return jsonResponse(envelope({ data: [] }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiServerInfo.errors });
-    const connected = await brapiConnect.handler(
-      brapiConnect.input.parse({ baseUrl: BASE_URL, alias: 'mine' }),
-      ctx,
-    );
+    const connected = await connectTestServer(ctx, { baseUrl: BASE_URL, alias: 'mine' });
     const info = await brapiServerInfo.handler(brapiServerInfo.input.parse({ alias: 'mine' }), ctx);
 
     expect(connected.nextToolSuggestions.map((s) => s.toolName)).toEqual([
@@ -192,7 +191,7 @@ describe('brapi_server_info on a fresh session (#59)', () => {
       if (pathname.endsWith('/commoncropnames')) return statusResponse(pagedEnvelope({ data: [] }));
       return statusResponse(pagedEnvelope({ data: [] }, { totalCount: 0 }));
     });
-    tokenFetch = vi.fn(async (input: RequestInfo | URL) => {
+    tokenFetch = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       throw new Error(`Unmocked global fetch: ${String(input)}`);
     });
     vi.stubGlobal('fetch', tokenFetch);
@@ -259,7 +258,7 @@ describe('brapi_server_info on a fresh session (#59)', () => {
         vi.stubEnv('BRAPI_OPS_BASE_URL', BASE_URL);
         vi.stubEnv('BRAPI_OPS_USERNAME', 'envuser');
         vi.stubEnv('BRAPI_OPS_PASSWORD', 'envpass');
-        tokenFetch.mockImplementation(async (input: RequestInfo | URL) => {
+        tokenFetch.mockImplementation(async (input: Parameters<typeof fetch>[0]) => {
           const url = new URL(String(input instanceof Request ? input.url : input));
           if (url.hostname !== host) throw new Error(`Unmocked global fetch: ${url.href}`);
           return statusResponse({ error: 'boom' }, 500);

@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { initBrapiClient, resetBrapiClient } from '@/services/brapi-client/index.js';
 import {
   initBrapiDialectRegistry,
@@ -29,6 +29,7 @@ const BASE_URL = 'https://brapi.example.org/brapi/v2';
 const CACHE_KEY = `brapi/capability/${createHash('sha256').update(BASE_URL).digest('hex')}`;
 
 const TEST_CONFIG: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 10,

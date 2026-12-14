@@ -9,10 +9,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiStudyResource } from '@/mcp-server/resources/definitions/brapi-study.resource.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiGetStudy } from '@/mcp-server/tools/definitions/brapi-get-study.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -36,7 +35,7 @@ async function connect(fetcher: MockFetcher) {
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiStudyResource.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -93,7 +92,7 @@ describe('brapi://study/{studyDbId} resource', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiStudyResource.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
 
     fetcher.mockImplementation(async (url: string) => {
@@ -141,7 +140,7 @@ describe('brapi://study/{studyDbId} resource', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiStudyResource.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
     fetcher.mockImplementation(async (url: string) => {
       const path = pathnameOf(url);

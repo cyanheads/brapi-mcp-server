@@ -10,16 +10,16 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindLocations } from '@/mcp-server/tools/definitions/brapi-find-locations.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  warningsOf,
 } from './_tool-test-helpers.js';
 
 function locRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -48,8 +48,8 @@ async function connect(fetcher: MockFetcher, calls = ['locations'], serverName =
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindLocations.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -264,7 +264,7 @@ describe('brapi_find_locations tool', () => {
         // The singular spelling (locationDbIds → locationDbId) is never sent.
         expect(url.searchParams.has(param.slice(0, -1))).toBe(false);
       }
-      const warnings = getEnrichment(ctx).warnings.join('\n');
+      const warnings = warningsOf(ctx).join('\n');
       expect(warnings).not.toContain('downcast');
       expect(warnings).not.toContain('may not honor this filter');
       expect(getEnrichment(ctx).returnedCount).toBe(rows.length);
@@ -292,8 +292,8 @@ describe('brapi_find_locations tool', () => {
       ctx,
     );
 
-    expect(getEnrichment(ctx).warnings.join('\n')).toContain('carried other values');
-    expect(getEnrichment(ctx).warnings.join('\n')).toContain('USA');
+    expect(warningsOf(ctx).join('\n')).toContain('carried other values');
+    expect(warningsOf(ctx).join('\n')).toContain('USA');
   });
 
   it('tolerates null values on optional fields and skips coords in format() (Cassavabase shape)', async () => {
@@ -520,7 +520,7 @@ describe('brapi_find_locations tool', () => {
 
       expect(result.coordinateAxisOrder).toBe('spec');
       expect(getEnrichment(ctx).returnedCount).toBe(returned);
-      const warnings = getEnrichment(ctx).warnings.join('\n');
+      const warnings = warningsOf(ctx).join('\n');
       expect(warnings).not.toContain('[lat, lon, alt]');
       expect(warnings.includes('Check or broaden the latitude/longitude bounds')).toBe(
         returned === 0,
@@ -671,7 +671,7 @@ describe('brapi_find_locations tool', () => {
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
     expect(url.searchParams.getAll('countryCodes').sort()).toEqual(codes);
-    const warnings = getEnrichment(ctx).warnings.join('\n');
+    const warnings = warningsOf(ctx).join('\n');
     for (const fragment of fragments) expect(warnings).toContain(fragment);
   });
 });

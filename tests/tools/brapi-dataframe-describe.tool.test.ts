@@ -155,17 +155,15 @@ describe('brapi_dataframe_describe', () => {
     }
 
     /** Contexts for one `default` tenant sharing a state store, as production storage does. */
-    function tenantContexts(...sessionIds: Array<string | undefined>) {
-      const [first, ...rest] = sessionIds.map((sessionId) =>
+    function tenantContexts(firstId: string | undefined, secondId: string | undefined) {
+      const context = (sessionId: string | undefined) =>
         createMockContext({
           tenantId: 'default',
           errors: brapiDataframeDescribe.errors,
           ...(sessionId !== undefined && { sessionId }),
-        }),
-      );
-      if (!first) throw new Error('at least one context');
-      for (const ctx of rest) (ctx as { state: typeof first.state }).state = first.state;
-      return [first, ...rest];
+        });
+      const first = context(firstId);
+      return [first, { ...context(secondId), state: first.state }] as const;
     }
 
     async function register(bridge: ReturnType<typeof initCanvasBridge>, ctx: Context) {
@@ -177,17 +175,14 @@ describe('brapi_dataframe_describe', () => {
       });
     }
 
-    function listAll(ctx: Context) {
-      return brapiDataframeDescribe.handler(
-        brapiDataframeDescribe.input.parse({}),
-        ctx as Parameters<typeof brapiDataframeDescribe.handler>[1],
-      );
+    function listAll(ctx: Parameters<typeof brapiDataframeDescribe.handler>[1]) {
+      return brapiDataframeDescribe.handler(brapiDataframeDescribe.input.parse({}), ctx);
     }
 
     it('lists only each session’s own dataframes', async () => {
       const bridge = initCanvasBridge(new FakeDataCanvas() as unknown as DataCanvas, isolated);
       sharedTenantHttp();
-      const [ctxA, ctxB] = tenantContexts('sess-A', 'sess-B') as [Context, Context];
+      const [ctxA, ctxB] = tenantContexts('sess-A', 'sess-B');
       const fromA = await register(bridge, ctxA);
       const fromB = await register(bridge, ctxB);
       expect((await listAll(ctxA)).tables.map((t) => t.name)).toEqual([fromA.tableName]);
@@ -202,7 +197,7 @@ describe('brapi_dataframe_describe', () => {
     ])('refuses list-all for %s', async (_label, config, sessionId) => {
       const bridge = initCanvasBridge(new FakeDataCanvas() as unknown as DataCanvas, config);
       sharedTenantHttp();
-      const [caller, other] = tenantContexts(sessionId, sessionId) as [Context, Context];
+      const [caller, other] = tenantContexts(sessionId, sessionId);
       await register(bridge, other);
       await expect(listAll(caller)).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,

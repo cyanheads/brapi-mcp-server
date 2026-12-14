@@ -18,12 +18,11 @@ import {
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindVariables } from '@/mcp-server/tools/definitions/brapi-find-variables.tool.js';
 import { getCanvasBridge, initCanvasBridge } from '@/services/canvas-bridge/index.js';
 import { initOntologyResolver } from '@/services/ontology-resolver/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -31,6 +30,7 @@ import {
   pathnameOf,
   resetTestServices,
   TEST_CONFIG,
+  warningsOf,
   withCallRemaining,
 } from './_tool-test-helpers.js';
 
@@ -70,8 +70,8 @@ async function connect(
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiFindVariables.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -349,7 +349,7 @@ describe('brapi_find_variables tool', () => {
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [varRow()] }, { totalCount: 1 })));
 
     await brapiFindVariables.handler(brapiFindVariables.input.parse({ text: 'dry matter' }), ctx);
-    expect(getEnrichment(ctx).warnings.join('\n')).toContain('does not expose /ontologies');
+    expect(warningsOf(ctx).join('\n')).toContain('does not expose /ontologies');
   });
 
   it('paginates distinct studies under one page budget and stages the union once', async () => {
@@ -638,26 +638,20 @@ describe('brapi_find_variables tool', () => {
       if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
-    const ctx = createMockContext({ tenantId: 't1' });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    const ctx = createMockContext({ tenantId: 't1', errors: brapiFindVariables.errors });
+    await connectTestServer(ctx);
     fetcher.mockReset();
 
     let searchCalledWith: Record<string, unknown> | undefined;
-    fetcher.mockImplementation(
-      async (
-        url: string,
-        _timeoutMs: number,
-        _ctx: unknown,
-        init?: { method?: string; body?: string },
-      ) => {
-        const path = pathnameOf(url);
-        if (path.endsWith('/search/variables') && init?.method === 'POST') {
-          searchCalledWith = JSON.parse(init.body ?? '{}');
-          return jsonResponse(envelope({ data: [varRow()] }, { totalCount: 1 }));
-        }
-        return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
-      },
-    );
+    fetcher.mockImplementation(async (url, _timeoutMs, _ctx, init) => {
+      const path = pathnameOf(url);
+      if (path.endsWith('/search/variables') && init?.method === 'POST') {
+        expect.assert(typeof init.body === 'string');
+        searchCalledWith = JSON.parse(init.body);
+        return jsonResponse(envelope({ data: [varRow()] }, { totalCount: 1 }));
+      }
+      return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
+    });
 
     await brapiFindVariables.handler(
       brapiFindVariables.input.parse({
@@ -669,7 +663,7 @@ describe('brapi_find_variables tool', () => {
     expect(searchCalledWith).toBeDefined();
     // The full multi-value array must reach the search body — not be downcast.
     expect(searchCalledWith?.observationVariableDbIds).toEqual(['var-1', 'var-2', 'var-3']);
-    expect(getEnrichment(ctx).warnings.join('\n')).toContain('escalated to POST /search/variables');
+    expect(warningsOf(ctx).join('\n')).toContain('escalated to POST /search/variables');
     expect(getEnrichment(ctx).returnedCount).toBe(1);
   });
 

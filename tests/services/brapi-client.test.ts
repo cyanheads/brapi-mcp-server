@@ -16,7 +16,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import {
   BrapiClient,
   CALL_DEADLINE_MS,
@@ -30,6 +30,7 @@ const BASE_URL = 'https://brapi.example.org/brapi/v2';
 const realFetch = globalThis.fetch;
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -80,7 +81,7 @@ describe('BrapiClient', () => {
     client = new BrapiClient(baseConfig, fetcher);
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: Parameters<typeof fetch>[0]) => {
         throw new Error(`Unmocked global fetch: ${String(input)}`);
       }),
     );
@@ -166,7 +167,7 @@ describe('BrapiClient', () => {
       // Only the local stub is reachable; anything else still rejects.
       vi.stubGlobal(
         'fetch',
-        vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
           String(input instanceof Request ? input.url : input).startsWith(origin)
             ? realFetch(input, init)
             : Promise.reject(new Error(`Unmocked global fetch: ${String(input)}`)),
@@ -1037,7 +1038,7 @@ describe('BrapiClient', () => {
         origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
         vi.stubGlobal(
           'fetch',
-          vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+          vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
             String(input instanceof Request ? input.url : input).startsWith(origin)
               ? realFetch(input, init)
               : Promise.reject(new Error(`Unmocked global fetch: ${String(input)}`)),

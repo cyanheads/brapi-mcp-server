@@ -9,9 +9,9 @@ import { JsonRpcErrorCode, serviceUnavailable, unauthorized } from '@cyanheads/m
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiCallsResource } from '@/mcp-server/resources/definitions/brapi-calls.resource.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -38,8 +38,8 @@ async function connect(fetcher: MockFetcher) {
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: ['Yam'] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiCallsResource.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }

@@ -9,9 +9,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiServerInfoResource } from '@/mcp-server/resources/definitions/brapi-server-info.resource.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -35,11 +35,8 @@ async function connect(fetcher: MockFetcher) {
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: ['Cassava'] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  const connected = await brapiConnect.handler(
-    brapiConnect.input.parse({ baseUrl: BASE_URL }),
-    ctx,
-  );
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiServerInfoResource.errors });
+  const connected = await connectTestServer(ctx);
   rejectUnmocked(fetcher);
   return { ctx, connected };
 }
@@ -59,7 +56,7 @@ describe('brapi://server/info resource', () => {
     rejectUnmocked(fetcher);
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: Parameters<typeof fetch>[0]) => {
         throw new Error(`Unmocked global fetch: ${String(input)}`);
       }),
     );

@@ -13,15 +13,16 @@ import {
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFederatedFind } from '@/mcp-server/tools/definitions/brapi-federated-find.tool.js';
 import { getCanvasBridge, initCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
   type MockFetcher,
   resetTestServices,
+  runWireContract,
   TEST_CONFIG,
 } from './_tool-test-helpers.js';
 
@@ -61,13 +62,10 @@ describe('brapi_federated_find', () => {
     );
     const ctx = createMockContext({ tenantId: 'federation' });
     for (const alias of aliases) {
-      await brapiConnect.handler(
-        brapiConnect.input.parse({
-          alias,
-          baseUrl: `https://${alias}.example.org/brapi/v2`,
-        }),
-        ctx,
-      );
+      await connectTestServer(ctx, {
+        alias,
+        baseUrl: `https://${alias}.example.org/brapi/v2`,
+      });
     }
     fetcher.mockReset();
     return ctx;
@@ -83,7 +81,7 @@ describe('brapi_federated_find', () => {
       handler: (parsed, contractCtx) =>
         brapiFederatedFind.handler(parsed, { ...contractCtx, state: ctx.state }),
     } satisfies typeof brapiFederatedFind;
-    return runToolContract(definition, input, {
+    return runWireContract(definition, input, {
       context: { tenantId: 'federation', ...overrides },
     });
   }
@@ -282,7 +280,7 @@ describe('brapi_federated_find', () => {
     const controller = new AbortController();
     fetcher.mockImplementation(async () => {
       controller.abort();
-      controller.signal.throwIfAborted();
+      throw controller.signal.reason;
     });
     const result = await call(
       ctx,
@@ -380,10 +378,7 @@ describe('brapi_federated_find studies variables (#130)', () => {
     );
     const ctx = createMockContext({ tenantId: 'federation' });
     for (const alias of ['east', 'west']) {
-      await brapiConnect.handler(
-        brapiConnect.input.parse({ alias, baseUrl: `https://${alias}.example.org/brapi/v2` }),
-        ctx,
-      );
+      await connectTestServer(ctx, { alias, baseUrl: `https://${alias}.example.org/brapi/v2` });
     }
     fetcher.mockReset();
     // `east` honors the variable filter; `west` answers every request with all three studies.
@@ -400,7 +395,7 @@ describe('brapi_federated_find studies variables (#130)', () => {
       handler: (parsed, contractCtx) =>
         brapiFederatedFind.handler(parsed, { ...contractCtx, state: ctx.state }),
     } satisfies typeof brapiFederatedFind;
-    return runToolContract(definition, input, { context: { tenantId: 'federation' } });
+    return runWireContract(definition, input, { context: { tenantId: 'federation' } });
   }
 
   it('sends variables to every source and carries each count control into coverage', async () => {
@@ -466,13 +461,10 @@ describe('brapi_federated_find partial GET union coverage (#123)', () => {
       ),
     );
     const ctx = createMockContext({ tenantId: 'federation' });
-    await brapiConnect.handler(
-      brapiConnect.input.parse({
-        alias: 'cassava',
-        baseUrl: 'https://cassava.example.org/brapi/v2',
-      }),
-      ctx,
-    );
+    await connectTestServer(ctx, {
+      alias: 'cassava',
+      baseUrl: 'https://cassava.example.org/brapi/v2',
+    });
     fetcher.mockReset();
     // S1 carries seasons 2022 and 2023; the 2024 combination answers 503.
     fetcher.mockImplementation(async (url: string) => {

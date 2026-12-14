@@ -257,6 +257,11 @@ describe('entry-point composition', () => {
     ];
   }
 
+  function disabledMetadata(tool: object | undefined): unknown {
+    expect.assert(tool);
+    return DISABLED_KEY in tool ? tool[DISABLED_KEY] : undefined;
+  }
+
   const baseOpts = {
     enableWrites: false,
     canvasDropEnabled: false,
@@ -268,7 +273,7 @@ describe('entry-point composition', () => {
     const tools = composeRegisteredTools({ ...baseOpts, canvasDropEnabled: true });
     const submit = tools.find((t) => t.name === 'brapi_submit_observations');
     expect(submit).toBeDefined();
-    expect((submit as Record<string, unknown>)[DISABLED_KEY]).toEqual(writesDisabled);
+    expect(disabledMetadata(submit)).toEqual(writesDisabled);
   });
 
   it('leaves brapi_submit_observations unwrapped when enableWrites is true', () => {
@@ -279,40 +284,40 @@ describe('entry-point composition', () => {
     });
     const submit = tools.find((t) => t.name === 'brapi_submit_observations');
     expect(submit).toBeDefined();
-    expect((submit as Record<string, unknown>)[DISABLED_KEY]).toBeUndefined();
+    expect(disabledMetadata(submit)).toBeUndefined();
   });
 
   it('marks brapi_dataframe_drop as disabled when canvasDropEnabled is false', () => {
     const tools = composeRegisteredTools(baseOpts);
     const drop = tools.find((t) => t.name === 'brapi_dataframe_drop');
     expect(drop).toBeDefined();
-    expect((drop as Record<string, unknown>)[DISABLED_KEY]).toEqual(dropDisabled);
+    expect(disabledMetadata(drop)).toEqual(dropDisabled);
   });
 
   it('leaves brapi_dataframe_drop unwrapped when canvasDropEnabled is true', () => {
     const tools = composeRegisteredTools({ ...baseOpts, canvasDropEnabled: true });
     const drop = tools.find((t) => t.name === 'brapi_dataframe_drop');
     expect(drop).toBeDefined();
-    expect((drop as Record<string, unknown>)[DISABLED_KEY]).toBeUndefined();
+    expect(disabledMetadata(drop)).toBeUndefined();
   });
 
   it('leaves brapi_dataframe_export unwrapped under stdio + export-dir-set', () => {
     const tools = composeRegisteredTools(baseOpts);
     const exp = tools.find((t) => t.name === 'brapi_dataframe_export');
     expect(exp).toBeDefined();
-    expect((exp as Record<string, unknown>)[DISABLED_KEY]).toBeUndefined();
+    expect(disabledMetadata(exp)).toBeUndefined();
   });
 
   it('marks brapi_dataframe_export as transport-disabled under HTTP', () => {
     const tools = composeRegisteredTools({ ...baseOpts, transportMode: 'http' });
     const exp = tools.find((t) => t.name === 'brapi_dataframe_export');
-    expect((exp as Record<string, unknown>)[DISABLED_KEY]).toEqual(exportTransportDisabled);
+    expect(disabledMetadata(exp)).toEqual(exportTransportDisabled);
   });
 
   it('marks brapi_dataframe_export as dir-disabled when exportDir is unset under stdio', () => {
     const tools = composeRegisteredTools({ ...baseOpts, exportDirSet: false });
     const exp = tools.find((t) => t.name === 'brapi_dataframe_export');
-    expect((exp as Record<string, unknown>)[DISABLED_KEY]).toEqual(exportDirDisabled);
+    expect(disabledMetadata(exp)).toEqual(exportDirDisabled);
   });
 
   it('transport gate wins over the dir gate when both are off', () => {
@@ -322,6 +327,6 @@ describe('entry-point composition', () => {
       exportDirSet: false,
     });
     const exp = tools.find((t) => t.name === 'brapi_dataframe_export');
-    expect((exp as Record<string, unknown>)[DISABLED_KEY]).toEqual(exportTransportDisabled);
+    expect(disabledMetadata(exp)).toEqual(exportTransportDisabled);
   });
 });

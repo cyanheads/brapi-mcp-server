@@ -7,7 +7,6 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { marked } from 'marked';
 import { describe, expect, it, vi } from 'vitest';
 import { brapiBuildPhenotypeMatrix } from '@/mcp-server/tools/definitions/brapi-build-phenotype-matrix.tool.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiDataframeDescribe } from '@/mcp-server/tools/definitions/brapi-dataframe-describe.tool.js';
 import { brapiDataframeDrop } from '@/mcp-server/tools/definitions/brapi-dataframe-drop.tool.js';
 import { brapiDataframeExport } from '@/mcp-server/tools/definitions/brapi-dataframe-export.tool.js';
@@ -44,7 +43,7 @@ import {
 import { formatOrientationEnvelope } from '@/mcp-server/tools/shared/orientation-envelope.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -387,7 +386,7 @@ describe('formatter boundary wiring', () => {
     });
     try {
       const ctx = createMockContext({ errors: brapiFindGermplasm.errors });
-      await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+      await connectTestServer(ctx);
       const result = await brapiFindGermplasm.handler(
         brapiFindGermplasm.input.parse({ loadLimit: 12 }),
         ctx,
@@ -570,9 +569,9 @@ describe('formatter boundary wiring', () => {
       if (codeBlocks[0]?.type !== 'code') throw new Error('Expected JSON code block');
       expect(JSON.parse(codeBlocks[0].text)).toEqual(raw);
       expect(result.result).toEqual(raw);
-      expect(blocks.filter((b) => b.type === 'heading').map((b) => b.text)).not.toContain(
-        'injected',
-      );
+      expect(
+        blocks.flatMap((b) => (b.type === 'heading' && 'text' in b ? [b.text] : [])),
+      ).not.toContain('injected');
     },
   );
 });

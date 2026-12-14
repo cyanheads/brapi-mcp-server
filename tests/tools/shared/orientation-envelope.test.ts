@@ -258,7 +258,7 @@ describe('buildOrientationEnvelope', () => {
   }
 
   describe('built-in attribution', () => {
-    const STUDIES = [{ service: 'studies', methods: ['GET'] }];
+    const STUDIES: CallDescriptor[] = [{ service: 'studies', methods: ['GET'] }];
 
     it('attaches attribution when a built-in alias points at its built-in URL', async () => {
       const envelope = await build(STUDIES, {

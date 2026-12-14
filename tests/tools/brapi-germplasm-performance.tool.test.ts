@@ -11,11 +11,11 @@
 import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiGermplasmPerformance } from '@/mcp-server/tools/definitions/brapi-germplasm-performance.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
+  firstText,
   initTestServices,
   jsonResponse,
   type MockFetcher,
@@ -43,7 +43,7 @@ async function connect(fetcher: MockFetcher) {
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiGermplasmPerformance.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -181,7 +181,7 @@ describe('brapi_germplasm_performance tool', () => {
     expect(v.studyDbIds).toEqual(['study1']);
     // The seasonDbId, matching brapi_find_observations and the study's own seasons.
     expect(v.seasons).toEqual(['spring_2013']);
-    expect(brapiGermplasmPerformance.format(result)[0]?.text).toContain('seasons=spring_2013');
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('seasons=spring_2013');
   });
 
   it('warns when /studies ignores the germplasm filter (filtered total === baseline)', async () => {
@@ -426,7 +426,7 @@ describe('brapi_germplasm_performance observation pull', () => {
       partial: true,
       studies: [{ status: 'partial', observationCount: 1 }],
     });
-    expect(brapiGermplasmPerformance.format(result)[0]?.text).toContain('loadLimit (1)');
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('loadLimit (1)');
     expect(
       brapiGermplasmPerformance.input.safeParse({ germplasmDbId: '38884', loadLimit: 0 }).success,
     ).toBe(false);
@@ -459,7 +459,9 @@ describe('brapi_germplasm_performance observation pull', () => {
       ['70773', 1, 1.5, ['139']],
     ]);
     expect(parsed.warnings.some((w) => /stopped after/.test(w))).toBe(false);
-    expect(brapiGermplasmPerformance.format(result)[0]?.text).toMatch(/studies: 1 · variables: 3/);
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toMatch(
+      /studies: 1 · variables: 3/,
+    );
   });
 
   it('warns with rows scanned vs totalCount when a later page fails', async () => {
@@ -567,7 +569,7 @@ describe('brapi_germplasm_performance season labels on SGN embedded observations
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiGermplasmPerformance.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
     fetcher.mockImplementation(async (url: string) => {
       const path = pathnameOf(url);
@@ -629,11 +631,10 @@ describe('brapi_germplasm_performance against a stalled upstream', () => {
   function stallOn(stalls: (path: string) => boolean) {
     mockServer(fetcher);
     const served = fetcher.getMockImplementation()!;
-    fetcher.mockImplementation(
-      (url: string, timeoutMs: number, ctx: unknown, init?: { signal?: AbortSignal }) =>
-        stalls(pathnameOf(url))
-          ? stalledResponse(timeoutMs, init?.signal)
-          : served(url, timeoutMs, ctx, init),
+    fetcher.mockImplementation((url, timeoutMs, ctx, init) =>
+      stalls(pathnameOf(url))
+        ? stalledResponse(timeoutMs, init?.signal)
+        : served(url, timeoutMs, ctx, init),
     );
   }
 

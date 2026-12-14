@@ -12,13 +12,14 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConfig } from '@/config/server-config.js';
+import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { CALL_DEADLINE_MS, UPSTREAM_TIMEOUT_HINT } from '@/services/brapi-client/index.js';
 import { ServerRegistry, type TokenFetcher } from '@/services/server-registry/server-registry.js';
 
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
 const baseConfig: ServerConfig = {
+  ...ServerConfigSchema.parse({}),
   defaultApiKeyHeader: 'Authorization',
   datasetTtlSeconds: 86_400,
   loadLimit: 200,
@@ -36,15 +37,20 @@ const baseConfig: ServerConfig = {
   sessionIsolation: true,
 };
 
+function registrationError(error: unknown): McpError {
+  expect.assert(error instanceof McpError);
+  return error;
+}
+
 describe('ServerRegistry', () => {
-  let tokenFetcher: ReturnType<typeof vi.fn<Parameters<TokenFetcher>, ReturnType<TokenFetcher>>>;
+  let tokenFetcher: ReturnType<typeof vi.fn<TokenFetcher>>;
   let registry: ServerRegistry;
 
   beforeEach(() => {
-    tokenFetcher = vi.fn(async (url: string) => {
+    tokenFetcher = vi.fn<TokenFetcher>(async (url: string) => {
       throw new Error(`Unmocked token fetch: ${url}`);
     });
-    registry = new ServerRegistry(baseConfig, tokenFetcher as unknown as TokenFetcher);
+    registry = new ServerRegistry(baseConfig, tokenFetcher);
   });
 
   describe('resolve / save', () => {
@@ -251,7 +257,7 @@ describe('ServerRegistry', () => {
       const ctx = createMockContext({ tenantId: 't1' });
       const err = await registry
         .register(ctx, { baseUrl: 'https://alice:hunter2@brapi.example.org/brapi/v2' })
-        .catch((e: unknown) => e as { code: number; message: string; data?: unknown });
+        .then(() => expect.fail('Expected registration to fail'), registrationError);
       expect(err).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
       expect(JSON.stringify({ m: err.message, d: err.data })).not.toContain('hunter2');
       expect(await registry.getOptional(ctx, 'default')).toBeNull();
@@ -434,7 +440,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
     const localOrigin = new URL(origin).origin;
     vi.stubGlobal(
       'fetch',
-      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
         new URL(String(input instanceof Request ? input.url : input)).origin === localOrigin
           ? realFetch(input, init)
           : Promise.reject(new Error(`Unmocked global fetch: ${String(input)}`)),
@@ -463,7 +469,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
 
       const err = await realRegistry({ requestTimeoutMs: 300 })
         .register(ctx, { baseUrl: origin, auth })
-        .catch((e: unknown) => e as McpError);
+        .then(() => expect.fail('Expected registration to fail'), registrationError);
 
       expect(err).toBeInstanceOf(McpError);
       expect(err.code).toBe(JsonRpcErrorCode.Timeout);
@@ -489,7 +495,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
 
     const err = await realRegistry({ requestTimeoutMs: 30_000 })
       .register(ctx, { baseUrl: origin, auth: AUTHS[0][1] })
-      .catch((e: unknown) => e as McpError);
+      .then(() => expect.fail('Expected registration to fail'), registrationError);
 
     expect(err.code).toBe(JsonRpcErrorCode.Timeout);
     expect(err.data).toMatchObject({
@@ -504,7 +510,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
     answer = (res) => res.writeHead(401, { 'Content-Type': 'text/plain' }).end('denied');
     const err = await realRegistry()
       .register(createMockContext({ tenantId: 't1' }), { baseUrl: origin, auth: AUTHS[0][1] })
-      .catch((e: unknown) => e as McpError);
+      .then(() => expect.fail('Expected registration to fail'), registrationError);
 
     expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
     expect(err.data).toMatchObject({ reason: 'auth_token_exchange_failed' });
@@ -519,7 +525,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
 
       const err = await realRegistry({ allowPrivateIps: false })
         .register(ctx, { baseUrl: origin, auth })
-        .catch((e: unknown) => e as McpError);
+        .then(() => expect.fail('Expected registration to fail'), registrationError);
 
       expect(err).toBeInstanceOf(McpError);
       expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
@@ -550,7 +556,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
           baseUrl: origin,
           auth: { mode: 'oauth2', clientId: 'c', clientSecret: 's', tokenUrl: secretTokenUrl() },
         })
-        .catch((e: unknown) => e as McpError);
+        .then(() => expect.fail('Expected registration to fail'), registrationError);
     const expectNoSecrets = (err: McpError) => {
       expect(err.data?.tokenUrl).toBe(`${origin}/token`);
       // The log record carries the whole cause chain, so every link is checked.
@@ -567,7 +573,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
       // supply that same rejection at the fetch seam on both runtimes.
       vi.stubGlobal(
         'fetch',
-        vi.fn((input: RequestInfo | URL) =>
+        vi.fn((input: Parameters<typeof fetch>[0]) =>
           Promise.reject(new TypeError(`Request cannot be constructed from ${String(input)}`)),
         ),
       );
@@ -608,7 +614,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
       const localOrigin = new URL(origin).origin;
       vi.stubGlobal(
         'fetch',
-        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        vi.fn((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
           const u = new URL(String(input instanceof Request ? input.url : input));
           if (u.origin !== localOrigin) return Promise.reject(new Error(`Unmocked: ${u.origin}`));
           u.username = '';
@@ -631,7 +637,7 @@ describe('ServerRegistry token exchange over a real socket', () => {
     const ctx = createMockContext({ tenantId: 't1', signal: controller.signal });
     const pending = realRegistry({ requestTimeoutMs: 5_000 })
       .register(ctx, { baseUrl: origin, auth: AUTHS[0][1] })
-      .catch((e: unknown) => e as McpError);
+      .then(() => expect.fail('Expected registration to fail'), registrationError);
     await vi.waitFor(() => expect(tokenHits).toBe(1));
     controller.abort();
 

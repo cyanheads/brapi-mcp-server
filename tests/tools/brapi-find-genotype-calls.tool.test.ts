@@ -11,12 +11,11 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindGenotypeCalls } from '@/mcp-server/tools/definitions/brapi-find-genotype-calls.tool.js';
 import { registerDialect } from '@/services/brapi-dialect/registry.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -52,7 +51,7 @@ async function connect(fetcher: MockFetcher, calls = ['search/calls']) {
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
   const ctx = createMockContext({ tenantId: 't1', errors: brapiFindGenotypeCalls.errors });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -108,7 +107,7 @@ describe('brapi_find_genotype_calls tool', () => {
     expect(result.distributions.variantName).toEqual({ rs1: 2, rs2: 1 });
     expect(result.callFormatting.unknownString).toBe('.');
     expect(result.callFormatting.sepPhased).toBe('|');
-    expect(getEnrichment(ctx).appliedFilters.variantSetDbIds).toEqual(['vset-1']);
+    expect(getEnrichment(ctx).appliedFilters).toHaveProperty('variantSetDbIds', ['vset-1']);
     expect(getEnrichment(ctx).appliedFilters).not.toHaveProperty('germplasmDbIds');
   });
 
@@ -119,7 +118,11 @@ describe('brapi_find_genotype_calls tool', () => {
     registerDialect({
       id: 'test-disabled-calls',
       disabledSearchEndpoints: new Set(['calls']),
-      adaptGetFilters: (_endpoint, filters) => ({ filters: { ...filters }, warnings: [] }),
+      adaptGetFilters: (_endpoint, filters) => ({
+        filters: { ...filters },
+        warnings: [],
+        dropped: [],
+      }),
     });
     vi.stubEnv('BRAPI_DEFAULT_DIALECT', 'test-disabled-calls');
     const ctx = await connect(fetcher);
@@ -501,7 +504,7 @@ describe('brapi_find_genotype_calls inline budget (#66)', () => {
       await expect(
         brapiFindGenotypeCalls.handler(
           brapiFindGenotypeCalls.input.parse({ variantSetDbId: 'vset-1' }),
-          { ...ctx, signal: controller.signal } as Context,
+          { ...ctx, signal: controller.signal },
         ),
       ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
     });

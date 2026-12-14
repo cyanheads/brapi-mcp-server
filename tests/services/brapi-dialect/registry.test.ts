@@ -58,7 +58,7 @@ describe('dialect registry', () => {
     initBrapiDialectRegistry();
     const custom: BrapiDialect = {
       id: 'germinate',
-      adaptGetFilters: () => ({ filters: {}, warnings: [] }),
+      adaptGetFilters: () => ({ filters: {}, warnings: [], dropped: [] }),
     };
     registerDialect(custom);
     expect(getDialectById('germinate')).toBe(custom);
@@ -69,7 +69,7 @@ describe('dialect registry', () => {
     initBrapiDialectRegistry();
     const replacement: BrapiDialect = {
       id: 'cassavabase',
-      adaptGetFilters: () => ({ filters: { replaced: true }, warnings: [] }),
+      adaptGetFilters: () => ({ filters: { replaced: true }, warnings: [], dropped: [] }),
     };
     registerDialect(replacement);
     expect(getDialectById('cassavabase')).toBe(replacement);

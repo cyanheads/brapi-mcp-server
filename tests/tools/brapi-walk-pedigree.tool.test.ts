@@ -10,12 +10,12 @@ import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-co
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiDataframeQuery } from '@/mcp-server/tools/definitions/brapi-dataframe-query.tool.js';
 import { brapiWalkPedigree } from '@/mcp-server/tools/definitions/brapi-walk-pedigree.tool.js';
 import { getCanvasBridge, initCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -40,7 +40,7 @@ interface PedigreeFixture {
   >;
 }
 
-type MockContext = ReturnType<typeof createMockContext>;
+type MockContext = Awaited<ReturnType<typeof connect>>;
 type WalkOutput = Parameters<NonNullable<typeof brapiWalkPedigree.format>>[0];
 
 const UPSTREAM_HOST = new URL(BASE_URL).hostname;
@@ -108,8 +108,8 @@ async function connect(
     if (path.endsWith('/commoncropnames')) return jsonResponse(envelope({ data: [] }));
     return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
   });
-  const ctx = createMockContext({ tenantId: 't1' });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  const ctx = createMockContext({ tenantId: 't1', errors: brapiWalkPedigree.errors });
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -251,7 +251,10 @@ describe('brapi_walk_pedigree tool', () => {
           brapiDataframeQuery.input.parse({
             sql: `SELECT germplasmDbId, expansionNodeDbId, side FROM ${table} ORDER BY ordinal LIMIT 10 OFFSET ${offset}`,
           }),
-          ctx,
+          {
+            ...createMockContext({ tenantId: 't1', errors: brapiDataframeQuery.errors }),
+            state: ctx.state,
+          },
         );
         expect(query.rows).toHaveLength(offset < 20 ? 10 : offset === 20 ? 5 : 0);
         expect(
@@ -271,7 +274,7 @@ describe('brapi_walk_pedigree tool', () => {
         coverage: 'partial_discovered_graph',
       });
     } finally {
-      await canvas.shutdown();
+      await canvas.shutdown(createMockContext());
     }
   });
 
