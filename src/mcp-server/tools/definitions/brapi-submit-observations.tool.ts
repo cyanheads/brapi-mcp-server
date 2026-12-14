@@ -1,7 +1,7 @@
 /**
  * @fileoverview `brapi_submit_observations` — submit new or updated
- * observations for a study. Two-phase write: `mode: 'preview'` validates rows
- * against the study's observation variables and returns a routing breakdown
+ * observations for a study. Preview checks available scales and study
+ * membership independently and returns a routing breakdown
  * (POST for new rows, PUT for rows carrying `observationDbId`); `mode: 'apply'`
  * asks the caller to confirm via a multi-round-trip `input_required` result,
  * then fans the rows out to POST + PUT in parallel and verifies the post-state
@@ -103,7 +103,10 @@ const PreviewBranchSchema = z
     studyName: z.string().optional().describe('Display name of the study, when available.'),
     valid: z.number().int().nonnegative().describe('Structurally valid rows.'),
     flagged: z.number().int().nonnegative().describe('Rows with one or more advisory warnings.'),
-    warnings: z.array(z.string()).optional().describe('Incomplete or unavailable study checks.'),
+    warnings: z
+      .array(z.string())
+      .optional()
+      .describe('Incomplete or unavailable study and scale checks.'),
     invalid: z
       .number()
       .int()
@@ -127,12 +130,14 @@ const PreviewBranchSchema = z
       .describe('How rows would split across POST vs PUT.'),
     perRowWarnings: z
       .array(PerRowWarningSchema)
-      .describe('Per-row notes — unknown variables, empty values, missing IDs.'),
+      .describe('Warnings about empty values, scale violations and study membership.'),
     knownVariableCount: z
       .number()
       .int()
       .nonnegative()
-      .describe('Count of variables exposed by the study (used to validate rows).'),
+      .describe(
+        'Variables found in the study lookup. Zero when the lookup is skipped, even if scales were checked by ID.',
+      ),
   })
   .describe('Preview output — no writes have occurred.');
 
@@ -180,12 +185,12 @@ const ApplyBranchSchema = z
       .describe('Latest `observationTimeStamp` among the submitted rows.'),
     perRowWarnings: z
       .array(PerRowWarningSchema)
-      .describe('Per-row notes — unknown variables, empty values, missing IDs.'),
+      .describe('Warnings about empty values, scale violations and study membership.'),
     warnings: z
       .array(z.string().describe('Connection-level diagnostic note (e.g. dialect translation).'))
       .optional()
       .describe(
-        'Connection-level notes from companion enrichment — dialect drops, downcasts, FK probe gaps. Empty / absent on the happy path.',
+        'Companion lookup notes, including dropped or downcast filters, unverified IDs and incomplete scale checks. Empty or absent when there are no notes.',
       ),
   })
   .describe('Apply output — writes succeeded, post-state attached.');
@@ -345,7 +350,7 @@ type ConsentRecord = z.infer<typeof ConsentRecordSchema>;
 
 export const brapiSubmitObservations = tool('brapi_submit_observations', {
   description:
-    'Submit observations for a study. Default mode `preview` validates rows against the study variables and returns a routing breakdown without writing. Mode `apply` asks the caller to confirm the write, then creates new rows or updates existing ones based on observationDbId presence. Additive only — no observation is destroyed.',
+    'Submit observations for a study. Default mode `preview` checks available scales and study membership independently and returns a routing breakdown without writing. Check warnings for incomplete checks. Mode `apply` asks the caller to confirm the write, then creates new rows or updates existing ones based on observationDbId presence. Additive only — no observation is destroyed.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,

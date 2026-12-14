@@ -10,10 +10,9 @@ import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/erro
 import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
-import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiSubmitObservations } from '@/mcp-server/tools/definitions/brapi-submit-observations.tool.js';
 import {
-  BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -57,7 +56,7 @@ async function connect(fetcher: MockFetcher, options: ConnectOptions = {}) {
     errors: brapiSubmitObservations.errors,
     ...(options.ctxOptions ?? {}),
   });
-  await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+  await connectTestServer(ctx);
   fetcher.mockReset();
   return ctx;
 }
@@ -558,7 +557,7 @@ describe('brapi_submit_observations tool', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiSubmitObservations.errors });
-    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
+    await connectTestServer(ctx);
     fetcher.mockReset();
 
     await expect(
