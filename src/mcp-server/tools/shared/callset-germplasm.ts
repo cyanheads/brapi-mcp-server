@@ -22,6 +22,7 @@ import {
   extractRows,
   firstRowKey,
 } from './find-helpers.js';
+import { paginationBound } from './pagination.js';
 
 /** Max call-set records scanned when resolving each call set's germplasm. */
 const MAX_CALLSET_LOOKUP_ROWS = 50_000;
@@ -137,7 +138,7 @@ export async function resolveCallSetGermplasm(
           if (germplasmDbId) germplasmByCallSet.set(callSetDbId, germplasmDbId);
           else if (sampleDbId) sampleByCallSet.set(callSetDbId, sampleDbId);
         }
-        const totalPages = envelope.metadata?.pagination?.totalPages;
+        const totalPages = paginationBound(envelope.metadata?.pagination?.totalPages);
         if (totalPages === undefined ? rows.length < pageSize : page + 1 >= totalPages) break;
       }
     } catch {

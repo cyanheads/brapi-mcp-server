@@ -20,6 +20,7 @@ import {
 } from '@/services/brapi-client/index.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import { buildRequestOptions } from './find-helpers.js';
+import { paginationBound } from './pagination.js';
 
 const PAGE_SIZE = 10_000;
 
@@ -191,7 +192,7 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
   }
 
   const callFormatting = consumePage(envelope, rows) ?? {};
-  const totalPages = envelope.metadata?.pagination?.totalPages;
+  const totalPages = paginationBound(envelope.metadata?.pagination?.totalPages);
 
   const fetchPage = async (page: number): Promise<Awaited<ReturnType<BrapiClient['get']>>> => {
     if (searchResultsDbId) {

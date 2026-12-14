@@ -3,6 +3,7 @@
  * @module mcp-server/tools/shared/raw-preview
  */
 
+import type { BrapiPagination } from '@/services/brapi-client/types.js';
 import {
   type DataframeHandle,
   extractListRows,
@@ -13,6 +14,18 @@ import {
   toDataframeHandle,
 } from './find-helpers.js';
 import { renderRawRows, selectPreviewRows } from './inline-preview.js';
+import { PageWalk, paginationBound } from './pagination.js';
+
+/** Use validated bounds for staging and keep the original envelope for rendering. */
+export function rawPageBounds(pagination?: BrapiPagination) {
+  const pages = paginationBound(pagination?.totalPages);
+  const size = paginationBound(pagination?.pageSize);
+  return {
+    totalCount: paginationBound(pagination?.totalCount),
+    ...(pages !== undefined && { firstPageTotalPages: pages }),
+    ...(size && { firstPageServedSize: size }),
+  };
+}
 
 /** Keep envelope siblings while bounding raw list rows and retaining omitted data. */
 export async function previewRawResult(
@@ -26,10 +39,12 @@ export async function previewRawResult(
   const selection = selectPreviewRows(rows, input.loadLimit, (prefix) =>
     renderRawRows(prefix, nested),
   );
-  const more =
-    input.totalCount === undefined
-      ? rows.length >= input.loadLimit
-      : input.totalCount > rows.length;
+  const bounds = new PageWalk(
+    input.totalCount,
+    input.firstPageTotalPages,
+    input.firstPageServedSize,
+  );
+  const more = bounds.advance(0, rows.length, input.loadLimit) === 'more';
   if (!selection.bound && (explicitPage || !more)) return { result: raw };
 
   let dataframe: DataframeHandle;
@@ -61,7 +76,9 @@ export async function previewRawResult(
         : 'the upstream first page is the inline preview';
   const coverage = explicitPage
     ? 'The dataframe contains only the requested upstream page; fetch the next upstream page using its pagination, independently of SQL offsets.'
-    : 'The dataframe contains every fetched row; its truncated flag and warnings disclose an incomplete upstream walk.';
+    : dataframe.maxRows !== undefined
+      ? `The dataframe contains the first ${dataframe.rowCount} rows. The row cap stopped the upstream walk.`
+      : 'The dataframe contains every fetched row; its truncated flag and warnings disclose an incomplete upstream walk.';
   const continuation =
     selection.rows.length === 0
       ? 'Use a narrower projection (SELECT only the needed columns) or aggregation before retrying.'

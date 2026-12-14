@@ -2,9 +2,9 @@
  * @fileoverview `brapi_raw_search` — last-resort passthrough to any BrAPI
  * `POST /search/{noun}` endpoint with async-search polling handled
  * transparently. Returns the raw upstream envelope once the search completes,
- * with list previews bounded by rows and bytes. Omitted fetched rows stay
- * staged; explicit paging stages only the requested page. Emits a nudge when a curated
- * tool covers the noun.
+ * with list previews bounded by rows and bytes. The dataframe retains rows
+ * within the walk limits. Explicit paging stages only the requested page.
+ * Emits a nudge when a curated tool covers the noun.
  *
  * @module mcp-server/tools/definitions/brapi-raw-search.tool
  */
@@ -30,7 +30,7 @@ import {
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { fenced, literal } from '../shared/markdown-literals.js';
-import { previewRawResult } from '../shared/raw-preview.js';
+import { previewRawResult, rawPageBounds } from '../shared/raw-preview.js';
 import { suggestForSearch } from '../shared/raw-routing-hints.js';
 
 const PaginationSchema = z
@@ -68,7 +68,7 @@ const OutputSchema = z.object({
       'Emitted when a curated goal-shaped tool covers this search, or takes the IDs it lists.',
     ),
   dataframe: DataframeHandleSchema.optional().describe(
-    'Every fetched row of a list result, staged when the inline preview omits rows. Explicit paging stages only the requested page.',
+    'List rows retained within the walk limits, staged when the inline preview omits rows. Explicit paging stages only the requested page.',
   ),
 });
 
@@ -76,7 +76,7 @@ type Output = z.infer<typeof OutputSchema>;
 
 export const brapiRawSearch = tool('brapi_raw_search', {
   description:
-    'Passthrough to BrAPI POST /search/{noun}, polling async search IDs. Sends loadLimit as the initial pageSize unless body.page/pageSize drives explicit paging. List previews fit loadLimit and a 24,000-byte budget on each serialized row representation; an oversized first row returns no inline rows. Every fetched row omitted inline stays in a dataframe readable with brapi_dataframe_describe and brapi_dataframe_query. Explicit paging fetches only the requested page, staging it if trimmed. Non-list results and envelope siblings are preserved; no distributions or foreign-key resolution.',
+    'Passthrough to BrAPI POST /search/{noun}, polling async search IDs. Sends loadLimit as the initial pageSize unless body.page/pageSize drives explicit paging. List previews fit loadLimit and a 24,000-byte budget on each serialized row representation; an oversized first row returns no inline rows. Use brapi_dataframe_describe and brapi_dataframe_query for omitted rows. Automatic walks stage up to 50 pages or 50,000 rows. Explicit paging fetches only the requested page, staging it if trimmed. Non-list results and envelope siblings are preserved; no distributions or foreign-key resolution.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -183,7 +183,7 @@ export const brapiRawSearch = tool('brapi_raw_search', {
       .record(z.string(), z.unknown())
       .describe('Filter body passed verbatim to POST /search/{noun}.'),
     loadLimit: LoadLimitInput.describe(
-      'Cap on rows returned inline. Omit for the deployment default. Rows beyond the cap land in a dataframe; query with brapi_dataframe_query (SQL) instead of paging row-by-row.',
+      'Cap on rows returned inline. Omit for the deployment default. Use brapi_dataframe_query (SQL) for rows staged beyond the preview, up to the walk limits.',
     ),
   }),
   output: OutputSchema,
@@ -288,7 +288,7 @@ export const brapiRawSearch = tool('brapi_raw_search', {
         client,
         connection,
         ctx,
-        totalCount: envelope.metadata?.pagination?.totalCount,
+        ...rawPageBounds(envelope.metadata?.pagination),
         loadLimit,
         path: `/search/${input.noun}`,
         filters: input.body as Record<string, unknown>,

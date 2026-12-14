@@ -29,6 +29,7 @@ import type { CapabilityProfile } from '@/services/capability-registry/types.js'
 import type { RegisteredServer } from '@/services/server-registry/index.js';
 import { hasFindRoute } from './find-helpers.js';
 import { literal } from './markdown-literals.js';
+import { paginationBound } from './pagination.js';
 
 /**
  * Finders an agent can open with from nothing but an alias, in suggestion
@@ -420,11 +421,12 @@ async function fetchOpportunisticCounts(
           ...baseOptions,
           params: { pageSize: 1 },
         });
-        const total = env.metadata?.pagination?.totalCount;
-        if (typeof total === 'number' && Number.isFinite(total)) {
+        const total = paginationBound(env.metadata?.pagination?.totalCount);
+        if (total !== undefined) {
           return { key: probe.key, total };
         }
       } catch (err) {
+        if (ctx.signal.aborted) throw err;
         ctx.log.debug('Opportunistic count probe failed', {
           path: probe.path,
           error: err instanceof Error ? err.message : String(err),

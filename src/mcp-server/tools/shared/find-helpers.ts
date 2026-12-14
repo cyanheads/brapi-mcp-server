@@ -45,6 +45,7 @@ import type { CapabilityProfile } from '@/services/capability-registry/types.js'
 import type { RegisteredServer } from '@/services/server-registry/index.js';
 import { DEFAULT_ALIAS, getServerRegistry } from '@/services/server-registry/index.js';
 import { code, prose } from './markdown-literals.js';
+import { PageWalk, paginationBound } from './pagination.js';
 
 /** True when the thrown value is an upstream 404 surfaced by the BrAPI client. */
 export function isUpstreamNotFound(err: unknown): boolean {
@@ -731,10 +732,16 @@ export async function fetchTotalCount(
   path: string,
   ctx: Context,
   options: BrapiRequestOptions,
+  omission?: Pick<ValidatedScopedCountInput, 'label' | 'warnings'>,
 ): Promise<number | undefined> {
   const env = await client.get<unknown>(baseUrl, path, ctx, options);
-  const total = env.metadata?.pagination?.totalCount;
-  return typeof total === 'number' ? total : undefined;
+  const reported = env.metadata?.pagination?.totalCount;
+  const total = paginationBound(reported);
+  if (omission && reported !== undefined && total === undefined)
+    omission.warnings.push(
+      `${omission.label} omitted: ${path} did not report a usable nonnegative integer totalCount.`,
+    );
+  return total;
 }
 
 /** Input to {@link fetchValidatedScopedCount}. */
@@ -825,6 +832,14 @@ export async function fetchValidatedScopedCount(
   };
 
   const [scopeKey, ...otherScopeKeys] = Object.keys(scopeFilter);
+  const scoped = fetchTotalCount(
+    client,
+    connection.baseUrl,
+    path,
+    ctx,
+    companion(filteredParams),
+    input,
+  );
   if (
     scopeKey !== undefined &&
     otherScopeKeys.length === 0 &&
@@ -832,13 +847,15 @@ export async function fetchValidatedScopedCount(
     !adapted.requiresEscalation &&
     dialect.isGetFilterMappingVerified?.(service, scopeKey)
   ) {
-    return fetchTotalCount(client, connection.baseUrl, path, ctx, companion(filteredParams));
+    return scoped;
   }
 
   const [filtered, baseline] = await Promise.all([
-    fetchTotalCount(client, connection.baseUrl, path, ctx, companion(filteredParams)),
+    scoped,
     fetchTotalCount(client, connection.baseUrl, path, ctx, companion({ pageSize: 1 })).catch(
-      () => undefined,
+      (error) => {
+        if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+      },
     ),
   ]);
 
@@ -1001,7 +1018,7 @@ export function renderDistributions(
 export interface LoadedRows<T> {
   /**
    * True when the server has rows past this page: its totalCount exceeds them,
-   * or, with no totalCount, the page came back full ({@link isFullPage}).
+   * or, with no declared bounds, the page came back full.
    */
   hasMore: boolean;
   /** Pages actually consumed — useful for telemetry. */
@@ -1014,6 +1031,8 @@ export interface LoadedRows<T> {
   servedPageSize?: number;
   /** Total rows advertised by the server (may be larger than `rows.length`). */
   totalCount?: number;
+  /** Only applies while the walk retains this request size. */
+  totalPages?: number;
 }
 
 /**
@@ -1061,14 +1080,16 @@ export async function loadInitialFindPage<T>(
     rows = rows.map(normalize);
   }
   const pagination = envelope.metadata?.pagination;
-  const totalCount = pagination?.totalCount;
-  const hasMore =
-    typeof totalCount === 'number'
-      ? totalCount > rows.length && totalCount > 0
-      : isFullPage(rows.length, pageSize, pagination);
+  const totalCount = paginationBound(pagination?.totalCount);
+  const totalPages = paginationBound(pagination?.totalPages);
+  const step = new PageWalk().advance(0, rows.length, pageSize, pagination);
+  const hasMore = step === 'more';
   const result: LoadedRows<T> = { rows, hasMore, pagesFetched: 1 };
+  if (!hasMore && step !== 'last') result.partialReason = pageWarning(0, step);
+  if (totalPages !== undefined) result.totalPages = totalPages;
   if (options.pageSize !== undefined) result.requestedPageSize = pageSize;
-  if (pagination?.pageSize !== undefined) result.servedPageSize = pagination.pageSize;
+  const size = paginationBound(pagination?.pageSize);
+  if (size) result.servedPageSize = size;
   if (totalCount !== undefined) result.totalCount = totalCount;
   return result;
 }
@@ -1098,7 +1119,52 @@ const FIND_ROW_IDS = new Map([
   ['/observations', 'observationDbId'],
   ['/variants', 'variantDbId'],
   ['/variables', 'observationVariableDbId'],
+  ['/samples', 'sampleDbId'],
+  ['/callsets', 'callSetDbId'],
 ]);
+
+/** Check overlap before filtering or unioning. Duplicate IDs within one response
+ * aren't evidence of overlap, but can't certify a change in stride either.
+ */
+function findPageWalk(route: FindRoute, bounds: PageWalk, pageSize: number) {
+  const key = FIND_ROW_IDS.get(route.kind === 'get' ? route.path : `/${route.noun}`) ?? 'id';
+  const seen = new Map<string, number>();
+  let distinct = true;
+  return (page: number, rows: readonly unknown[], pagination?: BrapiPagination) => {
+    const step = bounds.advance(page, rows.length, pageSize, pagination);
+    if (page === 0 && step !== 'more') return step;
+    if (step !== 'last' && step !== 'more' && step !== 'short_terminal') return step;
+    for (const row of rows) {
+      const id = row && typeof row === 'object' ? (row as Record<string, unknown>)[key] : undefined;
+      if (!(typeof id === 'string' && id.trim()) && !(key === 'id' && Number.isSafeInteger(id))) {
+        distinct = false;
+        continue;
+      }
+      const value = String(id).trim();
+      const previous = seen.get(value);
+      if (previous !== undefined && previous !== page)
+        return step === 'short_terminal' ? 'page_size_changed' : 'overlapping_rows';
+      if (previous === page) distinct = false;
+      seen.set(value, page);
+    }
+    if (step === 'short_terminal') return distinct ? 'last' : 'page_size_changed';
+    return step;
+  };
+}
+
+function pageWarning(
+  page: number,
+  step: ReturnType<PageWalk['advance']> | 'overlapping_rows',
+): string {
+  if (step === 'page_size_changed' || step === 'short_terminal')
+    return `page ${page} page size changed; page offsets may overlap or skip rows`;
+  if (step === 'empty_page_before_total')
+    return `page ${page} came back empty, short of the reported totalCount or totalPages`;
+  if (step === 'wrong_page') return `the server returned the wrong page for page ${page}`;
+  if (step === 'overlapping_rows')
+    return `page ${page} repeated a resource ID from an earlier page`;
+  return `page ${page} disagrees with the reported pagination bounds`;
+}
 
 type GetRoute = Extract<FindRoute, { kind: 'get' }>;
 
@@ -1247,7 +1313,7 @@ export async function collectFindRoutes<T>(input: {
     Date.now() >= deadline ? 'deadline' : pages >= MAX_SPILLOVER_PAGES ? 'page_cap' : 'row_cap';
   const collectBranch = async (item: FindRouteCoverage, route: FindRoute) => {
     let previous: string | undefined;
-    let previousPageSize: number | undefined;
+    const advance = findPageWalk(route, new PageWalk(), pageSize);
     for (let page = input.preflightMaxTotal === undefined ? 0 : -1; ; page++) {
       if (input.ctx.signal.aborted)
         throw requestCancelled('Find collection cancelled by the caller.');
@@ -1300,7 +1366,7 @@ export async function collectFindRoutes<T>(input: {
       anySucceeded = true;
       item.status = 'partial';
       const pagination = envelope.metadata?.pagination;
-      const total = pagination?.totalCount;
+      const total = paginationBound(pagination?.totalCount);
       if (preflight && input.preflightMaxTotal !== undefined) {
         if (total === 0 && rawRows.length === 0) {
           item.status = 'complete';
@@ -1323,28 +1389,17 @@ export async function collectFindRoutes<T>(input: {
       previous = key;
       const rows = rawRows.slice(0, pageSize);
       item.rowsScanned += rows.length;
-      input.consume(item.id, input.normalizeRow ? rows.map(input.normalizeRow) : rows);
-      const servedPageSize = pagination?.pageSize ?? pageSize;
-      if (previousPageSize !== undefined && servedPageSize !== previousPageSize) {
-        item.reason = 'page_size_changed';
-        break;
-      }
-      previousPageSize = servedPageSize;
+      const normalized = input.normalizeRow ? rows.map(input.normalizeRow) : rows;
+      const step = advance(page, normalized, pagination);
+      input.consume(item.id, normalized);
       if (rawRows.length > pageSize) {
         item.reason = 'oversized_page';
         break;
       }
-      if (
-        (total !== undefined && item.rowsScanned >= total) ||
-        (total === undefined && !isFullPage(rows.length, pageSize, pagination))
-      ) {
-        item.status = 'complete';
-        break;
-      }
-      if (rows.length === 0) {
-        item.reason = 'empty_page_before_total';
-        break;
-      }
+      if (step === 'more') continue;
+      if (step === 'last') item.status = 'complete';
+      else item.reason = step;
+      break;
     }
   };
   const worker = async () => {
@@ -1399,18 +1454,8 @@ export async function collectFindRoutes<T>(input: {
   return tasks.map((task) => task.coverage);
 }
 
-/**
- * Whether a page may have rows after it when the upstream reports no total: it
- * filled the pageSize requested, or the smaller pageSize the upstream reports
- * serving. Anything shorter is the last page.
- */
-function isFullPage(rowCount: number, requested: number, pagination?: BrapiPagination): boolean {
-  if (rowCount === 0) return false;
-  const served = pagination?.pageSize;
-  return rowCount >= requested || (typeof served === 'number' && served > 0 && rowCount >= served);
-}
-
-async function fetchFindRoutePage<T>(
+/** Read one page by GET, synchronous search or async polling under the same deadline. */
+export async function fetchFindRoutePage<T>(
   client: BrapiClient,
   connection: RegisteredServer,
   route: FindRoute,
@@ -1480,7 +1525,7 @@ async function probeFindRouteTotal(
       deadlineMs: remaining,
       retryMaxAttempts: 0,
     });
-    return page.metadata?.pagination?.totalCount;
+    return paginationBound(page.metadata?.pagination?.totalCount);
   } catch (error) {
     if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
     return undefined;
@@ -1502,7 +1547,8 @@ export async function probeScopeNarrowed(
   totalCount: number | undefined,
   ctx: Context,
 ): Promise<boolean> {
-  if (totalCount === undefined || (route.kind === 'get' && route.fanout !== undefined)) {
+  const scoped = paginationBound(totalCount);
+  if (scoped === undefined || (route.kind === 'get' && route.fanout !== undefined)) {
     return false;
   }
   const params = route.kind === 'get' ? { ...route.filters } : { ...route.searchBody };
@@ -1511,7 +1557,7 @@ export async function probeScopeNarrowed(
   const control: FindRoute =
     route.kind === 'get' ? { ...route, filters: params } : { ...route, searchBody: params };
   const baseline = await probeFindRouteTotal(client, connection, control, ctx);
-  return baseline !== undefined && totalCount < baseline;
+  return baseline !== undefined && scoped < baseline;
 }
 
 export interface SpillInput<T> {
@@ -1526,6 +1572,8 @@ export interface SpillInput<T> {
   firstPageServedSize?: number;
   /** Request size used for firstPage; defaults to loadLimit for legacy callers. */
   firstPageSize?: number;
+  /** Page count at the initial request size. Re-slicing invalidates it. */
+  firstPageTotalPages?: number;
   loadLimit: number;
   /**
    * Optional dialect-level per-row normalizer applied to each spilled page's
@@ -1866,6 +1914,7 @@ export async function maybeSpill<T extends Record<string, unknown>>(
     ctx: input.ctx,
     firstPage: firstPage.rows,
     totalCount: firstPage.totalCount,
+    ...(firstPage.totalPages !== undefined && { firstPageTotalPages: firstPage.totalPages }),
     ...(firstPage.requestedPageSize !== undefined
       ? { firstPageSize: firstPage.requestedPageSize }
       : {}),
@@ -1971,7 +2020,9 @@ export function noteSpillStop(
     stopReason: spill.stopReason,
   });
   const staged = spill.dataframe
-    ? 'The dataframe holds the rows fetched so far and is marked truncated'
+    ? spill.dataframe.maxRows !== undefined
+      ? 'The dataframe holds the matches within the row cap and is marked truncated'
+      : 'The dataframe holds the rows fetched so far and is marked truncated'
     : spill.fullRows.length > 0
       ? 'results[] holds every row fetched'
       : 'No dataframe was staged: no fetched row matched';
@@ -2045,7 +2096,7 @@ async function registerSpillRows<T extends Record<string, unknown>>(
  * requesting pages while they return rows and the total is unreached, so an
  * upstream that caps pageSize below the requested one is walked to the end;
  * with none reported, it stops at the first empty or short page
- * ({@link isFullPage}). A failed page, the time budget, a page repeating the
+ * ({@link PageWalk}). A failed page, the time budget, a page repeating the
  * previous one, the row or page cap, or an empty page short of the reported
  * total ends it early: the rows fetched so far are kept and `stopReason` says
  * why. Caller cancellation rejects instead.
@@ -2055,8 +2106,7 @@ async function walkSpillPages<T extends Record<string, unknown>>(
 ): Promise<SpillWalk<T>> {
   const config = getServerConfig();
   const total = input.totalCount;
-  const target = Math.min(total ?? Number.POSITIVE_INFINITY, MAX_SPILLOVER_ROWS);
-  const pageSize = config.pageSize;
+  const pageSize = Math.min(config.pageSize, MAX_SPILLOVER_ROWS);
   const holdsAll = total !== undefined && input.firstPage.length >= total;
 
   // When pageSize differs from the first-page fetch size (loadLimit), the
@@ -2065,7 +2115,8 @@ async function walkSpillPages<T extends Record<string, unknown>>(
   // firstPage when it already holds every row, or when loadLimit === pageSize
   // (offsets already aligned).
   const reuseFirstPage = holdsAll || (input.firstPageSize ?? input.loadLimit) === pageSize;
-  let rows: T[] = reuseFirstPage ? [...input.firstPage] : [];
+  const firstPage = input.firstPage.slice(0, MAX_SPILLOVER_ROWS);
+  let rows: T[] = reuseFirstPage ? firstPage : [];
   let pagesFetched = reuseFirstPage ? 1 : 0;
   let stopReason: string | undefined;
   const route = input.route ?? getRouteForPath(input.path, input.filters);
@@ -2079,12 +2130,18 @@ async function walkSpillPages<T extends Record<string, unknown>>(
       ? `this call's ${config.callDeadlineMs / 1000} s deadline for upstream requests`
       : `the ${walkBudgetMs / 1000} s dataframe walk time budget`;
   let previousFirstRow = reuseFirstPage ? firstRowKey(input.firstPage) : undefined;
-  let previousPageSize = reuseFirstPage ? (input.firstPageServedSize ?? pageSize) : undefined;
+  const bounds = new PageWalk(
+    total,
+    reuseFirstPage ? input.firstPageTotalPages : undefined,
+    reuseFirstPage ? input.firstPageServedSize : undefined,
+  );
+  const advance = findPageWalk(route, bounds, pageSize);
+  if (reuseFirstPage) advance(0, rows);
   /** An empty page, or with no reported total a short one: the upstream has no rows past it. */
-  let reachedEnd = holdsAll;
+  let reachedEnd = holdsAll && firstPage.length === input.firstPage.length;
   let page = pagesFetched;
 
-  for (; !holdsAll && rows.length < target; page++) {
+  for (; !holdsAll && rows.length < MAX_SPILLOVER_ROWS; page++) {
     if (page >= MAX_SPILLOVER_PAGES) break;
     if (input.ctx.signal.aborted) {
       throw requestCancelled('Dataframe walk cancelled by the caller.', { source: input.source });
@@ -2118,46 +2175,36 @@ async function walkSpillPages<T extends Record<string, unknown>>(
         : `page ${page} failed (${formatSpillError(err)})`;
       break;
     }
-    let pageRows = extractRows<T>(envelope.result);
-    if (pageRows.length === 0) {
-      reachedEnd = true;
-      break;
-    }
+    // Changing the request size for the last page would change its offset.
+    const received = extractRows<T>(envelope.result);
+    const remaining = MAX_SPILLOVER_ROWS - rows.length;
+    let pageRows = received.length > remaining ? received.slice(0, remaining) : received;
     if (input.normalizeRow) pageRows = pageRows.map(input.normalizeRow);
     const firstRow = firstRowKey(pageRows);
-    if (firstRow === previousFirstRow) {
+    if (firstRow !== undefined && firstRow === previousFirstRow) {
       stopReason = `page ${page} repeated the previous page, so the upstream server is not paging this route`;
       break;
     }
     previousFirstRow = firstRow;
-    rows.push(...pageRows);
-    pagesFetched += 1;
-    const servedPageSize = envelope.metadata?.pagination?.pageSize ?? pageSize;
-    if (previousPageSize !== undefined && previousPageSize !== servedPageSize) {
-      stopReason = `page ${page} page size changed; page offsets may overlap or skip rows`;
-      break;
-    }
-    previousPageSize = servedPageSize;
-    if (
-      total === undefined &&
-      !isFullPage(pageRows.length, pageSize, envelope.metadata?.pagination)
-    ) {
-      reachedEnd = true;
-      break;
-    }
+    for (const row of pageRows) rows.push(row);
+    if (pageRows.length > 0) pagesFetched += 1;
+    if (received.length > remaining) break;
+    const step = advance(page, pageRows, envelope.metadata?.pagination);
+    if (step === 'more') continue;
+    reachedEnd = step === 'last';
+    if (!reachedEnd) stopReason = pageWarning(page, step);
+    break;
   }
 
   // A walk that stopped before passing the in-memory first page stages that page:
   // both are prefixes of the same upstream order.
-  if (rows.length < input.firstPage.length) rows = [...input.firstPage];
+  if (rows.length < firstPage.length) rows = firstPage;
 
-  const scanComplete = !stopReason && (total === undefined ? reachedEnd : rows.length >= total);
+  const scanComplete = !stopReason && reachedEnd;
   const reachedRowCap = !scanComplete && rows.length >= MAX_SPILLOVER_ROWS;
   if (!scanComplete && !stopReason) {
     if (reachedRowCap) {
       stopReason = `the ${MAX_SPILLOVER_ROWS.toLocaleString('en-US')}-row dataframe cap was reached`;
-    } else if (reachedEnd) {
-      stopReason = `page ${page} came back empty, short of the reported totalCount`;
     } else {
       stopReason = `the ${MAX_SPILLOVER_PAGES}-page walk cap was reached`;
     }

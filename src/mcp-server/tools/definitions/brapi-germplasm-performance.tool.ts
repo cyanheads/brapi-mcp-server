@@ -37,8 +37,10 @@ import {
   type BrapiListResult,
   buildRequestOptions,
   extractRows,
+  fetchTotalCount,
   isUpstreamNotFound,
   LoadLimitInput,
+  MAX_SPILLOVER_PAGES,
   MAX_SPILLOVER_ROWS,
   NonBlankString,
   requireRegisteredConnection,
@@ -55,6 +57,7 @@ import {
   type StudyObservationOutcome,
   studyCoverage,
 } from '../shared/observations.js';
+import { PageWalk, paginationBound } from '../shared/pagination.js';
 
 /** Upper bound on studies discovered per germplasm (guards the filter-ignored case). */
 const STUDY_DISCOVERY_CAP = 200;
@@ -368,6 +371,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
         warnings,
       });
       studyDbIds = discovery.studyDbIds;
+      discoveryLimited = discovery.limited;
       if (studyDbIds.length === 0) {
         warnings.push(
           `No studies discovered for germplasm '${input.germplasmDbId}'. It may not be associated with any study on this server, or /studies does not support a germplasm filter — use brapi_build_phenotype_matrix with explicit studies instead.`,
@@ -567,7 +571,7 @@ interface DiscoverStudiesArgs {
  */
 async function discoverStudiesForGermplasm(
   args: DiscoverStudiesArgs,
-): Promise<{ studyDbIds: string[] }> {
+): Promise<{ studyDbIds: string[]; limited: boolean }> {
   const { client, connection, dialect, germplasmDbId, ctx, warnings } = args;
   const adapted = dialect.adaptGetFilters('studies', { germplasmDbIds: [germplasmDbId] });
   warnings.push(...adapted.warnings);
@@ -575,18 +579,17 @@ async function discoverStudiesForGermplasm(
     warnings.push(
       'Study discovery skipped: the active dialect dropped the germplasm filter for /studies (server does not honor it).',
     );
-    return { studyDbIds: [] };
+    return { studyDbIds: [], limited: true };
   }
 
   const studyDbIds: string[] = [];
   const seen = new Set<string>();
   let page = 0;
-  let totalPages = 1;
+  const walk = new PageWalk();
+  let limited = false;
   let filteredTotal: number | undefined;
-  while (page < totalPages && studyDbIds.length < STUDY_DISCOVERY_CAP && !ctx.signal.aborted) {
-    const env = await client.get<
-      BrapiListResult<Record<string, unknown>> | Record<string, unknown>[]
-    >(
+  const fetchPage = (page: number) =>
+    client.get<BrapiListResult<Record<string, unknown>> | Record<string, unknown>[]>(
       connection.baseUrl,
       '/studies',
       ctx,
@@ -599,7 +602,32 @@ async function discoverStudiesForGermplasm(
         page,
       }),
     );
+  while (studyDbIds.length < STUDY_DISCOVERY_CAP) {
+    if (page >= MAX_SPILLOVER_PAGES) {
+      limited = true;
+      warnings.push(
+        `Study discovery reached the ${MAX_SPILLOVER_PAGES}-page limit. Additional studies may exist.`,
+      );
+      break;
+    }
+    let env: Awaited<ReturnType<typeof fetchPage>>;
+    try {
+      env = await fetchPage(page);
+    } catch (error) {
+      if (
+        page === 0 ||
+        ctx.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      )
+        throw error;
+      limited = true;
+      warnings.push(
+        `Study discovery stopped at page ${page + 1} (${describeError(error)}). Additional studies may exist.`,
+      );
+      break;
+    }
     const rows = extractRows<Record<string, unknown>>(env.result);
+    const before = studyDbIds.length;
     for (const r of rows) {
       const sid = asString(r.studyDbId);
       if (sid && !seen.has(sid)) {
@@ -608,18 +636,39 @@ async function discoverStudiesForGermplasm(
       }
       if (studyDbIds.length >= STUDY_DISCOVERY_CAP) break;
     }
-    if (page === 0) {
-      const tc = env.metadata?.pagination?.totalCount;
-      if (typeof tc === 'number') filteredTotal = tc;
+    if (page === 0) filteredTotal = paginationBound(env.metadata?.pagination?.totalCount);
+    const step = walk.advance(
+      page,
+      rows.length,
+      STUDY_DISCOVERY_PAGE_SIZE,
+      env.metadata?.pagination,
+    );
+    if (studyDbIds.length >= STUDY_DISCOVERY_CAP) break;
+    if (
+      studyDbIds.length - before !== rows.length ||
+      (step !== 'last' && step !== 'short_terminal' && step !== 'more')
+    ) {
+      limited = true;
+      warnings.push(
+        `Study discovery stopped at page ${page + 1} because study IDs were missing or repeated, or pagination was inconsistent. Additional studies may exist.`,
+      );
+      break;
     }
-    totalPages = env.metadata?.pagination?.totalPages ?? page + 1;
+    if (step !== 'more') break;
     page++;
-    if (rows.length < STUDY_DISCOVERY_PAGE_SIZE) break;
   }
 
   // Dialect-honor cross-check against an unfiltered baseline.
   if (typeof filteredTotal === 'number') {
-    const baseline = await fetchStudyTotal(client, connection, ctx).catch(() => undefined);
+    const baseline = await fetchTotalCount(
+      client,
+      connection.baseUrl,
+      '/studies',
+      ctx,
+      buildRequestOptions(connection, { pageSize: 1 }),
+    ).catch((error) => {
+      if (ctx.signal.aborted) throw error;
+    });
     if (typeof baseline === 'number' && baseline > 0 && filteredTotal === baseline) {
       warnings.push(
         `/studies returned the same total (${baseline}) for the germplasm-filtered probe and an unfiltered baseline — the server appears to ignore the germplasm filter on /studies. Proceeding with the ${studyDbIds.length} discovered studies (each study's observations are filtered to this germplasm), but coverage may be over-broad.`,
@@ -627,22 +676,7 @@ async function discoverStudiesForGermplasm(
     }
   }
 
-  return { studyDbIds };
-}
-
-async function fetchStudyTotal(
-  client: BrapiClient,
-  connection: RegisteredServer,
-  ctx: Context,
-): Promise<number | undefined> {
-  const env = await client.get<unknown>(
-    connection.baseUrl,
-    '/studies',
-    ctx,
-    buildRequestOptions(connection, { pageSize: 1 }),
-  );
-  const total = env.metadata?.pagination?.totalCount;
-  return typeof total === 'number' ? total : undefined;
+  return { studyDbIds, limited };
 }
 
 // ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ import {
   type StudyObservationOutcome,
   studyCoverage,
 } from '../shared/observations.js';
+import { enrichPhenotypeDesign } from '../shared/phenotype-design.js';
 
 // ---------------------------------------------------------------------------
 // Output schema
@@ -322,17 +323,20 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     // from study encounter order below) stays deterministic across identical
     // runs. A study with no observation path aborts the call; a failed study is
     // a warning unless every study failed.
-    const outcomes = await pullObservationsForStudies({
-      studyDbIds: input.studies,
-      input,
+    const studyContext = {
       client,
       connection,
       profile: profile.supported,
       dialect,
       config,
       loadLimit,
-      failFast: true,
       ctx,
+    };
+    const outcomes = await pullObservationsForStudies({
+      ...studyContext,
+      studyDbIds: input.studies,
+      input,
+      failFast: true,
     });
     const failed: StudyObservationOutcome[] = [];
     const truncatedStudies: string[] = [];
@@ -410,6 +414,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     let countLegend: Record<string, string> | undefined;
     let designLegend: Record<string, string> | undefined;
     if (effectiveShape === 'long') {
+      await enrichPhenotypeDesign(outcomes, studyContext, warnings);
       const levels = new Set<string>();
       for (const observation of filteredObs) {
         for (const level of observation.position?.levels.keys() ?? []) levels.add(level);
@@ -432,9 +437,11 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       countLegend = Object.fromEntries(
         cells.map(({ column, countColumn }) => [column, countColumn]),
       );
-      warnings.push(
-        'Wide cells pool observations across requested studies by germplasm and variable.',
-      );
+      if (filteredObs.some((o) => o.studyDbId !== filteredObs[0]?.studyDbId)) {
+        warnings.push(
+          'Wide cells pool observations across requested studies by germplasm and variable.',
+        );
+      }
       matrixRows = buildWideRows(filteredObs, input.aggregate, cells, warnings);
     }
 

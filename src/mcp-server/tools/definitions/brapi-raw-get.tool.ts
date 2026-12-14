@@ -3,8 +3,8 @@
  * endpoint the goal-shaped tools don't cover (e.g. `/samples`, `/methods`,
  * `/scales`, `/crosses`). Returns the raw upstream envelope plus a routing
  * nudge when the target endpoint is covered by a curated tool. Its preview fits
- * loadLimit and a strict byte budget. Omitted fetched rows
- * stay in a canvas dataframe. Explicit paging stages only the requested page.
+ * loadLimit and a strict byte budget. The dataframe retains rows within the
+ * walk limits. Explicit paging stages only the requested page.
  *
  * @module mcp-server/tools/definitions/brapi-raw-get.tool
  */
@@ -29,7 +29,7 @@ import {
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { fenced, literal } from '../shared/markdown-literals.js';
-import { previewRawResult } from '../shared/raw-preview.js';
+import { previewRawResult, rawPageBounds } from '../shared/raw-preview.js';
 import { suggestForGet } from '../shared/raw-routing-hints.js';
 
 const PaginationSchema = z
@@ -63,7 +63,7 @@ const OutputSchema = z.object({
       'Emitted when a curated goal-shaped tool covers this endpoint, or takes the IDs it lists.',
     ),
   dataframe: DataframeHandleSchema.optional().describe(
-    'Every fetched row of a list result, staged when the inline preview omits rows. Explicit paging stages only the requested page.',
+    'List rows retained within the walk limits, staged when the inline preview omits rows. Explicit paging stages only the requested page.',
   ),
 });
 
@@ -71,7 +71,7 @@ type Output = z.infer<typeof OutputSchema>;
 
 export const brapiRawGet = tool('brapi_raw_get', {
   description:
-    'Passthrough to BrAPI GET /{path} without foreign-key resolution. List results (result array or result.data) return a leading preview within loadLimit and a 24,000-byte budget on each serialized row representation; an oversized first row returns no inline rows. Omitted fetched rows remain in a dataframe readable with brapi_dataframe_describe and brapi_dataframe_query. Explicit params.page/pageSize fetches only that upstream page, staging it if trimmed. Non-list results and envelope siblings are preserved. Emits a suggestion when a curated tool covers the endpoint.',
+    'Passthrough to BrAPI GET /{path} without foreign-key resolution. List results (result array or result.data) return a leading preview within loadLimit and a 24,000-byte budget on each serialized row representation; an oversized first row returns no inline rows. Use brapi_dataframe_describe and brapi_dataframe_query for omitted rows. Automatic walks stage up to 50 pages or 50,000 rows. Explicit params.page/pageSize fetches only that upstream page, staging it if trimmed. Non-list results and envelope siblings are preserved. Emits a suggestion when a curated tool covers the endpoint.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -180,7 +180,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
       .optional()
       .describe('Query parameters to append. Arrays are repeated per BrAPI convention.'),
     loadLimit: LoadLimitInput.describe(
-      'Cap on rows returned inline. Omit for the deployment default. Rows beyond the cap land in a dataframe; query with brapi_dataframe_query (SQL) instead of paging row-by-row.',
+      'Cap on rows returned inline. Omit for the deployment default. Use brapi_dataframe_query (SQL) for rows staged beyond the preview, up to the walk limits.',
     ),
   }),
   output: OutputSchema,
@@ -259,7 +259,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
         client,
         connection,
         ctx,
-        totalCount: envelope.metadata?.pagination?.totalCount,
+        ...rawPageBounds(envelope.metadata?.pagination),
         loadLimit,
         path,
         filters: (input.params ?? {}) as Record<string, unknown>,

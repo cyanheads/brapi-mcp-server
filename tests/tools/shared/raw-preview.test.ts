@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewRawResult } from '@/mcp-server/tools/shared/raw-preview.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
-import { BASE_URL, envelope, initTestServices, resetTestServices } from '../_tool-test-helpers.js';
+import { BASE_URL, initTestServices, resetTestServices } from '../_tool-test-helpers.js';
 
 describe('raw preview staging', () => {
   beforeEach(() => {
@@ -44,7 +44,7 @@ describe('raw preview staging', () => {
   it.each([false, true])(
     'stages oversized first rows with missing totals (nested=%s)',
     async (nested) => {
-      const { ctx, register, input } = harness();
+      const { ctx, register, input } = harness(undefined);
       const rows = [{ id: 'wide', value: 'é'.repeat(24_000) }];
       const output = await previewRawResult(
         nested ? { data: rows, other: true } : rows,
@@ -77,9 +77,10 @@ describe('raw preview staging', () => {
   it('does not falsely attribute a short first page to loadLimit and restarts ordered SQL at zero', async () => {
     const { ctx, register, input } = harness(2);
     const first = [{ id: 'z' }];
-    vi.spyOn(input.client, 'get').mockResolvedValue(
-      envelope({ data: [{ id: 'z' }, { id: 'a' }] }, { totalCount: 2 }),
-    );
+    vi.spyOn(input.client, 'get').mockResolvedValue({
+      result: { data: [{ id: 'z' }, { id: 'a' }] },
+      metadata: { pagination: { totalCount: 2, pageSize: 2, currentPage: 0, totalPages: 1 } },
+    });
     await previewRawResult(first, input, false);
     expect(register.mock.calls[0]?.[1].rows).toEqual([{ id: 'z' }, { id: 'a' }]);
     const { notice } = getEnrichment(ctx);
@@ -87,6 +88,23 @@ describe('raw preview staging', () => {
     expect(notice).not.toContain('loadLimit');
     expect(notice).toContain('OFFSET 0');
     expect(notice).toContain('rows actually shown');
+  });
+
+  it('discloses a raw walk ending inside the last upstream page', async () => {
+    const { ctx, input } = harness(50_001, 1);
+    const rows = Array.from({ length: 50_001 }, (_, id) => ({ id }));
+    vi.spyOn(input.client, 'get').mockResolvedValue({
+      result: { data: rows },
+      metadata: {
+        pagination: { totalCount: 50_001, pageSize: 50_001, currentPage: 0, totalPages: 1 },
+      },
+    });
+    const output = await previewRawResult([rows[0]], input, false);
+    expect(output.dataframe).toMatchObject({ rowCount: 50_000, maxRows: 50_000, truncated: true });
+    expect(getEnrichment(ctx)).toMatchObject({
+      warnings: [expect.stringContaining('row dataframe cap was reached')],
+      notice: expect.stringContaining('first 50000'),
+    });
   });
 
   it('preserves fetched wide rows when the page walk fails', async () => {

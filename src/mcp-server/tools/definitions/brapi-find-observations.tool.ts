@@ -70,6 +70,7 @@ import {
   type RawObservationRow,
   seasonLabel,
 } from '../shared/observations.js';
+import { paginationBound } from '../shared/pagination.js';
 
 const ObservationRowSchema = z
   .object({
@@ -832,7 +833,7 @@ async function probeObservationCount(args: {
       }),
     );
     const rows = extractRows<Record<string, unknown>>(envelope.result);
-    const totalCount = envelope.metadata?.pagination?.totalCount;
+    const totalCount = paginationBound(envelope.metadata?.pagination?.totalCount);
     const hasMore = typeof totalCount === 'number' && totalCount > rows.length && totalCount > 0;
     const result: LoadedRows<Record<string, unknown>> = { rows, hasMore, pagesFetched: 1 };
     if (totalCount !== undefined) result.totalCount = totalCount;

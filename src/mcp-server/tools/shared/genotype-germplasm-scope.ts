@@ -12,6 +12,7 @@ import { supportsMethod } from '@/services/capability-registry/supports-method.j
 import type { CallDescriptor } from '@/services/capability-registry/types.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import { buildRequestOptions, extractListRows, NonBlankString } from './find-helpers.js';
+import { PageWalk } from './pagination.js';
 
 /** Error exposed by both genotype tools when a requested scope cannot be established. */
 export const GERMPLASM_SCOPE_UNAVAILABLE = {
@@ -73,10 +74,7 @@ export async function resolveGenotypeGermplasmScope(
     endsAt: number,
   ): AsyncGenerator<{ id: string; row: Row }> {
     let searchId: string | undefined;
-    let count = 0;
-    let knownTotal: number | undefined;
-    let knownPages: number | undefined;
-    let effectivePageSize: number | undefined;
+    const walk = new PageWalk();
     const seen = new Set<string>();
     const route = method === 'POST' ? `POST /search/${entity}` : `GET /${entity}`;
     const idKey = entity === 'callsets' ? 'callSetDbId' : 'sampleDbId';
@@ -131,27 +129,12 @@ export async function resolveGenotypeGermplasmScope(
       remaining(endsAt);
       const rows = extractListRows(response.result);
       if (!rows) throw new IncompleteLookup(`${route} did not return a row list`);
-      const pagination = response.metadata?.pagination;
-      if (pagination?.currentPage !== undefined && pagination.currentPage !== page) {
-        throw new IncompleteLookup(`${route} returned the wrong page`);
-      }
-      const reportedSize = pagination?.pageSize;
-      if (reportedSize && reportedSize !== effectivePageSize) {
-        // A new size would change the offset for this and earlier pages.
-        if (page > 0 && (effectivePageSize !== undefined || count !== page * reportedSize)) {
-          throw new IncompleteLookup(`${route} changed its effective page size`);
-        }
-        effectivePageSize = reportedSize;
-      }
-      const { totalCount, totalPages } = pagination ?? {};
-      if (
-        (totalCount !== undefined && knownTotal !== undefined && totalCount < knownTotal) ||
-        (totalPages !== undefined && knownPages !== undefined && totalPages < knownPages)
-      ) {
+      const step = walk.advance(page, rows.length, pageSize, response.metadata?.pagination);
+      if (step === 'wrong_page') throw new IncompleteLookup(`${route} returned the wrong page`);
+      if (step === 'page_size_changed')
+        throw new IncompleteLookup(`${route} changed its effective page size`);
+      if (step === 'decreased_bounds')
         throw new IncompleteLookup(`${route} decreased its declared pagination bounds`);
-      }
-      knownTotal = totalCount ?? knownTotal;
-      knownPages = totalPages ?? knownPages;
       for (const row of rows) {
         const normalized = dialect.normalizeRow?.(entity, row) ?? row;
         const id = NonBlankString.safeParse(normalized[idKey]).data;
@@ -160,16 +143,8 @@ export async function resolveGenotypeGermplasmScope(
         seen.add(id);
         yield { id, row: normalized };
       }
-      count += rows.length;
-      const last =
-        knownPages !== undefined
-          ? page + 1 >= knownPages
-          : knownTotal !== undefined
-            ? count >= knownTotal
-            : rows.length < (effectivePageSize ?? pageSize);
-      if (last && (knownTotal === undefined || knownTotal === count)) return;
-      if (rows.length === 0 || last)
-        throw new IncompleteLookup(`${route} returned an incomplete page walk`);
+      if (step === 'last' || step === 'short_terminal') return;
+      if (step !== 'more') throw new IncompleteLookup(`${route} returned an incomplete page walk`);
     }
   }
 

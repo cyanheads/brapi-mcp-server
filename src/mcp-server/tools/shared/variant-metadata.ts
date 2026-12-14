@@ -18,6 +18,7 @@ import {
   buildRequestOptions,
   extractRows,
 } from './find-helpers.js';
+import { paginationBound } from './pagination.js';
 
 /** Per-variant coordinate metadata used to populate VCF/PLINK position columns. */
 export interface VariantMeta {
@@ -93,7 +94,7 @@ export async function collectVariantMetadata(
         if (!vid || !neededIds.has(vid)) continue;
         meta.set(vid, extractVariantMeta(r));
       }
-      totalPages = envelope.metadata?.pagination?.totalPages ?? page + 1;
+      totalPages = paginationBound(envelope.metadata?.pagination?.totalPages) ?? page + 1;
       page++;
       if (meta.size === neededIds.size) break;
       if (rows.length < VARIANT_METADATA_PAGE_SIZE) break;

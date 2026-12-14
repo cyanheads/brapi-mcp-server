@@ -11,7 +11,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
-  type McpError,
+  McpError,
   requestCancelled,
   serviceUnavailable,
 } from '@cyanheads/mcp-ts-core/errors';
@@ -69,6 +69,7 @@ import type { CallDescriptor, CapabilityProfile } from '@/services/capability-re
 import { getServerRegistry, type RegisteredServer } from '@/services/server-registry/index.js';
 import {
   BASE_URL,
+  connectTestServer,
   envelope,
   initTestServices,
   jsonResponse,
@@ -873,7 +874,7 @@ describe('maybeSpill — client-side row filter over the spill walk', () => {
   function chargeWalkPages(clock: { now: number }, stepMs: number): number[] {
     const served = fetcher.getMockImplementation()!;
     const walkTimeouts: number[] = [];
-    fetcher.mockImplementation(async (url: string, timeoutMs: number, ...rest: unknown[]) => {
+    fetcher.mockImplementation(async (url, timeoutMs, ...rest) => {
       const response = await served(url, timeoutMs, ...rest);
       if (new URL(String(url)).searchParams.get('pageSize') === '10') {
         walkTimeouts.push(timeoutMs);
@@ -1211,6 +1212,29 @@ describe('maybeSpill — client-side row filter over the spill walk', () => {
       );
     });
 
+    it.each([50_000, 50_001])(
+      'keeps a stable page size through the row cap with %i upstream rows',
+      async (total) => {
+        resetTestServices();
+        fetcher = initTestServices({ ...TEST_CONFIG, pageSize: 12_000 });
+        serve(things(total));
+        const warnings: string[] = [];
+        const result = await run(5, undefined, warnings);
+        expect(result.rowsScanned).toBe(50_000);
+        expect(result.fullRows.at(-1)?.id).toBe('t50000');
+        expect(result.dataframe).toMatchObject({ rowCount: 50_000, totalCount: total });
+        if (total === 50_000) {
+          expect(result.scanComplete).toBe(true);
+          expect(result.dataframe?.truncated).toBeUndefined();
+          expect(warnings).toEqual([]);
+        } else {
+          expect(result.scanComplete).toBe(false);
+          expect(result.dataframe).toMatchObject({ truncated: true, maxRows: 50_000 });
+          expect(warnings).toEqual([expect.stringContaining('row dataframe cap was reached')]);
+        }
+      },
+    );
+
     it('warns when the row cap ends the walk', async () => {
       resetTestServices();
       fetcher = initTestServices({ ...TEST_CONFIG, pageSize: 5_000 });
@@ -1501,7 +1525,7 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
         throw new Error(`Unexpected path: ${url}`);
       },
     );
-    tokenFetch = vi.fn(async (input: RequestInfo | URL) => {
+    tokenFetch = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       throw new Error(`Unmocked global fetch: ${String(input)}`);
     });
     vi.stubGlobal('fetch', tokenFetch);
@@ -1518,7 +1542,7 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
 
   /** Answer `/token` on the env host with `status` and `body`. */
   function serveToken(status: number, body: unknown): void {
-    tokenFetch.mockImplementation(async (input: RequestInfo | URL) => {
+    tokenFetch.mockImplementation(async (input: Parameters<typeof fetch>[0]) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
       if (url.hostname !== ENV_HOST || url.pathname !== '/brapi/v2/token') {
         throw new Error(`Unmocked global fetch: ${url.href}`);
@@ -1605,7 +1629,7 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
     const sessionCtx = contextFor({ sessionId: 's-a' });
     await requireRegisteredConnection(sessionCtx, undefined);
     const connectCtx = contextFor({ sessionId: 's-a' });
-    await brapiConnect.handler(brapiConnect.input.parse({}), connectCtx);
+    await connectTestServer(connectCtx, {});
     expect(await keys(sessionCtx)).toEqual(['brapi/conn/sess/s-a/default']);
     expect(await keys(sessionCtx)).toEqual(await keys(connectCtx));
 
@@ -1658,7 +1682,7 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
   it('a token endpoint that never answers registers nothing and fails as a retryable Timeout', async () => {
     configureSgnAlias();
     tokenFetch.mockImplementation(
-      (input: RequestInfo | URL, init?: RequestInit) =>
+      (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
         new Promise<Response>((_, reject) => {
           const url = new URL(String(input instanceof Request ? input.url : input));
           if (url.hostname !== ENV_HOST) reject(new Error(`Unmocked global fetch: ${url.href}`));
@@ -1669,7 +1693,8 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
     );
     const ctx = contextFor();
 
-    const err = await requireRegisteredConnection(ctx, 'ops').catch((e: unknown) => e as McpError);
+    const err = await requireRegisteredConnection(ctx, 'ops').catch((e: unknown) => e);
+    expect.assert(err instanceof McpError);
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.Timeout,
       data: { retryable: true, recovery: { hint: expect.stringContaining('not answering') } },
@@ -1839,9 +1864,9 @@ describe('first-use registration error contracts (#59)', () => {
     'private_address_blocked',
   ];
   type ContractEntry = { reason: string; recovery: string; when: string };
-  const reasonsOf = (def: { errors?: ReadonlyArray<{ reason: string }> }) =>
+  const reasonsOf = (def: { errors?: ReadonlyArray<{ reason: string }> | undefined }) =>
     (def.errors ?? []).map((entry) => entry.reason);
-  const entryOf = (def: { errors?: ReadonlyArray<ContractEntry> }, reason: string) => {
+  const entryOf = (def: { errors?: ReadonlyArray<ContractEntry> | undefined }, reason: string) => {
     const entry = def.errors?.find((e) => e.reason === reason);
     if (!entry) throw new Error(`no '${reason}' entry`);
     return entry;
@@ -1872,6 +1897,7 @@ describe('first-use registration error contracts (#59)', () => {
   it.each(connectionScoped.map((def) => [def.name, def] as const))(
     '%s points an auth wall at credentials and back at itself',
     (name, def) => {
+      expect.assert(name);
       const isTool = !name.startsWith('brapi-');
       for (const reason of ['upstream_unauthorized', 'upstream_forbidden']) {
         const { recovery } = entryOf(def, reason);
