@@ -284,9 +284,7 @@ export const brapiDataframeQuery = tool('brapi_dataframe_query', {
     }
 
     const cap = Math.min(input.preview ?? Infinity, bridge.queryRowLimit(input.rowLimit));
-    const selection = selectPreviewRows(result.rows, cap, (rows) =>
-      renderQueryRows(rows, typedColumns),
-    );
+    const selection = selectPreviewRows(result.rows, cap, renderQueryRows);
     const out: z.infer<typeof OutputSchema> = {
       rowCount: result.rowCount,
       columns: typedColumns,
@@ -366,23 +364,18 @@ function renderQuery(result: z.infer<typeof OutputSchema>): string {
     return lines.join('\n');
   }
   lines.push('');
-  lines.push(renderQueryRows(result.rows, result.columns));
+  lines.push(renderQueryRows(result.rows));
   return lines.join('\n');
 }
 
-function renderQueryRows(
-  rows: readonly Record<string, unknown>[],
-  columns: readonly { name: string }[],
-): string {
+function renderQueryRows(rows: readonly Record<string, unknown>[]): string {
   const lines = ['## Rows'];
   for (const [i, row] of rows.entries()) {
     lines.push('');
     lines.push(`### Row ${i + 1}`);
-    for (const col of columns) {
-      const value = row[col.name];
-      if (value === undefined || value === null) continue;
+    for (const [name, value] of Object.entries(row)) {
       const rendered = typeof value === 'object' ? JSON.stringify(value) : String(value);
-      lines.push(literal`- **${col.name}:** ${rendered}`);
+      lines.push(literal`- **${name}:** ${rendered}`);
     }
   }
   return lines.join('\n');

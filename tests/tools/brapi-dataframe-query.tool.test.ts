@@ -7,7 +7,6 @@
  */
 
 import { tmpdir } from 'node:os';
-import type { RequestContext } from '@cyanheads/mcp-ts-core';
 import {
   CanvasRegistry,
   DataCanvas,
@@ -21,7 +20,7 @@ import type { ServerConfig } from '@/config/server-config.js';
 import { brapiDataframeQuery } from '@/mcp-server/tools/definitions/brapi-dataframe-query.tool.js';
 import { initCanvasBridge, resetCanvasBridge } from '@/services/canvas-bridge/index.js';
 import { FakeDataCanvas } from '../services/_fake-canvas.js';
-import { TEST_CONFIG } from './_tool-test-helpers.js';
+import { firstText, TEST_CONFIG } from './_tool-test-helpers.js';
 
 /** Error envelope fields `runToolContract` surfaces on a failed call. */
 interface ErrorEnvelope {
@@ -39,7 +38,7 @@ function errorOf(res: { structuredContent?: unknown }): NonNullable<ErrorEnvelop
 }
 
 function recoveryFor(reason: string): string {
-  const entry = brapiDataframeQuery.errors.find((e) => e.reason === reason);
+  const entry = brapiDataframeQuery.errors?.find((e) => e.reason === reason);
   if (!entry) throw new Error(`no contract entry for ${reason}`);
   return entry.recovery;
 }
@@ -243,7 +242,7 @@ describe('brapi_dataframe_query error contract against a real DuckDB canvas', ()
 
   afterEach(async () => {
     resetCanvasBridge();
-    await canvas.shutdown({ requestId: 'test-shutdown', timestamp: '' } as RequestContext);
+    await canvas.shutdown(createMockContext({ requestId: 'test-shutdown' }));
   });
 
   async function callTool(input: Record<string, unknown>) {
@@ -287,7 +286,9 @@ describe('brapi_dataframe_query error contract against a real DuckDB canvas', ()
       };
       expect(sc.rows.length).toBeGreaterThan(0);
       expect(Buffer.byteLength(JSON.stringify(sc.rows))).toBeLessThanOrEqual(24_000);
-      const rendered = brapiDataframeQuery.format(sc)[0]?.text ?? '';
+      const rendered = firstText(
+        brapiDataframeQuery.format?.(brapiDataframeQuery.output.parse(sc)),
+      );
       expect(
         Buffer.byteLength(JSON.stringify(rendered.slice(rendered.indexOf('## Rows')))),
       ).toBeLessThanOrEqual(24_000);
@@ -477,13 +478,13 @@ describe('brapi_dataframe_query preview ceiling against a real DuckDB canvas', (
 
   afterEach(async () => {
     resetCanvasBridge();
-    await canvas?.shutdown({ requestId: 'test-shutdown', timestamp: '' } as RequestContext);
+    await canvas?.shutdown(createMockContext({ requestId: 'test-shutdown' }));
     canvas = undefined;
   });
 
   /** Stage a 3,000-row table, then pin every call to that canvas (runToolContract gives each call fresh state). */
   async function run(input: Record<string, unknown>, config: ServerConfig = TEST_CONFIG) {
-    await canvas?.shutdown({ requestId: 'test-shutdown', timestamp: '' } as RequestContext);
+    await canvas?.shutdown(createMockContext({ requestId: 'test-shutdown' }));
     canvas = createDuckdbCanvas();
     const bridge = initCanvasBridge(canvas, config);
     const instance = await bridge.getInstance(createMockContext());
@@ -562,6 +563,31 @@ describe('brapi_dataframe_query preview ceiling against a real DuckDB canvas', (
 });
 
 describe('brapi_dataframe_query format', () => {
+  it('keeps row values absent from column metadata on both surfaces', async () => {
+    vi.spyOn(fakeBridge(), 'query').mockResolvedValue({
+      rows: [
+        { id: 1, extra: 'first' },
+        { id: 2, extra: null },
+      ],
+      columns: ['id'],
+      rowCount: 2,
+    });
+    const res = await runToolContract(brapiDataframeQuery, { sql: 'SELECT * FROM t' });
+    expect(res.structuredContent).toMatchObject({
+      rows: [
+        { id: 1, extra: 'first' },
+        { id: 2, extra: null },
+      ],
+    });
+    const text = res.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n');
+    expect(text).toContain('**extra:** first');
+    expect(text).toContain('**extra:** null');
+    resetCanvasBridge();
+  });
+
   it('bounds wide multibyte rows on both wire surfaces and keeps the effective row cap', async () => {
     const rows = Array.from({ length: 30 }, (_, n) => ({ n, value: 'é'.repeat(1000) }));
     vi.spyOn(fakeBridge(), 'query').mockResolvedValue({
