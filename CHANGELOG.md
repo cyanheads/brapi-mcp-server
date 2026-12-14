@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.1](changelog/0.13.x/0.13.1.md) — 2026-12-14
+
+Long phenotype matrices retain field design across standard and embedded observation reads.
+
 ## [0.13.0](changelog/0.13.x/0.13.0.md) — 2026-11-27 · ⚠️ Breaking
 
 Verifies germplasm scope before genotype reads and reports variable metadata, text ranks, and study scope from the data the upstream can establish.
