@@ -7,13 +7,7 @@
  */
 
 export type FilterType =
-  | 'string'
-  | 'integer'
-  | 'number'
-  | 'boolean'
-  | 'date'
-  | 'string[]'
-  | 'integer[]';
+  'string' | 'integer' | 'number' | 'boolean' | 'date' | 'string[]' | 'integer[]';
 
 export interface FilterDescriptor {
   description: string;

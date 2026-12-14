@@ -37,11 +37,7 @@ const BREEDBASE_HOSTS = [
  * - `fallback` — nothing matched; defaulted to the `spec` passthrough.
  */
 export type DialectDetectionSource =
-  | 'env-override'
-  | 'url-pattern'
-  | 'server-name'
-  | 'organization-name'
-  | 'fallback';
+  'env-override' | 'url-pattern' | 'server-name' | 'organization-name' | 'fallback';
 
 export interface DialectDetection {
   id: string;

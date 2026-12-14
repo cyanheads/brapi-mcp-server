@@ -121,8 +121,7 @@ export const PRIVATE_ADDRESS_BLOCKED_REASON = 'private_address_blocked' as const
  * `searchResultsDbId` that the caller polls via getSearchResults.
  */
 export type SearchResponse<T> =
-  | { kind: 'sync'; envelope: BrapiEnvelope<T> }
-  | { kind: 'async'; searchResultsDbId: string };
+  { kind: 'sync'; envelope: BrapiEnvelope<T> } | { kind: 'async'; searchResultsDbId: string };
 
 /** Raw bytes returned from a binary fetch (e.g. image content). */
 export interface BinaryResponse {
