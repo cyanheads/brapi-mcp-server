@@ -93,6 +93,7 @@ const tools = [
 await createApp({
   name: 'brapi-mcp-server',
   title: 'brapi-mcp-server',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   // `brapi_submit_observations` gates apply-mode writes on a `ctx.requestInput`
   // confirmation round trip, which a 2025-era HTTP client can only answer on a
   // durable session — and per-session isolation keys off `ctx.sessionId`. `require`

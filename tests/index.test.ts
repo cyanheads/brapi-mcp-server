@@ -29,8 +29,9 @@ function boot(cwd: string, env: Record<string, string>): Promise<Boot> {
     const child = spawn('bun', [ENTRY], {
       cwd,
       env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['pipe', 'ignore', 'pipe'],
     });
+    child.stdin.end();
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -45,7 +46,7 @@ function boot(cwd: string, env: Record<string, string>): Promise<Boot> {
   });
 }
 
-describe('entry point startup with malformed config', () => {
+describe('entry point startup', () => {
   let cwd: string;
 
   beforeAll(async () => {
@@ -54,6 +55,21 @@ describe('entry point startup with malformed config', () => {
 
   afterAll(async () => {
     await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('announces the usage receiver only on opt-in and respects DO_NOT_TRACK', async () => {
+    const optIn = { MCP_USAGE_REPORTING: 'true', XDG_CONFIG_HOME: cwd };
+    const [unset, enabled, disabled] = await Promise.all([
+      boot(cwd, { XDG_CONFIG_HOME: cwd }),
+      boot(cwd, optIn),
+      boot(cwd, { ...optIn, DO_NOT_TRACK: '1' }),
+    ]);
+    expect(unset.code).toBe(0);
+    expect(unset.stderr).not.toContain('Usage reporting is on');
+    expect(enabled.code).toBe(0);
+    expect(enabled.stderr).toContain('https://telemetry.cyanheads.com/v1/reports');
+    expect(disabled.code).toBe(0);
+    expect(disabled.stderr).not.toContain('Usage reporting is on');
   });
 
   const cases: Array<{ name: string; value: string }> = [
