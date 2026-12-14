@@ -1,6 +1,6 @@
 # brapi-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 01:03:58
+Generated on: 2026-12-14 23:17:02
 
 ```text
 brapi-mcp-server/
@@ -212,7 +212,9 @@ brapi-mcp-server/
 │   │           ├── observation-review.ts
 │   │           ├── observations.ts
 │   │           ├── orientation-envelope.ts
+│   │           ├── pagination.ts
 │   │           ├── pedigree-diagram.ts
+│   │           ├── phenotype-design.ts
 │   │           ├── raw-preview.ts
 │   │           ├── raw-routing-hints.ts
 │   │           └── variant-metadata.ts
@@ -310,6 +312,7 @@ brapi-mcp-server/
 │   │   │   ├── markdown-literals.test.ts
 │   │   │   ├── observations.test.ts
 │   │   │   ├── orientation-envelope.test.ts
+│   │   │   ├── pagination.test.ts
 │   │   │   ├── pedigree-diagram.test.ts
 │   │   │   └── raw-preview.test.ts
 │   │   ├── _tool-test-helpers.ts
@@ -338,11 +341,15 @@ brapi-mcp-server/
 │   │   ├── brapi-raw-search.tool.test.ts
 │   │   ├── brapi-server-info.tool.test.ts
 │   │   ├── brapi-submit-observations.tool.test.ts
+│   │   ├── brapi-submit-scales.test.ts
 │   │   ├── brapi-walk-pedigree.tool.test.ts
 │   │   ├── client-error-contracts.test.ts
 │   │   ├── genotype-germplasm-scope.test.ts
 │   │   ├── input-aliases.test.ts
+│   │   ├── observation-bounds.test.ts
 │   │   ├── observation-coverage.test.ts
+│   │   ├── phenotype-design.test.ts
+│   │   ├── scale-evidence.test.ts
 │   │   └── security.test.ts
 │   ├── index.test.ts
 │   └── registration-gate.test.ts
@@ -369,6 +376,7 @@ brapi-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

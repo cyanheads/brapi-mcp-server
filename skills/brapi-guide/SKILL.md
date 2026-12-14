@@ -4,7 +4,7 @@ description: Use brapi_* tools to compare plant-breeding phenotypes across studi
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -27,7 +27,7 @@ Keep every BrAPI ID with the upstream connection that produced it. If comparing 
 
 - Before concluding that a study or measurement is absent, check the scan and its filters. A limited discovery, ignored filter, failed study, or incomplete scan leaves coverage unresolved. Treat a completed empty result as evidence only within the scope actually checked.
 - Before pooling values, compare the variables' scales, units, and methods. Convert compatible units explicitly and keep incompatible measurements separate.
-- Check the available tools before planning file export, cleanup, or observation submission. Dataframe file export requires a configured stdio server, while drop and observation submission are opt-in. Preview observations first. Review the `flagged` count, each `perRowWarnings` item, and warnings about incomplete checks with the user before asking for apply confirmation.
+- Check the available tools before planning file export, cleanup, or observation submission. Dataframe file export requires a configured stdio server, while drop and observation submission are opt-in. Preview observations first. Review the `flagged` count, each `perRowWarnings` item, and warnings about incomplete checks with the user before asking for apply confirmation. A scale check can succeed with study membership still unverified. In that case, check the study's variable list before treating a variable as assigned.
 
 ## Workflows
 
@@ -37,7 +37,9 @@ Start with `brapi_find_studies { variables }` to find candidate studies that rec
 
 Read `coverage` in the performance or matrix result. Contributing studies have collected measurements. Empty, failed, partial, and unprocessed studies have distinct outcomes. An incomplete scoped-unit scan can leave additional studies unseen.
 
-Use `brapi_build_phenotype_matrix` with long form and `aggregate: "all"` to preserve study IDs, observation and unit IDs, categorical values, and replicate rows. Use `designLegend` to identify field design columns from embedded units. A wide matrix pools across studies by germplasm and variable. Use `countLegend` to read the number of values used in each pooled cell. To compare studies separately, group long rows by study, germplasm, and variable. Preserve measured zeros.
+Use `brapi_build_phenotype_matrix` with long form and `aggregate: "all"` to preserve study IDs, observation and unit IDs, categorical values, and replicate rows. Keep `studyDbId` and `observationUnitDbId` together to distinguish plots of the same germplasm. Find blocks and field replicates through `designLegend`. The `replicateIndex` column records encounter order. Check unit lookup warnings before excluding plots with null design values, even when all observations were collected.
+
+A wide matrix pools across studies by germplasm and variable. Use `countLegend` to read the number of values used in each pooled cell. To compare studies separately, group long rows by study, germplasm, and variable. Preserve measured zeros.
 
 ### Find germplasm and select variables
 

@@ -2,9 +2,9 @@
 
 **Server:** brapi-mcp-server
 **Version:** 0.13.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0 (protocol revisions 2026-07-28 and 2025-*)
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -102,6 +102,8 @@ export const brapiConnect = tool('brapi_connect', {
 
 `find_*` tools share a pattern: pull one page (usually capped at `loadLimit`; germplasm text scans use configured `pageSize`), walk the remaining pages when it shows more exist (the upstream `totalCount` exceeds it, or, with no `totalCount`, it came back full), compute distributions across the full matched set, and return the leading rows within both `loadLimit` and the 24,000-byte inline budget (`INLINE_RESULTS_BUDGET_BYTES`, via `selectInlineRows`). Whenever `results` holds fewer rows than matched, `maybeSpill` materializes the matched set as a canvas dataframe and returns a handle; `discloseInlineTrim` reports the cut as `truncated` / `shown` / `cap` plus one notice naming the bound that fired and, via `stagedDataframeNotice`, the staged table with `brapi_dataframe_describe` / `brapi_dataframe_query`. Every tool that stages a dataframe carries that pointer in its `notice`. `brapi_find_genotype_calls` already uses `truncated` for its pull cap, so it reports the cut through `shown` / `cap` and `inlineTrimNotice`. Spilled rows live in DuckDB only — there is no parallel JSON store. Canvas is mandatory: `src/index.ts` loads `.env` (`parseConfig()`), defaults an unset or empty `CANVAS_PROVIDER_TYPE` to `duckdb`, and startup fails closed when `core.canvas` is undefined (`CANVAS_PROVIDER_TYPE=none`).
 
+Treat negative pagination totals as unknown when deriving counts or completion. Preserve the original metadata in raw responses. A smaller reported page size can describe the rows served on a final page. Check the retained bounds and row identities before accepting it.
+
 CanvasBridge resolves its stored tenant or session pointer through `DataCanvas.acquireShared`, so concurrent first stagings reuse one canvas. Empty genotype matrices pass an explicit column schema through the same registration and provenance path.
 
 ```ts
@@ -147,7 +149,7 @@ When scalar GET filters need multiple combinations and POST cannot serve the lis
 
 ### Raw and SQL previews
 
-`brapi_raw_get`, `brapi_raw_search`, and `brapi_dataframe_query` use `selectPreviewRows` to bound both the UTF-8 JSON array and serialized rendered row section to 24,000 bytes, including escaping and markers. These previews return zero rows when the first row is oversized; finders retain their first-row exception through `selectInlineRows`. Raw tools stage every omitted fetched row, preserve envelope siblings, and never auto-walk explicit upstream pages. Query keeps full `registerAs` materialization and typed columns; `shown` is the delivered count and `cap` the effective row ceiling from `CanvasBridge.queryRowLimit`. Ordered SQL scans start at OFFSET 0 and advance by actual delivered counts; zero shown requires a narrower projection or aggregation. The byte bound applies to row representations, not the whole envelope.
+`brapi_raw_get`, `brapi_raw_search`, and `brapi_dataframe_query` use `selectPreviewRows` to bound both the UTF-8 JSON array and serialized rendered row section to 24,000 bytes, including escaping and markers. These previews return zero rows when the first row is oversized; finders retain their first-row exception through `selectInlineRows`. Raw tools stage omitted rows within the walk limits, preserve envelope siblings, and never auto-walk explicit upstream pages. Query keeps full `registerAs` materialization and typed columns; `shown` is the delivered count and `cap` the effective row ceiling from `CanvasBridge.queryRowLimit`. Ordered SQL scans start at OFFSET 0 and advance by actual delivered counts; zero shown requires a narrower projection or aggregation. The byte bound applies to row representations, not the whole envelope.
 
 ### Server config
 
@@ -202,7 +204,7 @@ Handlers receive a unified `ctx` object. Currently used surface:
 | `ctx.requestInput` / `ctx.inputs` | Multi-round-trip input. `brapi_submit_observations` gates apply-mode writes on a `confirm` elicitation behind a consent record (`api-context` § Consent gates): asking stores `{ operation, clientId, subject, target, contentHash }` in `ctx.state` under `brapi/consent/<uuid>` (600 s TTL) and returns the id as `requestState`; each call first redeems (reads and deletes) the record its `requestState` names. An answer counts only when that record matches this caller, base URL + `studyDbId`, and the SHA-256 of the rows — anything else asks again. On the matching round a declined, cancelled, or unparseable answer is terminal (`user_declined`). `force: true` skips the round. Redemption is single-use against a sequential replay only (no atomic `ctx.state.take` yet), and a multi-instance HTTP deployment needs shared storage (`filesystem`, `supabase`, `cloudflare-d1`) for the record. |
 | `ctx.enrich` | Success-path agent context. `brapi_dataframe_query`, `brapi_build_phenotype_matrix`, and the seven filter finders (through `discloseInlineTrim`) disclose capped results with `ctx.enrich.truncated({ shown, cap, guidance })`. |
 
-`ctx.fail(reason, …)` is the typed thrower keyed off declared `errors[]` contracts — declared by every tool except `brapi_dataframe_drop` (24) and all 6 resources today. The framework fills the matching contract entry's recovery hint into `data.recovery.hint` on the wire, for service throws carrying `data.reason` too. `brapi_get_image` emits bytes once through `ctx.content.image(data, mimeType)`; structured output and `format()` carry metadata only. Both byte sources normalize MIME case/parameters and require `image/*`, using metadata only when response MIME is absent; non-image bytes are per-ID errors, preserving successful siblings.
+`ctx.fail(reason, …)` is the typed thrower keyed off declared `errors[]` contracts. All six resources and 24 tools declare one. The exceptions are `brapi_dataframe_drop` and `brapi_federated_find`, which uses the selected finder's contract for each alias. The framework fills the matching contract entry's recovery hint into `data.recovery.hint` on the wire, for service throws carrying `data.reason` too. `brapi_get_image` emits bytes once through `ctx.content.image(data, mimeType)`. Structured output and `format()` carry metadata only. Both byte sources normalize MIME case/parameters and require `image/*`, using metadata only when response MIME is absent. Non-image bytes are per-ID errors, preserving successful siblings.
 
 `brapi_walk_pedigree` keeps graph-terminal `leafCount` separate from `confirmedLeafCount` (successful empty lookups on all reached sides). Its bounded `frontier` identifies unresolved node/side outcomes; large frontiers stage separately. Nodes and edges each use `selectPreviewRows` with their actual renderer, retaining the discovered graph when trimmed. Safety-capped graph handles/provenance declare partial coverage; diagrams use only that discovered graph. Fetched omitted relatives stage separately with ordinal, expansionNodeDbId and side. SQL retrieval projects IDs/side, orders by ordinal, starts at OFFSET 0 and advances by actual delivered rows; zero rows requires a narrower projection or aggregation. Unknown unrequested-relative counts remain unknown; there is no automatic continuation.
 
@@ -210,9 +212,9 @@ Handlers receive a unified `ctx` object. Currently used surface:
 
 ### Analysis and observation review
 
-Long phenotype matrices retain observation IDs, unit IDs, and available embedded field design. `designLegend` maps SQL column names to relationship levels. Wide cells pool by germplasm and variable across studies and `countLegend` maps value columns to the count of contributing values. `replicateIndex` preserves encounter order.
+Long phenotype matrices retain observation IDs, unit IDs and field design from the observation or its unit. Reuse embedded positions. For standard rows missing positions, match by study and observation unit ID. A failed design lookup leaves observation coverage intact. `designLegend` maps SQL column names to relationship levels. Wide cells pool by germplasm and variable across studies and `countLegend` maps value columns to the count of contributing values. `replicateIndex` preserves encounter order.
 
-Observation submission reviews available scale and study membership metadata. `flagged` counts warned rows once, and the apply confirmation displays it. Review findings are advisory and preserve the existing routing and consent gate.
+Observation submission checks scales independently of study membership. When the server ignores study scope, look up submitted variable IDs within the companion budget. An exact match supplies scale metadata only. Leave membership unverified and `knownVariableCount` at zero. `flagged` counts warned rows once, and the apply confirmation displays it. Review findings are advisory and preserve the existing routing and consent gate.
 
 The first five distinct image IDs and first twenty distinct pedigree roots are processed in caller order. `deferredImageDbIds` and `deferredRoots` carry the remainder. A positive pedigree depth above ten uses ten and echoes the effective depth as `maxDepth`.
 
@@ -310,9 +312,11 @@ src/
         connect-auth-schema.ts            # Tagged-union auth input
         orientation-envelope.ts           # Shared envelope builder + formatter
         find-helpers.ts                   # Alias / loadLimit / extraFilters fragments, mergeFilters, maybeSpill, DataframeHandleSchema
+        pagination.ts                     # Interpret BrAPI totals and page sizes across a walk
         raw-routing-hints.ts              # Routing nudges emitted by raw_get / raw_search when a curated tool exists
         canvas-columns.ts                 # SQL-safe column-name sanitizer + variableLegend builder (shared by matrix tools)
         observations.ts                   # Study-anchored observation pull shared by phenotype-matrix and germplasm-performance
+        phenotype-design.ts               # Join field positions to long phenotype rows by study and observation unit
         observation-review.ts             # Advisory scale and study membership checks for observation submission
         genotype-calls.ts                 # Async genotype-call collector shared by find-genotype-calls and export-genotype-matrix
         genotype-germplasm-scope.ts       # Resolve germplasm to verified call-set IDs before a genotype search
@@ -411,7 +415,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run build` | Compile TypeScript |
 | `bun run rebuild` | Clean + build |
 | `bun run clean` | Remove build artifacts |
-| `bun run devcheck` | Lint + format + typecheck + security + changelog sync |
+| `bun run devcheck` | Lint, format, typecheck source, tests and scripts, audit dependencies and check changelog sync |
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run list-skills` | Print the skill index for this project (name, version, description) |
@@ -419,7 +423,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Check env-var parity, Dockerfile build platform, MCPB exclusions, plugin manifests, and published skills |
+| `bun run lint:packaging` | Check the package author, env-var parity, Dockerfile build platform, MCPB exclusions, plugin manifests, and published skills |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run start` | Production mode — defers transport selection to `MCP_TRANSPORT_TYPE` (stdio default) |
@@ -434,7 +438,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`bun run bundle` produces a self-contained `.mcpb` for Claude Desktop. After `mcpb clean`, `scripts/clean-mcpb.ts` removes dependency-shipped agent docs, node-gyp intermediates, and build-only files, then includes every native platform package declared by the installed `@duckdb/node-bindings` manifest. `scripts/mcpb-duckdb-bindings.ts` supplies the inventory to the cleaner and packaging linter; the linter requires each package's manifest, native addon, and shared library.
+`bun run bundle` produces a self-contained `.mcpb` for Claude Desktop. After `mcpb clean`, `scripts/clean-mcpb.ts` removes dependency-shipped agent docs, dependency test suites, node-gyp intermediates, and build-only files, then includes every native platform package declared by the installed `@duckdb/node-bindings` manifest. `scripts/mcpb-duckdb-bindings.ts` supplies the inventory to the cleaner and packaging linter; the linter requires each package's manifest, native addon, and shared library.
 
 DuckDB is mandatory for BrAPI's staged results. Preserve this packaging behavior when syncing framework scripts: stripping all native bindings leaves a server that starts but cannot stage data, and setting `CANVAS_PROVIDER_TYPE=none` prevents startup. Verify the extracted bundle by staging rows and querying their dataframe, not only initializing MCP. The GitHub release asset carries the complete native inventory; `server.json` registers the npm package. MCPB runs over stdio.
 
@@ -490,7 +494,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When schema-level regex/length matters, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage — no `console`, no direct persistence access
@@ -504,6 +508,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] Tests include at least one sparse upstream payload (fields omitted) alongside the happy path
 - [ ] Registered in the `tools` array of `createApp()` in `src/index.ts`
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
