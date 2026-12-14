@@ -6,7 +6,7 @@
  *
  *   1. `mcpb clean <bundle>` — official dev-dependency prune + manifest
  *      validation (a measured real-world bundle dropped 61 MB → 12.9 MB).
- *   2. Exact-name strip of three entry classes nested under `node_modules/`,
+ *   2. Exact-name strip of four entry classes nested under `node_modules/`,
  *      which root-anchored `.mcpbignore` patterns cannot reach by design
  *      (cyanheads/mcp-ts-core#146, cyanheads/mcp-ts-core#207):
  *        a. Dependency-shipped agent docs at an installed package's root —
@@ -19,6 +19,7 @@
  *        c. Build-only package files — mcp-ts-core's `changelog/`, `config/`,
  *           `scripts/`, `templates/`, `biome.json`, and `vitest.config.base.mjs`,
  *           and better-sqlite3's `deps/` and `src/` C sources (cyanheads/mcp-ts-core#791).
+ *        d. Dependency test suites at a package root and test/spec scripts.
  *   3. Replace the build host's DuckDB bindings with every platform package
  *      declared by the installed DuckDB loader. The canvas requires DuckDB.
  *   4. Verify the pruned entries are gone and the DuckDB inventory is complete.
@@ -40,6 +41,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -47,7 +49,11 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { missingDuckDbBindingEntries, readDuckDbBindings } from './mcpb-duckdb-bindings.ts';
+import {
+  isNestedDuckDbBinding,
+  missingDuckDbBindingEntries,
+  readDuckDbBindings,
+} from './mcpb-duckdb-bindings.ts';
 
 /**
  * Agent-doc entries under `node_modules/` that must not ship in a bundle: a
@@ -108,6 +114,29 @@ export const NODE_GYP_OUTPUT =
 export const BUILD_ONLY_ENTRY =
   /^node_modules\/(?:.+\/node_modules\/)?(?:@cyanheads\/mcp-ts-core\/(?:(?:changelog|config|scripts|templates)\/|(?:biome\.json|vitest\.config\.base\.mjs)$)|better-sqlite3\/(?:deps|src)\/)/;
 
+/**
+ * Dependency test suites that must not ship in a bundle: a `test/`, `tests/`,
+ * or `__tests__/` directory at the root of an installed package
+ * (`node_modules/<name>/` or `node_modules/@scope/<name>/`, at any nesting
+ * depth), and a file named `*.test.<ext>` or `*.spec.<ext>` for a JavaScript or
+ * TypeScript `<ext>` anywhere under `node_modules/`.
+ * KEEP IN SYNC with `TEST_SUITE_ENTRY` in `scripts/lint-packaging.ts`
+ * (post-bundle content check) — edit both literals together. The assertion that
+ * they match lives in the mcp-ts-core repository's own test suite; `tests/` is
+ * not part of the published package, so nothing enforces the pair in a server
+ * these scripts were copied into.
+ *
+ * Matching is positional, as for `AGENT_DOC_ENTRY`: a `tests/` directory below
+ * a package root can be runtime code (the `cloudflare` SDK requires
+ * `resources/zero-trust/dex/tests/` when it loads), and a package named `test`
+ * or `tests` is a package, not a test directory. `spec/` directories and data
+ * files such as `*.test.json` are left alone. mcp-ts-core's own
+ * `templates/tests/` falls in this class and the build-only one; the strip
+ * names each entry once.
+ */
+export const TEST_SUITE_ENTRY =
+  /^node_modules\/(?:.+\/node_modules\/)?(?:@[^/]+\/[^/]+|[^@/][^/]*)\/(?:test|tests|__tests__)\/|^node_modules\/.*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
 /** Filter a bundle entry listing down to the agent-doc entries to strip. */
 export function filterAgentDocEntries(entries: string[]): string[] {
   return entries.filter((entry) => AGENT_DOC_ENTRY.test(entry));
@@ -134,6 +163,11 @@ export function filterBuildOnlyEntries(entries: string[]): string[] {
   return entries.filter((entry) => BUILD_ONLY_ENTRY.test(entry));
 }
 
+/** Filter a bundle entry listing down to the dependency test-suite entries to strip. */
+export function filterTestSuiteEntries(entries: string[]): string[] {
+  return entries.filter((entry) => TEST_SUITE_ENTRY.test(entry));
+}
+
 /** Listing a 12k-entry bundle exceeds execFileSync's 1 MB default buffer. */
 const MAX_LIST_BUFFER = 64 * 1024 * 1024;
 
@@ -148,7 +182,7 @@ function listEntries(bundle: string): string[] {
     maxBuffer: MAX_LIST_BUFFER,
     timeout: COMMAND_TIMEOUT_MS,
   })
-    .split('\n')
+    .split(/\r?\n/)
     .filter((line) => line.length > 0);
 }
 
@@ -224,17 +258,22 @@ function main(): void {
   const bundle = join(scratch, basename(original));
   try {
     copyFileSync(original, bundle);
-    run('npx', ['-y', '@anthropic-ai/mcpb', 'clean', bundle]);
+    const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    run(npxBin, ['-y', '@anthropic-ai/mcpb', 'clean', bundle]);
 
     const entries = listEntries(bundle);
     const agentDocs = filterAgentDocEntries(entries);
     const nodeGyp = filterNodeGypBuildEntries(entries);
     const buildOnly = filterBuildOnlyEntries(entries);
-    const oldBindings = entries.filter((entry) =>
-      entry.startsWith('node_modules/@duckdb/node-bindings-'),
+    const testSuites = filterTestSuiteEntries(entries);
+    const oldBindings = entries.filter(
+      (entry) =>
+        entry.startsWith('node_modules/@duckdb/node-bindings-') || isNestedDuckDbBinding(entry),
     );
     // An entry in two classes is named once: a `zip -d` batch naming only deleted entries exits 12.
-    const doomed = [...new Set([...agentDocs, ...nodeGyp, ...buildOnly, ...oldBindings])];
+    const doomed = [
+      ...new Set([...agentDocs, ...nodeGyp, ...buildOnly, ...testSuites, ...oldBindings]),
+    ];
     for (let i = 0; i < doomed.length; i += DELETE_BATCH) {
       run('zip', ['-q', '-d', '-nw', bundle, ...doomed.slice(i, i + DELETE_BATCH)]);
     }
@@ -245,6 +284,8 @@ function main(): void {
       ...filterAgentDocEntries(remainingEntries),
       ...filterNodeGypBuildEntries(remainingEntries),
       ...filterBuildOnlyEntries(remainingEntries),
+      ...filterTestSuiteEntries(remainingEntries),
+      ...remainingEntries.filter(isNestedDuckDbBinding),
     ];
     if (remaining.length > 0) {
       throw new Error(
@@ -260,14 +301,18 @@ function main(): void {
     console.log(
       `Bundle cleaned: ${mb(sizeBefore)} → ${mb(sizeAfter)} ` +
         `(${agentDocs.length} agent-doc, ${nodeGyp.length} node-gyp build, ` +
-        `${buildOnly.length} build-only entries stripped, all DuckDB platform bindings included).`,
+        `${buildOnly.length} build-only, ${testSuites.length} test-suite entries stripped, all DuckDB platform bindings included).`,
     );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   try {
     main();
   } catch (error) {

@@ -7,6 +7,11 @@ import { createRequire } from 'node:module';
 import { z } from 'zod';
 
 const loaderName = '@duckdb/node-bindings';
+/** Nested host packages can shadow the portable inventory at the archive root. */
+export function isNestedDuckDbBinding(entry: string): boolean {
+  return entry.startsWith('node_modules/') && entry.includes(`/node_modules/${loaderName}-`);
+}
+
 const sharedLibraries = {
   darwin: 'libduckdb.dylib',
   linux: 'libduckdb.so',

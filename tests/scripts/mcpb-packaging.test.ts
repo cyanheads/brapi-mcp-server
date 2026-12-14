@@ -7,6 +7,7 @@ import {
   filterAgentDocEntries,
   filterBuildOnlyEntries,
   filterNodeGypBuildEntries,
+  filterTestSuiteEntries,
 } from '../../scripts/clean-mcpb.ts';
 import { checkBundleEntries } from '../../scripts/lint-packaging.ts';
 import { parseDuckDbBindings } from '../../scripts/mcpb-duckdb-bindings.ts';
@@ -38,6 +39,16 @@ const bindings = nativePackages.flatMap(([platform, library]) =>
 );
 
 describe('MCPB pruning', () => {
+  it('rejects dependency test suites while retaining nested runtime tests directories', () => {
+    const runtime = 'node_modules/example/dist/tests/index.js';
+    const suite = 'node_modules/example/node_modules/@scope/pkg/tests/case.js';
+    expect(filterTestSuiteEntries([runtime, suite])).toEqual([suite]);
+    expect(checkBundleEntries([...bindings, runtime], 'fixture.mcpb')).toEqual([]);
+    expect(checkBundleEntries([...bindings, suite], 'fixture.mcpb')).toContainEqual(
+      expect.stringContaining(suite),
+    );
+  });
+
   it('strips dependency agent docs, build-only files and node-gyp intermediates', () => {
     const entries = [...retained, agentDoc, buildOnly, gypOutput];
     expect(filterAgentDocEntries(entries)).toEqual([agentDoc]);
@@ -58,6 +69,14 @@ describe('MCPB DuckDB runtime inventory', () => {
   it('rejects an archive with no native bindings', () => {
     expect(checkBundleEntries(retained, 'fixture.mcpb')).toContainEqual(
       expect.stringContaining('node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node'),
+    );
+  });
+
+  it('rejects a nested host binding even alongside a complete portable inventory', () => {
+    const nested =
+      'node_modules/.bun/loader/node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node';
+    expect(checkBundleEntries([...bindings, nested], 'fixture.mcpb')).toContainEqual(
+      expect.stringContaining(nested),
     );
   });
 
