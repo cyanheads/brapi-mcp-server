@@ -68,11 +68,10 @@ export async function enrichPhenotypeDesign(
             );
           }
         };
+        let stop: string | undefined;
         if (Array.isArray(source)) collect(source);
         else if (source === 'standard' && wanted.size) {
-          const stop = await walkUnits(args, studyDbId, deadline, notes, collect);
-          if (stop)
-            notes.push(`Study '${studyDbId}': field design lookup stopped because ${stop}.`);
+          stop = await walkUnits(args, studyDbId, deadline, notes, collect);
         }
         let missing = 0;
         for (const row of rows) {
@@ -82,7 +81,7 @@ export async function enrichPhenotypeDesign(
         }
         if (missing)
           notes.push(
-            `Study '${studyDbId}': field design is unknown for ${missing} ${missing === 1 ? 'observation' : 'observations'} without an unambiguous unit position. Null design values do not establish that a plot is absent.`,
+            `Study '${studyDbId}': field design is unknown for ${missing} ${missing === 1 ? 'observation' : 'observations'} without an unambiguous unit position.${stop ? ` The lookup stopped because ${stop}.` : ''} Null design values do not establish that a plot is absent.`,
           );
         return notes;
       }),

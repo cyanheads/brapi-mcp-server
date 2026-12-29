@@ -26,6 +26,7 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dedupSynonymsByIdentity,
   dialectRowMapper,
   discloseInlineTrim,
@@ -50,8 +51,10 @@ import {
   requireRegisteredConnection,
   resolveFindRoute,
   spillWalkCeiling,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
+import { nameKey, sgnNamePattern } from '../shared/name-match.js';
 
 const GermplasmRowSchema = z
   .object({
@@ -125,7 +128,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('ISO country code → count of rows from that country.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -179,7 +183,7 @@ const InputSchema = z.object({
   trials: z.array(NonBlankString).optional().describe('Scope germplasm by trial DbIds.'),
   programs: z.array(NonBlankString).optional().describe('Scope germplasm by program DbIds.'),
   text: FreeTextInput.optional().describe(
-    'Free-text query. Applied client-side as a case-insensitive substring match on germplasmName, germplasmPUI, accessionNumber, defaultDisplayName, and registered synonyms — no BrAPI server reliably supports a server-side free-text filter. Every upstream row is scanned when the filtered set fits one dataframe walk; above that, a miss on the first page stops the scan, and the warnings report how many rows were checked. Combine with `crops` / `genus` / etc. to narrow the upstream pull first.',
+    'Substring of a name, display label, PUI, accession number or synonym. Ignores case, accents and spaces, dashes or underscores except between digits, where a separator is required. Other punctuation is literal. Above the scan ceiling a first-page miss stops the broad scan. SGN also searches available name and synonym fields for candidates within the same limits. Coverage remains partial. Narrow with crops, genus or other filters.',
   ),
   loadLimit: LoadLimitInput,
   extraFilters: ExtraFiltersInput,
@@ -226,7 +230,7 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_germplasm.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_germplasm.',
       thrownBy: 'service',
     },
     {
@@ -234,7 +238,7 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -260,7 +264,7 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_germplasm.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_germplasm.',
       thrownBy: 'service',
     },
     {
@@ -268,15 +272,33 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_germplasm.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_germplasm.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_germplasm.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_germplasm.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_germplasm.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -351,7 +373,8 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderGermplasmRows(result));
@@ -427,6 +450,9 @@ export async function findGermplasm(
 
   const loadLimit = input.loadLimit ?? config.loadLimit;
   const normalizeRow = dialectRowMapper<Record<string, unknown>>(dialect, 'germplasm');
+  const text = input.text;
+  const needle = text ? nameKey(text) : '';
+  const pattern = text && dialect.sgnNameSearch ? sgnNamePattern(text) : undefined;
   const firstPage = await loadInitialFindPage<Record<string, unknown>>(
     client,
     connection,
@@ -436,26 +462,40 @@ export async function findGermplasm(
     {
       ...(normalizeRow ? { normalizeRow } : {}),
       ...(input.text ? { pageSize: config.pageSize } : {}),
+      ...(text &&
+        dialect.sgnNameSearch && {
+          collection: {
+            warnings,
+            supplement(branch, first, total) {
+              const fields = pattern
+                ? ['germplasmName', 'synonym'].filter(
+                    (field) => !Object.hasOwn(branch.filters, field),
+                  )
+                : [];
+              const routes = fields.map((field) => ({
+                ...branch,
+                filters: { ...branch.filters, [field]: pattern },
+              }));
+              const stop = !first.some((row) => rowMatchesText(row, needle));
+              warnings.push(
+                `SGN text coverage is partial for ${total} upstream rows. ${routes.length ? `Supplementing the scan with ${fields.join(' and ')} candidates, verified locally.` : 'No unconstrained name field or usable search pattern for additional candidates.'}`,
+              );
+              return { routes, stop };
+            },
+          },
+        }),
     },
   );
 
-  // Free-text matching is client-side. No BrAPI server reliably honors a
-  // free-text query parameter on /germplasm — earlier versions of this tool
-  // sent `searchText`, which CassavaBase and the Test Server both silently
-  // ignore. Names cluster by naming scheme and arrive in DbId order, so a
-  // first-page miss says little about the rest: when the upstream set fits
-  // one spill walk, scan all of it (only matches are persisted). Above the
-  // walk ceiling a full scan is impossible anyway, so a first-page miss
-  // stops at the first page instead of walking 50 pages of a partial scan.
-  // An upstream reporting no total is walked: its size is unknown.
-  const text = input.text;
+  // SGN has already collected its candidates. Other dialects still scan
+  // a set of unknown size and stop on a miss only above a known ceiling.
   const scanCeiling = spillWalkCeiling();
   const skipSpillForTextMiss = Boolean(
     text &&
       firstPage.hasMore &&
       (firstPage.totalCount ?? 0) > scanCeiling &&
       firstPage.rows.length > 0 &&
-      !firstPage.rows.some((row) => rowMatchesText(row, text)),
+      !firstPage.rows.some((row) => rowMatchesText(row, needle)),
   );
 
   const spillInput: MaybeSpillInput<Record<string, unknown>> = {
@@ -482,7 +522,7 @@ export async function findGermplasm(
     rowMapper: dedupSynonymsByIdentity,
   };
   if (normalizeRow) spillInput.normalizeRow = normalizeRow;
-  if (text) spillInput.rowFilter = (row) => rowMatchesText(row, text);
+  if (text) spillInput.rowFilter = (row) => rowMatchesText(row, needle);
 
   const spill = await maybeSpill(spillInput);
   const { fullRows, dataframe, rowsScanned, scanComplete, results, hasMore } = spill;
@@ -561,7 +601,7 @@ export async function findGermplasm(
       'studies',
       'trials',
       'programs',
-      'text',
+      ...(!text ? ['text'] : []),
     ],
   });
 
@@ -598,7 +638,7 @@ export async function findGermplasm(
     alias: connection.alias,
     results: results as z.infer<typeof GermplasmRowSchema>[],
     hasMore,
-    distributions,
+    ...summarizeDistributions(distributions),
   };
   if (dataframe) result.dataframe = dataframe;
   return result;
@@ -645,10 +685,10 @@ function textScanWarning(
   return parts.join(' ');
 }
 
-function rowMatchesText(row: Record<string, unknown>, text: string): boolean {
-  const needle = text.toLowerCase();
+function rowMatchesText(row: Record<string, unknown>, needle: string): boolean {
+  if (!needle) return false;
   const containsNeedle = (value: unknown): boolean =>
-    typeof value === 'string' && value.toLowerCase().includes(needle);
+    typeof value === 'string' && nameKey(value).includes(needle);
   if (
     containsNeedle(row.germplasmName) ||
     containsNeedle(row.germplasmPUI) ||

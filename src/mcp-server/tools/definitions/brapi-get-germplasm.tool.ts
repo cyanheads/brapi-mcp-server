@@ -8,10 +8,14 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
+import { getServerConfig } from '@/config/server-config.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { resolveDialect } from '@/services/brapi-dialect/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import { supportsMethod } from '@/services/capability-registry/supports-method.js';
 import {
@@ -22,11 +26,12 @@ import {
   dedupSynonymsByIdentity,
   fetchTotalCount,
   fetchValidatedScopedCount,
-  isUpstreamNotFound,
   NonBlankString,
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { literal, prose } from '../shared/markdown-literals.js';
+import { PageWalk } from '../shared/pagination.js';
+import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
 
 const GermplasmSchema = z
   .object({
@@ -91,10 +96,15 @@ const AttributeSchema = z
   .passthrough()
   .describe('One germplasm attribute record.');
 
+const CompanionStatus = z.enum(['complete', 'partial', 'unavailable']);
 const OutputSchema = z.object({
   alias: z.string().describe('Connection alias the call used.'),
-  germplasm: GermplasmSchema.describe(
-    'Canonical germplasm record as returned by `/germplasm/{id}`.',
+  germplasm: GermplasmSchema.describe('Germplasm record matching the requested DbId.'),
+  parentsStatus: CompanionStatus.describe(
+    'Coverage of parents. Only complete confirms an empty array.',
+  ),
+  attributesStatus: CompanionStatus.describe(
+    'Coverage of attributes. Only complete confirms an empty array.',
   ),
   parents: z.array(ParentSchema).describe('Direct parents from /germplasm/{id}/pedigree.'),
   attributes: z
@@ -110,7 +120,8 @@ const OutputSchema = z.object({
     .number()
     .int()
     .nonnegative()
-    .describe('Length of parents[]; 0 also when the pedigree lookup is unsupported or failed.'),
+    .optional()
+    .describe('Number of parent entries when the pedigree is complete.'),
   directDescendantCount: z
     .number()
     .int()
@@ -143,7 +154,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_get_germplasm.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_get_germplasm.',
       thrownBy: 'service',
     },
     {
@@ -151,7 +162,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -163,6 +174,8 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    RECORD_LOOKUP_INCONCLUSIVE,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -177,7 +190,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_get_germplasm.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_get_germplasm.',
       thrownBy: 'service',
     },
     {
@@ -185,15 +198,33 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_get_germplasm.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_get_germplasm.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_get_germplasm.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_get_germplasm.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_get_germplasm.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -228,36 +259,17 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
 
     const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
     if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
-    await capabilities.ensure(
-      connection.baseUrl,
-      { service: 'germplasm', method: 'GET' },
-      ctx,
-      capabilityLookup,
-    );
-
-    const id = encodeURIComponent(input.germplasmDbId);
+    const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
     const warnings: string[] = [];
-
-    let germplasmEnv: Awaited<ReturnType<typeof client.get<Record<string, unknown>>>>;
-    try {
-      germplasmEnv = await client.get<Record<string, unknown>>(
-        connection.baseUrl,
-        `/germplasm/${id}`,
-        ctx,
-        buildRequestOptions(connection, undefined, { singleton: true }),
-      );
-    } catch (err) {
-      if (isUpstreamNotFound(err)) {
-        throw ctx.fail(
-          'germplasm_not_found',
-          `Germplasm '${input.germplasmDbId}' not found on ${connection.baseUrl}.`,
-          { germplasmDbId: input.germplasmDbId, baseUrl: connection.baseUrl },
-        );
-      }
-      throw err;
-    }
-    const germplasm = germplasmEnv.result;
-    if (!germplasm || typeof germplasm !== 'object' || !germplasm.germplasmDbId) {
+    const germplasm = await lookupRecord({
+      client,
+      connection,
+      ctx,
+      profile,
+      noun: 'germplasm',
+      id: input.germplasmDbId,
+    });
+    if (!germplasm) {
       throw ctx.fail(
         'germplasm_not_found',
         `Germplasm '${input.germplasmDbId}' not found on ${connection.baseUrl}.`,
@@ -265,10 +277,81 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       );
     }
 
-    const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
-    const supportsPedigree = Boolean(profile.supported['germplasm/{germplasmDbId}/pedigree']);
-    const supportsAttributes = Boolean(profile.supported['germplasm/{germplasmDbId}/attributes']);
-    const supportsProgeny = Boolean(profile.supported['germplasm/{germplasmDbId}/progeny']);
+    const id = encodeURIComponent(input.germplasmDbId);
+    const options = buildRequestOptions(connection, undefined, {
+      timeoutMs: getServerConfig().companionTimeoutMs,
+      retryMaxAttempts: 0,
+    });
+    const supportsProgeny = supportsMethod(
+      profile.supported['germplasm/{germplasmDbId}/progeny'],
+      'GET',
+    );
+    async function companion<T extends Record<string, unknown>>(
+      route: 'pedigree' | 'attributes',
+      schema: z.ZodType<T>,
+    ) {
+      const rows: T[] = [];
+      const incomplete = (reason: string) => {
+        const status = rows.length ? ('partial' as const) : ('unavailable' as const);
+        warnings.push(`${route} ${status}: ${reason}.`);
+        return { rows, status };
+      };
+      if (!supportsMethod(profile.supported[`germplasm/{germplasmDbId}/${route}`], 'GET'))
+        return incomplete('GET is not advertised');
+      let env: Awaited<ReturnType<typeof client.get<Record<string, unknown>>>>;
+      try {
+        env = await client.get<Record<string, unknown>>(
+          connection.baseUrl,
+          `/germplasm/${id}/${route}`,
+          ctx,
+          options,
+        );
+      } catch (err) {
+        if (
+          ctx.signal.aborted ||
+          (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
+        )
+          throw requestCancelled('Germplasm lookup cancelled.');
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        return incomplete(
+          err instanceof McpError && err.code === JsonRpcErrorCode.Timeout
+            ? 'GET timed out'
+            : 'GET failed',
+        );
+      }
+      const result = env.result;
+      if (result?.germplasmDbId !== undefined && result.germplasmDbId !== input.germplasmDbId)
+        return incomplete('the response identified a different germplasm');
+      const raw: unknown =
+        route === 'pedigree' ? result?.parents : Array.isArray(result) ? result : result?.data;
+      if (!Array.isArray(raw)) return incomplete('missing or malformed record array');
+      for (const row of raw) {
+        const parsed = schema.safeParse(row);
+        if (!parsed.success || Object.keys(parsed.data).length === 0) continue;
+        if (
+          route === 'attributes' &&
+          parsed.data.germplasmDbId !== undefined &&
+          parsed.data.germplasmDbId !== input.germplasmDbId
+        )
+          continue;
+        rows.push(parsed.data);
+      }
+      if (rows.length !== raw.length)
+        return incomplete('malformed or mismatched entries were omitted');
+      if (env.metadata?.status?.some((s) => s.messageType === 'ERROR'))
+        return incomplete('the server reported an error');
+      // Pedigree pagination counts the one pedigree record, not its nested parents.
+      if (
+        new PageWalk().advance(
+          0,
+          route === 'pedigree' && env.metadata?.pagination?.totalCount === 1 ? 1 : rows.length,
+          getServerConfig().pageSize,
+          env.metadata?.pagination,
+        ) !== 'last'
+      )
+        return incomplete('the response did not cover the full set');
+      return { rows, status: 'complete' as const };
+    }
     const supportsStudies = supportsMethod(profile.supported.studies, 'GET');
 
     const dialect = supportsStudies
@@ -276,20 +359,8 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       : undefined;
 
     const [pedigree, attributes, studyCount, progenyCount] = await Promise.all([
-      supportsPedigree
-        ? fetchPedigree(client, connection.baseUrl, id, ctx, buildRequestOptions(connection)).catch(
-            (err) => recordWarning(warnings, 'pedigree lookup failed', err),
-          )
-        : Promise.resolve(undefined),
-      supportsAttributes
-        ? fetchAttributes(
-            client,
-            connection.baseUrl,
-            id,
-            ctx,
-            buildRequestOptions(connection),
-          ).catch((err) => recordWarning(warnings, 'attributes lookup failed', err))
-        : Promise.resolve(undefined),
+      companion('pedigree', ParentSchema),
+      companion('attributes', AttributeSchema),
       supportsStudies && dialect
         ? fetchValidatedScopedCount({
             client,
@@ -305,18 +376,14 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
           }).catch((err) => recordWarning(warnings, 'study count probe failed', err))
         : Promise.resolve(undefined),
       supportsProgeny
-        ? fetchTotalCount(
-            client,
-            connection.baseUrl,
-            `/germplasm/${id}/progeny`,
-            ctx,
-            buildRequestOptions(connection, { pageSize: 1 }),
-          ).catch((err) => recordWarning(warnings, 'progeny count probe failed', err))
+        ? fetchTotalCount(client, connection.baseUrl, `/germplasm/${id}/progeny`, ctx, {
+            ...options,
+            params: { pageSize: 1 },
+          }).catch((err) => recordWarning(warnings, 'progeny count probe failed', err))
         : Promise.resolve(undefined),
     ]);
 
-    const parents = pedigree?.parents ?? [];
-    const attrList = attributes ?? [];
+    if (ctx.signal.aborted) throw requestCancelled('Germplasm lookup cancelled.');
     // Some Breedbase deployments (CassavaBase) repeat each synonym entry 11×.
     // Dedup structurally so the in-context view matches what `find_germplasm`
     // returns and the agent isn't asked to reason about phantom duplicates.
@@ -325,9 +392,11 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     const result: Output = {
       alias: connection.alias,
       germplasm: cleanedGermplasm as z.infer<typeof GermplasmSchema>,
-      parents,
-      attributes: attrList,
-      directParentCount: parents.length,
+      parents: pedigree.rows,
+      attributes: attributes.rows,
+      parentsStatus: pedigree.status,
+      attributesStatus: attributes.status,
+      ...(pedigree.status === 'complete' && { directParentCount: pedigree.rows.length }),
       warnings,
     };
     if (typeof studyCount === 'number') result.studyCount = studyCount;
@@ -389,8 +458,10 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     lines.push(literal`- **alias:** ${result.alias}`);
 
     lines.push('');
-    lines.push(`## Parents (${result.directParentCount})`);
-    if (result.parents.length === 0) {
+    lines.push(
+      `## Parents (${result.parentsStatus === 'complete' ? result.directParentCount : result.parentsStatus})`,
+    );
+    if (result.parentsStatus === 'complete' && result.parents.length === 0) {
       lines.push('_No parents recorded._');
     } else {
       const PARENT_RENDERED = new Set(['germplasmDbId', 'germplasmName', 'parentType']);
@@ -405,8 +476,10 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     }
 
     lines.push('');
-    lines.push(`## Attributes (${result.attributes.length})`);
-    if (result.attributes.length === 0) {
+    lines.push(
+      `## Attributes (${result.attributesStatus === 'complete' ? result.attributes.length : result.attributesStatus})`,
+    );
+    if (result.attributesStatus === 'complete' && result.attributes.length === 0) {
       lines.push('_No attributes recorded._');
     } else {
       const ATTR_RENDERED = new Set([
@@ -429,7 +502,8 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     lines.push('');
     lines.push('## Drill-down signals');
     lines.push(`- studyCount: ${result.studyCount ?? '—'}`);
-    lines.push(`- directParentCount: ${result.directParentCount}`);
+    if (result.directParentCount !== undefined)
+      lines.push(`- directParentCount: ${result.directParentCount}`);
     lines.push(`- directDescendantCount: ${result.directDescendantCount ?? '—'}`);
 
     if (result.warnings.length > 0) {
@@ -444,52 +518,4 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
 function recordWarning(warnings: string[], label: string, err: unknown): undefined {
   warnings.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
   return;
-}
-
-async function fetchPedigree(
-  client: ReturnType<typeof getBrapiClient>,
-  baseUrl: string,
-  id: string,
-  ctx: Parameters<typeof client.get>[2],
-  options: Parameters<typeof client.get>[3],
-): Promise<{ parents: z.infer<typeof ParentSchema>[] } | undefined> {
-  const env = await client.get<Record<string, unknown>>(
-    baseUrl,
-    `/germplasm/${id}/pedigree`,
-    ctx,
-    options,
-  );
-  const result = env.result;
-  if (!result || typeof result !== 'object') return { parents: [] };
-  const rawParents = (result as { parents?: unknown }).parents;
-  if (!Array.isArray(rawParents)) return { parents: [] };
-  return {
-    parents: rawParents.filter(
-      (p): p is z.infer<typeof ParentSchema> => typeof p === 'object' && p !== null,
-    ),
-  };
-}
-
-async function fetchAttributes(
-  client: ReturnType<typeof getBrapiClient>,
-  baseUrl: string,
-  id: string,
-  ctx: Parameters<typeof client.get>[2],
-  options: Parameters<typeof client.get>[3],
-): Promise<z.infer<typeof AttributeSchema>[]> {
-  const env = await client.get<{ data?: unknown[] } | unknown[]>(
-    baseUrl,
-    `/germplasm/${id}/attributes`,
-    ctx,
-    options,
-  );
-  const result = env.result;
-  const rows = Array.isArray(result)
-    ? result
-    : Array.isArray((result as { data?: unknown[] })?.data)
-      ? (result as { data: unknown[] }).data
-      : [];
-  return rows.filter(
-    (r): r is z.infer<typeof AttributeSchema> => typeof r === 'object' && r !== null,
-  );
 }

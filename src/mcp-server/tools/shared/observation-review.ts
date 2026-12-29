@@ -35,7 +35,10 @@ const Scale = z.object({
 });
 type Scale = z.infer<typeof Scale>;
 const Row = z.record(z.string(), z.unknown());
-const Page = z.union([z.array(Row), z.object({ data: z.array(Row) }).transform((r) => r.data)]);
+const Page = z.union([
+  z.array(z.unknown()),
+  z.object({ data: z.array(z.unknown()) }).transform((r) => r.data),
+]);
 const Decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const CalendarDate = z.iso.date();
 const unavailableCodes = new Set<McpError['code']>([
@@ -43,8 +46,6 @@ const unavailableCodes = new Set<McpError['code']>([
   JsonRpcErrorCode.Timeout,
   JsonRpcErrorCode.ServiceUnavailable,
   JsonRpcErrorCode.RateLimited,
-  JsonRpcErrorCode.Forbidden,
-  JsonRpcErrorCode.Unauthorized,
 ]);
 
 function numeric(raw: string | number | null | undefined): number | undefined {
@@ -111,6 +112,20 @@ interface ReviewInput {
   studyDbId: string;
 }
 
+/**
+ * Update rows that never leave, each with the later row that replaces it: a PUT
+ * body holds one entry per `observationDbId`, and the last row wins.
+ */
+function replacedUpdates(rows: ReviewInput['observations']): Map<number, number> {
+  const last = new Map(rows.map((row, i) => [row.observationDbId, i]));
+  return new Map(
+    rows.flatMap((row, i) => {
+      const winner = row.observationDbId === undefined ? i : last.get(row.observationDbId);
+      return winner === undefined || winner === i ? [] : [[i, winner] as const];
+    }),
+  );
+}
+
 /** An incomplete study page can prove a conflict but cannot prove absence. */
 export async function reviewStudyRows(
   input: ReviewInput,
@@ -147,9 +162,15 @@ export async function reviewStudyRows(
     if (!upstreamFailure && !defaultIsTransient(err)) throw err;
   }
 
-  async function readScales(notes: string[]) {
+  async function reviewVariables() {
     const deadlineAt = Date.now() + config.companionTimeoutMs;
+    const page = await read('variables', 'observationVariableDbId', true);
+    const { notes } = page;
+    const missing = new Set([...ids].filter((id) => !scales.has(id) && !conflicts.has(id)));
     async function lookup(id?: string) {
+      ctx.signal.throwIfAborted();
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) return;
       const route: FindRoute = id
         ? {
             kind: 'get',
@@ -161,44 +182,49 @@ export async function reviewStudyRows(
             kind: 'search',
             noun: 'variables',
             service: 'search/variables',
-            searchBody: { observationVariableDbIds: [...ids] },
+            searchBody: { observationVariableDbIds: [...missing] },
           };
       try {
         const env = await fetchFindRoutePage<unknown>(
           client,
           connection,
           route,
-          id ? 1 : ids.size,
+          id ? 1 : missing.size,
           0,
           ctx,
           {
             ...companionRequestOptions(connection, dialect, config, notes),
-            deadlineMs: Math.max(0, deadlineAt - Date.now()),
+            deadlineMs: remaining,
+            timeoutMs: remaining,
           },
         );
         for (const raw of extractRows(env.result)) {
           const row = Row.safeParse(raw);
           if (!row.success) continue;
           const key = row.data.observationVariableDbId;
-          if (typeof key === 'string' && (!id || key === id)) recordScale(key, row.data.scale);
+          if (typeof key === 'string' && (id ? key === id : missing.has(key)))
+            recordScale(key, row.data.scale);
         }
       } catch (err) {
         rethrowUnlessUnavailable(err);
       }
     }
     if (
+      missing.size > 0 &&
       supportsMethod(profile.supported['search/variables'], 'POST') &&
       !dialect.disabledSearchEndpoints?.has('variables')
     ) {
       await lookup();
     } else if (supportsMethod(profile.supported.variables, 'GET')) {
       // One wave only, regardless of how fast the server answers.
-      await Promise.all([...ids].slice(0, config.maxConcurrentRequests).map(lookup));
+      await Promise.all([...missing].slice(0, config.maxConcurrentRequests).map(lookup));
     }
-    if (scales.size < ids.size)
-      notes.push(
-        `Scale checks unavailable for ${ids.size - scales.size} of ${ids.size} distinct submitted variables. Only values with a verified scale were checked.`,
-      );
+    const scaleNote =
+      scales.size < ids.size
+        ? `Scale checks unavailable for ${ids.size - scales.size} of ${ids.size} distinct submitted variables.${conflicts.size ? ` ${conflicts.size} had conflicting scales.` : ''} Only values with a verified scale were checked.`
+        : undefined;
+    if (scaleNote) notes.push(scaleNote);
+    return { ...page, scaleNote };
   }
 
   async function read(
@@ -222,7 +248,6 @@ export async function reviewStudyRows(
       notes.push(
         'Skipped the /variables study check because the server does not support a study-scoped GET. Membership is unverified.',
       );
-      await readScales(notes);
       return { records, complete, notes };
     }
     // Variable validation predates capability advertising and also supports servers omitting this endpoint from discovery.
@@ -244,7 +269,10 @@ export async function reviewStudyRows(
       );
       const page = Page.safeParse(env.result);
       if (page.success) {
-        for (const row of page.data) {
+        for (const entry of page.data) {
+          const parsed = Row.safeParse(entry);
+          if (!parsed.success) continue;
+          const row = parsed.data;
           const id = row[key];
           if (typeof id !== 'string' || !id.length) continue;
           records.set(id, row);
@@ -254,10 +282,6 @@ export async function reviewStudyRows(
           env.metadata?.pagination?.totalCount === records.size &&
           records.size === page.data.length;
       }
-      if (endpoint === 'variables' && conflicts.size)
-        notes.push(
-          `Scale checks unavailable for ${conflicts.size} submitted variable IDs with conflicting scales.`,
-        );
       if (!complete)
         notes.push(
           `The /${endpoint} check is incomplete. IDs absent from this page are unverified.`,
@@ -271,7 +295,7 @@ export async function reviewStudyRows(
     return { records, complete, notes };
   }
   const [variables, units, updates] = await Promise.all([
-    read('variables', 'observationVariableDbId', true),
+    reviewVariables(),
     read('observationunits', 'observationUnitDbId', true),
     read(
       'observations',
@@ -286,8 +310,14 @@ export async function reviewStudyRows(
       : page.complete;
   }
   let flagged = 0;
+  const replaced = replacedUpdates(input.observations);
   const perRowWarnings = input.observations.flatMap((row, rowIndex) => {
     const warnings: string[] = [];
+    const winner = replaced.get(rowIndex);
+    if (winner !== undefined)
+      warnings.push(
+        `Row ${winner} updates the same observationDbId, so it replaces this row, which is not sent.`,
+      );
     if (!row.value) warnings.push('value is empty — submitted as an empty string.');
     const scale = scales.get(row.observationVariableDbId);
     const warning = scale && scaleWarning(row.value, scale);
@@ -316,6 +346,8 @@ export async function reviewStudyRows(
     flagged,
     perRowWarnings,
     knownVariableCount: variables.records.size,
+    replaced,
+    scaleNote: variables.scaleNote,
     notes: [...variables.notes, ...units.notes, ...updates.notes],
   };
 }

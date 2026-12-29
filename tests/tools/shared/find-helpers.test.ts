@@ -14,6 +14,7 @@ import {
   McpError,
   requestCancelled,
   serviceUnavailable,
+  timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { type FetchWithTimeoutOptions, fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
@@ -59,6 +60,7 @@ import {
   selectInlineRows,
   spillWalkCeiling,
   stagedDataframeNotice,
+  summarizeDistributions,
   toDataframeHandle,
 } from '@/mcp-server/tools/shared/find-helpers.js';
 import { CALL_DEADLINE_MS, getBrapiClient } from '@/services/brapi-client/index.js';
@@ -76,6 +78,7 @@ import {
   type MockFetcher,
   resetTestServices,
   TEST_CONFIG,
+  withCallRemaining,
 } from '../_tool-test-helpers.js';
 
 /** Every registered tool definition, across all registration gates. */
@@ -348,7 +351,10 @@ describe('renderDistributions', () => {
       '- **season:** 2018 (3), Other (2), 2011 (1)',
     );
     const counts = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [String(i), i + 1]));
-    const text = renderDistributions({ season: counts }, handle());
+    const { distributions, distributionOmitted } = summarizeDistributions({ season: counts });
+    const text = renderDistributions(distributions, handle(), distributionOmitted);
+    expect(distributionOmitted).toEqual({ season: 80 });
+    expect(Object.keys(distributions.season)).toHaveLength(20);
     expect(text).toMatch(/^- \*\*season:\*\* 99 \(100\), 98 \(99\)/);
     expect(text).toContain('aggregate dataframe');
     expect(text.length).toBeLessThan(700);
@@ -401,26 +407,39 @@ describe('renderDistributions', () => {
     expect(out).not.toContain('more');
   });
 
-  it('caps a high-cardinality distribution and names the dataframe holding the rest', () => {
-    const counts = Object.fromEntries(
-      Array.from({ length: 5_000 }, (_, i) => [`germplasm-accession-${i}`, 1]),
-    );
-    const out = renderDistributions({ germplasmName: counts }, handle({ tableName: 'df_BIG' }));
-    expect(out).toContain('…+');
-    expect(out).toContain('aggregate dataframe `df_BIG` with brapi_dataframe_query');
-    // The whole point of capping: the line stays bounded regardless of input.
-    expect(out.length).toBeLessThan(700);
-  });
-
-  it('falls back to structuredContent when a capped distribution has no dataframe', () => {
-    const counts = Object.fromEntries(
-      Array.from({ length: 5_000 }, (_, i) => [`germplasm-accession-${i}`, 1]),
-    );
-    const out = renderDistributions({ germplasmName: counts });
-    expect(out).toContain('…+');
-    expect(out).toContain('see structuredContent.distributions');
-    expect(out).not.toContain('brapi_dataframe_query');
-  });
+  it.each([19, 20, 21, 5_000, 20_000])(
+    'projects %i keys without changing the counts used for checks',
+    (size) => {
+      const counts = Object.fromEntries(
+        Array.from({ length: size }, (_, i) => [`germplasm-accession-${i}`, 1]),
+      );
+      const { distributions, distributionOmitted } = summarizeDistributions({
+        germplasmName: counts,
+        country: { US: 1 },
+      });
+      expect(distributions.country).toEqual({ US: 1 });
+      expect(Object.keys(counts)).toHaveLength(size);
+      expect(Object.keys(distributions.germplasmName)).toHaveLength(Math.min(size, 20));
+      expect(distributionOmitted).toEqual(size > 20 ? { germplasmName: size - 20 } : undefined);
+      const staged = renderDistributions(
+        distributions,
+        handle({ tableName: 'df_BIG' }),
+        distributionOmitted,
+      );
+      const inline = renderDistributions(distributions, undefined, distributionOmitted);
+      expect(staged).toContain(`germplasm-accession-${Math.min(size, 20) - 1} (1)`);
+      expect(staged).not.toContain('germplasm-accession-20 (1)');
+      if (size > 20) {
+        expect(staged).toContain(`…+${size - 20} more distinct values`);
+        expect(staged).toContain('aggregate dataframe `df_BIG` with brapi_dataframe_query');
+        expect(inline).toContain('count values in the returned rows');
+        expect(inline).not.toContain('brapi_dataframe_query');
+      } else {
+        expect(staged).not.toContain('more distinct values');
+      }
+      expect(staged.length).toBeLessThan(700);
+    },
+  );
 
   it('renders the leading value even when it alone overruns the budget', () => {
     const out = renderDistributions({ note: { ['x'.repeat(900)]: 2 } });
@@ -744,6 +763,202 @@ describe('collectFindRoutes — shared operation bounds', () => {
     expect(
       coverage.some((item) => item.status === 'unprocessed' && item.reason === 'deadline'),
     ).toBe(true);
+  });
+
+  describe('a timed-out request', () => {
+    const page = (url: string) => Number(new URL(url).searchParams.get('page') ?? 0);
+    /** Two pages of `{ id }` rows. `stall` picks the requests that time out, counted from one. */
+    function serve(stall: (request: number) => boolean) {
+      let request = 0;
+      fetcher.mockImplementation(async (url) => {
+        if (stall(++request)) throw timeout('No response');
+        return jsonResponse(envelope({ data: [{ id: String(page(url)) }] }, { totalCount: 2 }));
+      });
+    }
+    function collect(ctx = createMockContext(), count = 1, budget?: { pages: number }) {
+      return collectFindRoutes({
+        client: getBrapiClient(),
+        connection,
+        ctx,
+        routes: routes(count),
+        consume: () => {},
+        ...(budget && { collection: { warnings: [], budget: { ...budget, rows: 0 } } }),
+      });
+    }
+    beforeEach(() => {
+      fetcher = initTestServices({ ...TEST_CONFIG, retryMaxAttempts: 2 });
+    });
+
+    it('is retried when it is the first of the collection', async () => {
+      serve((request) => request === 1);
+      expect(await collect()).toMatchObject([{ status: 'complete', pagesFetched: 2 }]);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    });
+
+    it('is not retried on a later page', async () => {
+      serve((request) => request === 2);
+      expect(await collect()).toMatchObject([{ status: 'partial', pagesFetched: 1 }]);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('is not retried in a second walk sharing the first one’s budget', async () => {
+      serve(() => true);
+      await expect(collect(undefined, 1, { pages: 1 })).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('is retried once per collection, not once per route', async () => {
+      serve(() => true);
+      await expect(collect(undefined, 3)).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+      // Three attempts for the first route, one for each of the others.
+      expect(fetcher).toHaveBeenCalledTimes(5);
+    });
+
+    it('is not retried when a full attempt no longer fits the deadline', async () => {
+      const client = getBrapiClient();
+      vi.stubEnv('BRAPI_REQUEST_TIMEOUT_MS', '1000');
+      resetServerConfig();
+      let now = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      fetcher.mockImplementation(async (_url, timeoutMs) => {
+        now += timeoutMs;
+        throw timeout('No response');
+      });
+      const ctx = withCallRemaining(createMockContext(), 1_900);
+      await expect(
+        collectFindRoutes({ client, connection, ctx, routes: routes(1), consume: () => {} }),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('HTTP 200 carrying an ERROR status', () => {
+  const connection: RegisteredServer = {
+    alias: 'default',
+    authMode: 'none',
+    baseUrl: BASE_URL,
+    registeredAt: '2026-10-18T00:00:00.000Z',
+  };
+  const route: FindRoute = { kind: 'get', path: '/things', service: 'things', filters: {} };
+  const said = 'The following search parameters are not implemented yet: scaleDbId';
+  let fetcher: MockFetcher;
+  beforeEach(() => {
+    fetcher = initTestServices();
+  });
+  afterEach(resetTestServices);
+
+  function answer(result: unknown, totalCount = 0, messageType = 'ERROR') {
+    return jsonResponse({
+      metadata: {
+        status: [
+          { messageType: 'INFO', message: 'Loading Things' },
+          { messageType, message: said },
+        ],
+        pagination: { totalCount },
+      },
+      result,
+    });
+  }
+  const load = () =>
+    loadInitialFindPage<Record<string, unknown>>(
+      getBrapiClient(),
+      connection,
+      route,
+      5,
+      createMockContext({ tenantId: 't1' }),
+    );
+  const spill = async (warnings: string[]) =>
+    maybeSpill({
+      firstPage: await load(),
+      client: getBrapiClient(),
+      connection,
+      bridge: getCanvasBridge(),
+      ctx: createMockContext({ tenantId: 't1' }),
+      filters: {},
+      path: '/things',
+      source: 'find_things',
+      loadLimit: 5,
+      warnings,
+    });
+
+  // SweetPotatoBase answers an unsupported /variables filter with `{}` and a lowercase type.
+  it.each([
+    ['null', null, 'ERROR'],
+    ['an empty object', {}, 'error'],
+  ])('fails the read when the result is %s', async (_, result, messageType) => {
+    fetcher.mockImplementation(async () => answer(result, 0, messageType));
+    const failure = {
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: expect.stringContaining(said),
+      data: { reason: 'upstream_error_status', upstreamMessage: said },
+    };
+    await expect(load()).rejects.toMatchObject(failure);
+    const walk = {
+      client: getBrapiClient(),
+      connection,
+      ctx: createMockContext(),
+      routes: [{ id: 'only', route }],
+      consume: () => {},
+    };
+    await expect(collectFindRoutes(walk)).rejects.toMatchObject(failure);
+    expect(
+      await collectFindRoutes({ ...walk, collection: { bestEffort: true, warnings: [] } }),
+    ).toMatchObject([{ status: 'failed', reason: 'upstream_error_status', pagesFetched: 0 }]);
+  });
+
+  it('keeps an empty result with no error status as an empty read', async () => {
+    fetcher.mockImplementation(async () => answer(null, 0, 'INFO'));
+    expect(await load()).toMatchObject({ rows: [], hasMore: false });
+  });
+
+  it('keeps rows sent beside the error and repeats the message once', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}` }));
+    fetcher.mockImplementation(async (url) => {
+      const query = new URL(url).searchParams;
+      const size = Number(query.get('pageSize'));
+      const start = Number(query.get('page') ?? 0) * size;
+      return answer({ data: rows.slice(start, start + size) }, 12);
+    });
+    const warnings: string[] = [];
+    const result = await spill(warnings);
+    expect(result.fullRows).toHaveLength(12);
+    expect(result.scanComplete).toBe(true);
+    expect(warnings).toEqual([expect.stringContaining(said)]);
+    expect(warnings[0]).not.toContain('Loading Things');
+
+    const kept: unknown[] = [];
+    const notes: string[] = [];
+    const coverage = await collectFindRoutes({
+      client: getBrapiClient(),
+      connection,
+      ctx: createMockContext(),
+      routes: [{ id: 'only', route }],
+      consume: (_id, page) => kept.push(...page),
+      warnings: notes,
+    });
+    expect(coverage).toMatchObject([{ status: 'complete', rowsScanned: 12 }]);
+    expect(kept).toHaveLength(12);
+    expect(notes).toEqual([expect.stringContaining(said)]);
+  });
+
+  it('stops a spill walk at a later page that fails this way', async () => {
+    fetcher.mockImplementation(async (url) =>
+      Number(new URL(url).searchParams.get('page') ?? 0) === 0
+        ? jsonResponse(
+            envelope(
+              { data: Array.from({ length: 10 }, (_, i) => ({ id: i })) },
+              { totalCount: 20 },
+            ),
+          )
+        : answer(null),
+    );
+    const warnings: string[] = [];
+    const result = await spill(warnings);
+    expect(result).toMatchObject({ rowsScanned: 10, scanComplete: false, hasMore: true });
+    expect(warnings).toEqual([expect.stringMatching(/page 1 failed .*not implemented yet/)]);
   });
 });
 
@@ -1705,6 +1920,42 @@ describe('requireRegisteredConnection — first-use registration (#59)', () => {
     expect(await ctx.state.get('brapi/conn/ops')).toBeNull();
   });
 
+  it.each([
+    [undefined, 'BRAPI_DEFAULT_API_KEY', 'BRAPI_DEFAULT_BASE_URL'],
+    ['ops', 'BRAPI_OPS_API_KEY', 'BRAPI_OPS_BASE_URL'],
+  ])(
+    'alias %s with a login and no URL fails alias_base_url_unset with a step for the operator',
+    async (alias, loginVar, urlVar) => {
+      vi.stubEnv(loginVar, 'SYNTHKEY');
+      const ctx = contextFor();
+
+      const err = await requireRegisteredConnection(ctx, alias).catch((e: unknown) => e);
+      expect.assert(err instanceof McpError);
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.ConfigurationError,
+        data: {
+          reason: 'alias_base_url_unset',
+          envVar: urlVar,
+          recovery: { hint: expect.stringMatching(/^Ask the operator to set /) },
+        },
+      });
+      expect(JSON.stringify([err.message, err.data])).not.toMatch(/SYNTHKEY|brapi_connect/);
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await ctx.state.get(`brapi/conn/${alias ?? 'default'}`)).toBeNull();
+    },
+  );
+
+  it('an alias with two logins fails alias_login_invalid with no request', async () => {
+    vi.stubEnv('BRAPI_OPS_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_OPS_API_KEY', 'SYNTHKEY');
+    vi.stubEnv('BRAPI_OPS_BEARER_TOKEN', 'SYNTHTOKEN');
+    await expect(requireRegisteredConnection(contextFor(), 'ops')).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      data: { reason: 'alias_login_invalid', alias: 'ops' },
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('a configured base URL that is not a URL fails alias_base_url_invalid naming its variable, with no request', async () => {
     vi.stubEnv('BRAPI_OPS_BASE_URL', 'notaurl');
     const ctx = contextFor();
@@ -1861,6 +2112,8 @@ describe('first-use registration error contracts (#59)', () => {
     'upstream_unauthorized',
     'upstream_forbidden',
     'alias_base_url_invalid',
+    'alias_base_url_unset',
+    'alias_login_invalid',
     'private_address_blocked',
   ];
   type ContractEntry = { reason: string; recovery: string; when: string };
@@ -1895,15 +2148,22 @@ describe('first-use registration error contracts (#59)', () => {
   );
 
   it.each(connectionScoped.map((def) => [def.name, def] as const))(
-    '%s points an auth wall at credentials and back at itself',
+    '%s points an auth wall at configured aliases and operator setup before retrying',
     (name, def) => {
       expect.assert(name);
       const isTool = !name.startsWith('brapi-');
       for (const reason of ['upstream_unauthorized', 'upstream_forbidden']) {
         const { recovery } = entryOf(def, reason);
-        expect(recovery).toContain('brapi_connect');
-        expect(recovery).toMatch(/server-side credentials/);
-        expect(recovery).toContain(isTool ? `retry ${name}` : 'read this resource again');
+        expect(recovery).toContain('operator');
+        expect(recovery).toContain(isTool ? 'Use an alias' : 'default alias');
+        expect(recovery).not.toContain('`auth`');
+        expect(recovery).toContain(
+          reason === 'upstream_unauthorized' ? 'credentials' : 'permissions',
+        );
+        if (name === 'brapi_submit_observations') {
+          expect(recovery).toContain('before resubmitting affected rows');
+          expect(recovery).not.toContain('retry brapi_submit_observations');
+        } else expect(recovery).toContain(isTool ? `retry ${name}` : 'read this resource again');
       }
     },
   );
@@ -1920,7 +2180,9 @@ describe('first-use registration error contracts (#59)', () => {
   it.each([brapiConnect, ...connectionScoped].map((def) => [def.name, def] as const))(
     '%s says alias_base_url_invalid also covers a configured URL that carries credentials',
     (_name, def) => {
-      expect(entryOf(def, 'alias_base_url_invalid').when).toContain('carries credentials');
+      expect(entryOf(def, 'alias_base_url_invalid').when).toContain(
+        'carries credentials, a query string or a fragment',
+      );
     },
   );
 });
@@ -2163,6 +2425,7 @@ describe('enrichment surface across tool definitions', () => {
     'brapi_find_variants',
     'brapi_find_genotype_calls',
     'brapi_build_phenotype_matrix',
+    'brapi_germplasm_performance',
     'brapi_export_genotype_matrix',
     'brapi_walk_pedigree',
     'brapi_raw_get',
@@ -2324,7 +2587,11 @@ describe('blank ID and filter inputs across tool definitions', () => {
         const issuePath = parsed.error?.issues[0]?.path.join('.');
         expect(issuePath).toBe(list ? `${path}.${(blank as string[]).length - 1}` : path);
       }
-      const ok = list ? ['x 1'] : ' x ';
+      const ok = list
+        ? ['x 1']
+        : path === 'timestampFrom' || path === 'timestampTo'
+          ? '2024-02-29'
+          : ' x ';
       expect(schema.safeParse(withField(tool, path, ok)).success).toBe(true);
     },
   );

@@ -9,7 +9,11 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { brapiGetGermplasm } from '@/mcp-server/tools/definitions/brapi-get-germplasm.tool.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import { RECORD_LOOKUP_INCONCLUSIVE } from '@/mcp-server/tools/shared/record-lookup.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 
 export const brapiGermplasmResource = resource('brapi://germplasm/{germplasmDbId}', {
   name: 'brapi-germplasm',
@@ -40,7 +44,7 @@ export const brapiGermplasmResource = resource('brapi://germplasm/{germplasmDbId
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the default alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -52,6 +56,8 @@ export const brapiGermplasmResource = resource('brapi://germplasm/{germplasmDbId
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    RECORD_LOOKUP_INCONCLUSIVE,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -66,7 +72,7 @@ export const brapiGermplasmResource = resource('brapi://germplasm/{germplasmDbId
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for the default alias, then read this resource again.',
+        'Ask the operator to configure credentials for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
@@ -74,15 +80,33 @@ export const brapiGermplasmResource = resource('brapi://germplasm/{germplasmDbId
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for the default alias that do, then read this resource again.',
+        'Ask the operator to check permissions for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials',
+      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the default base URL to an absolute http(s) URL, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for the default alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for the default alias, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,
       thrownBy: 'service',
     },

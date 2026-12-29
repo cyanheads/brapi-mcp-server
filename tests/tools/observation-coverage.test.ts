@@ -234,7 +234,7 @@ it('matrix retains requested studies and exposes failed versus empty coverage on
   const { fetcher, ctx } = await setup(false);
   fetcher.mockImplementation(async (url: string) => {
     const u = new URL(url);
-    const study = u.searchParams.get('studyDbIds');
+    const study = u.searchParams.get('studyDbId');
     if (study === 'bad') throw timeout('bounded fake timeout');
     const data =
       study === 'good' ? [{ ...child('one'), studyDbId: 'good', germplasmDbId: 'g1' }] : [];
@@ -282,8 +282,10 @@ it('performance applies the per-study override during a complete germplasm unit 
   expect(run.structuredContent).toMatchObject({
     truncated: true,
     perVariable: [{ n: 2, mean: 1 }],
+    dataframe: { rowCount: 2, truncated: true },
     coverage: {
       partial: true,
+      counts: { partial: 1, contributed: 1 },
       scan: { complete: true, pagesFetched: 2 },
       studies: [
         { studyDbId: 's1', status: 'partial', observationCount: 1 },
@@ -292,5 +294,7 @@ it('performance applies the per-study override during a complete germplasm unit 
     },
   });
   expect(JSON.stringify(run.content)).toContain('reached per-study loadLimit');
+  expect(JSON.stringify(run.content)).toContain('partial=1');
+  expect(JSON.stringify(run.content)).toContain('Coverage is incomplete');
   expect(JSON.stringify(run.content)).toContain('Observation collection truncated.');
 });

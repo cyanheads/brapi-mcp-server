@@ -19,23 +19,30 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { type Context, inputRequired, tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
+import {
+  CHECK_STUDY_HINT,
+  NOT_SENT_HINT,
+  RESEND_UPDATES_HINT,
+} from '@/services/brapi-client/brapi-client.js';
 import { type BrapiClient, getBrapiClient } from '@/services/brapi-client/index.js';
 import { type BrapiDialect, resolveDialect } from '@/services/brapi-dialect/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
+import type { CapabilityProfile } from '@/services/capability-registry/types.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import {
   AliasInput,
   buildRequestOptions,
   fetchValidatedScopedCount,
-  isUpstreamNotFound,
   NonBlankString,
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { code, literal, prose } from '../shared/markdown-literals.js';
 import { reviewStudyRows } from '../shared/observation-review.js';
+import { settleObservationWrites } from '../shared/observation-writes.js';
+import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
 
 const ObservationRowSchema = z
   .object({
@@ -84,6 +91,41 @@ const ObservationRowSchema = z
   })
   .describe('One observation row. observationDbId presence routes to PUT vs POST.');
 
+const foldKey = (key: string) => key.replaceAll('_', '').toLowerCase();
+const ROW_FIELDS = new Map(
+  Object.keys(ObservationRowSchema.shape).map((key) => [foldKey(key), key]),
+);
+
+/**
+ * Rename row keys that match a field apart from case and underscores. A nested
+ * object drops the keys it doesn't know, so a mistyped `observationDbId` would
+ * otherwise turn an update into a create.
+ */
+function canonicalRowKeys(row: unknown, ctx: z.RefinementCtx): unknown {
+  if (typeof row !== 'object' || row === null || Array.isArray(row)) return row;
+  const sources = new Map<string, string>();
+  const renamed: [string, unknown][] = [];
+  for (const [key, value] of Object.entries(row)) {
+    const field = ROW_FIELDS.get(foldKey(key));
+    if (field === undefined || key === field) {
+      renamed.push([key, value]);
+      continue;
+    }
+    if (Object.hasOwn(row, field)) continue;
+    const first = sources.get(field);
+    if (first === undefined) {
+      sources.set(field, key);
+      renamed.push([field, value]);
+    } else if (!isDeepStrictEqual((row as Record<string, unknown>)[first], value)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `${first} and ${key} both name ${field} and hold different values. Send ${field} once.`,
+      });
+    }
+  }
+  return sources.size === 0 ? row : Object.fromEntries(renamed);
+}
+
 const PerRowWarningSchema = z
   .object({
     rowIndex: z.number().int().nonnegative().describe('Zero-based index of the row in the input.'),
@@ -125,12 +167,14 @@ const PreviewBranchSchema = z
           .number()
           .int()
           .nonnegative()
-          .describe('Rows that would be PUT (observationDbId present).'),
+          .describe('Rows that would be PUT, one per distinct observationDbId.'),
       })
       .describe('How rows would split across POST vs PUT.'),
     perRowWarnings: z
       .array(PerRowWarningSchema)
-      .describe('Warnings about empty values, scale violations and study membership.'),
+      .describe(
+        'Warnings about empty values, scale violations, study membership and rows a later row replaces.',
+      ),
     knownVariableCount: z
       .number()
       .int()
@@ -144,6 +188,61 @@ const PreviewBranchSchema = z
 const ApplyBranchSchema = z
   .object({
     mode: z.literal('apply').describe('Discriminator — `apply` reports post-write state.'),
+    failure: z
+      .object({
+        method: z
+          .enum(['POST', 'PUT'])
+          .describe(
+            'Method that did not confirm success. The other method succeeded even if it echoed no rows.',
+          ),
+        outcome: z
+          .enum(['not_sent', 'rejected', 'unconfirmed'])
+          .describe(
+            '`not_sent`: nothing left this server, so no row was stored. `rejected`: the server refused the request. `unconfirmed`: the rows may have been stored.',
+          ),
+        rowIndexes: z
+          .array(z.number().int().nonnegative())
+          .describe('Zero-based positions in the original observations array.'),
+        code: z.number().int().describe('JSON-RPC error code for this method.'),
+        reason: z.string().optional().describe('Stable error reason when available.'),
+        status: z.number().int().optional().describe('HTTP status when the server answered.'),
+        networkCode: z
+          .string()
+          .optional()
+          .describe('Network error code when the connection failed, such as ECONNREFUSED.'),
+        upstreamMessage: z
+          .string()
+          .optional()
+          .describe('Safe BrAPI status messages in response order.'),
+        retryAfter: z.number().optional().describe('Minimum wait in seconds given by the server.'),
+        recovery: z.string().describe('Next step for these rows only.'),
+      })
+      .optional()
+      .describe('Partial apply. Do not replay the successful method.'),
+    succeeded: z
+      .array(
+        z
+          .object({
+            method: z.enum(['POST', 'PUT']).describe('POST creates rows, PUT updates them.'),
+            sent: z.number().int().nonnegative().describe('Rows in the request.'),
+            returned: z
+              .number()
+              .int()
+              .nonnegative()
+              .describe('Rows in the answer. A lower number than `sent` does not mean unstored.'),
+            note: z
+              .string()
+              .optional()
+              .describe('What to check first when rows are missing or an error was reported.'),
+            upstreamMessage: z
+              .string()
+              .optional()
+              .describe('Safe text of the errors the server reported with its success answer.'),
+          })
+          .describe('One request the server answered with success.'),
+      )
+      .optional()
+      .describe('Requests answered with success. The evidence for what was sent and returned.'),
     studyDbId: z.string().describe('Study the rows belong to.'),
     studyName: z.string().optional().describe('Display name of the study, when available.'),
     posted: z
@@ -160,7 +259,9 @@ const ApplyBranchSchema = z
           })
           .describe('One created observation as echoed by the server.'),
       )
-      .describe('Observations created by the call (POST results).'),
+      .describe(
+        'Created rows the server returned. It can store rows it does not return, see `succeeded`.',
+      ),
     updated: z
       .array(
         z
@@ -172,7 +273,9 @@ const ApplyBranchSchema = z
           })
           .describe('One updated observation as echoed by the server.'),
       )
-      .describe('Observations updated by the call (PUT results).'),
+      .describe(
+        'Updated rows the server returned with an observationDbId. It can store rows it does not return, see `succeeded`.',
+      ),
     studyObservationCount: z
       .number()
       .int()
@@ -185,7 +288,9 @@ const ApplyBranchSchema = z
       .describe('Latest `observationTimeStamp` among the submitted rows.'),
     perRowWarnings: z
       .array(PerRowWarningSchema)
-      .describe('Warnings about empty values, scale violations and study membership.'),
+      .describe(
+        'Warnings about empty values, scale violations, study membership and rows a later row replaces.',
+      ),
     warnings: z
       .array(z.string().describe('Connection-level diagnostic note (e.g. dialect translation).'))
       .optional()
@@ -193,7 +298,7 @@ const ApplyBranchSchema = z
         'Companion lookup notes, including dropped or downcast filters, unverified IDs and incomplete scale checks. Empty or absent when there are no notes.',
       ),
   })
-  .describe('Apply output — writes succeeded, post-state attached.');
+  .describe('Apply output with successful echoes and any failed sibling request.');
 
 const OutputSchema = z.object({
   alias: z.string().describe('Alias of the registered BrAPI connection the call used.'),
@@ -206,6 +311,42 @@ type Output = z.infer<typeof OutputSchema>;
 
 const SUBMIT_ERRORS = [
   {
+    reason: 'create_outcome_unknown',
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    when: 'POST was sent but the response does not establish whether the server stored the observations',
+    recovery: CHECK_STUDY_HINT,
+    retryable: false,
+    thrownBy: 'service',
+  },
+  {
+    reason: 'update_outcome_unknown',
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    when: 'PUT was sent but the response does not establish whether the server stored the updates',
+    recovery: RESEND_UPDATES_HINT,
+    thrownBy: 'service',
+  },
+  {
+    reason: 'write_not_sent',
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    when: 'No connection to the BrAPI server could be made for the write, so nothing was sent or stored',
+    recovery: NOT_SENT_HINT,
+    thrownBy: 'service',
+  },
+  {
+    reason: 'upstream_bad_request',
+    code: JsonRpcErrorCode.ValidationError,
+    when: 'The BrAPI server rejected the request with a client error',
+    recovery:
+      'Check the server requirements and correct the rejected rows before resubmitting them.',
+    thrownBy: 'service',
+  },
+  {
+    reason: 'study_unverified',
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    when: 'The study lookup could not verify the exact studyDbId',
+    recovery: 'Check the studyDbId with brapi_get_study before submitting observations.',
+  },
+  {
     reason: 'upstream_not_found',
     code: JsonRpcErrorCode.NotFound,
     when: 'The observation write request answered HTTP 404',
@@ -216,9 +357,8 @@ const SUBMIT_ERRORS = [
   {
     reason: 'upstream_rate_limited',
     code: JsonRpcErrorCode.RateLimited,
-    when: 'The study lookup or observation write exhausted retries after HTTP 429',
-    recovery:
-      'Wait before retrying brapi_submit_observations; reduce concurrent requests to this BrAPI server.',
+    when: 'The study lookup or observation write returned HTTP 429',
+    recovery: 'Reduce concurrent requests and wait before retrying only the affected rows.',
     retryable: true,
     thrownBy: 'service',
   },
@@ -227,7 +367,7 @@ const SUBMIT_ERRORS = [
     code: JsonRpcErrorCode.NotFound,
     when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
     recovery:
-      'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_submit_observations.',
+      'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_submit_observations.',
     thrownBy: 'service',
   },
   {
@@ -235,7 +375,7 @@ const SUBMIT_ERRORS = [
     code: JsonRpcErrorCode.Forbidden,
     when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
     recovery:
-      'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+      'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
     thrownBy: 'service',
   },
   {
@@ -261,7 +401,7 @@ const SUBMIT_ERRORS = [
     code: JsonRpcErrorCode.Unauthorized,
     when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
     recovery:
-      'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_submit_observations.',
+      'Use an alias with a configured login or ask the operator to configure credentials for this alias before resubmitting affected rows.',
     thrownBy: 'service',
   },
   {
@@ -269,15 +409,33 @@ const SUBMIT_ERRORS = [
     code: JsonRpcErrorCode.Forbidden,
     when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
     recovery:
-      'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_submit_observations.',
+      'Use an alias with access or ask the operator to check the permissions for this alias before resubmitting affected rows.',
     thrownBy: 'service',
   },
   {
     reason: 'alias_base_url_invalid',
     code: JsonRpcErrorCode.ConfigurationError,
-    when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+    when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
     recovery:
       'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_submit_observations.',
+    retryable: false,
+    thrownBy: 'service',
+  },
+  {
+    reason: 'alias_base_url_unset',
+    code: JsonRpcErrorCode.ConfigurationError,
+    when: 'A login is configured on the server for this alias, but no base URL',
+    recovery:
+      'Ask the operator to set the base URL for this alias, then retry brapi_submit_observations.',
+    retryable: false,
+    thrownBy: 'service',
+  },
+  {
+    reason: 'alias_login_invalid',
+    code: JsonRpcErrorCode.ConfigurationError,
+    when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+    recovery:
+      'Ask the operator to keep one valid login for this alias, then retry brapi_submit_observations.',
     retryable: false,
     thrownBy: 'service',
   },
@@ -342,7 +500,7 @@ const ConsentRecordSchema = z.object({
   operation: z.string().describe('Tool the record was minted for.'),
   clientId: z.string().describe('Authenticated client that was asked; empty without auth.'),
   subject: z.string().describe('Authenticated subject that was asked; empty without auth.'),
-  target: z.string().describe('BrAPI base URL and studyDbId the write targets.'),
+  target: z.string().describe('Alias, BrAPI base URL and studyDbId the write targets.'),
   contentHash: z.string().describe('SHA-256 of the observation rows the user confirmed.'),
 });
 
@@ -350,7 +508,7 @@ type ConsentRecord = z.infer<typeof ConsentRecordSchema>;
 
 export const brapiSubmitObservations = tool('brapi_submit_observations', {
   description:
-    'Submit observations for a study. Default mode `preview` checks available scales and study membership independently and returns a routing breakdown without writing. Check warnings for incomplete checks. Mode `apply` asks the caller to confirm the write, then creates new rows or updates existing ones based on observationDbId presence. Additive only — no observation is destroyed.',
+    'Submit observations for a study. Default `preview` checks scales and study membership independently without writing. Review warnings for incomplete checks. After confirmation, `apply` creates new rows once and updates rows with observationDbId. On partial success, review failure and resubmit only affected rows after checking the study.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -362,7 +520,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
     alias: AliasInput,
     studyDbId: NonBlankString.describe('Study the observations are submitted against.'),
     observations: z
-      .array(ObservationRowSchema)
+      .array(z.preprocess(canonicalRowKeys, ObservationRowSchema))
       .min(1)
       .max(5_000)
       .describe('1 – 5000 observation rows. Mixed POST + PUT routing is supported.'),
@@ -405,7 +563,19 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       );
     }
 
-    const studyLookup = await fetchStudyExistence(input.studyDbId, connection, client, ctx);
+    const studyLookup = await fetchStudyExistence(
+      input.studyDbId,
+      connection,
+      client,
+      ctx,
+      profile,
+    );
+    if (studyLookup.exists === 'unknown')
+      throw ctx.fail(
+        'study_unverified',
+        'Could not verify the requested study. No observations were submitted.',
+        { studyDbId: input.studyDbId },
+      );
     if (!studyLookup.exists) {
       throw ctx.fail(
         'study_not_found',
@@ -421,7 +591,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
     const postRows = input.observations.filter((row) => !row.observationDbId);
     const putRows = input.observations.filter((row) => row.observationDbId);
     const postCount = postRows.length;
-    const putCount = putRows.length;
+    const putCount = putRows.length - review.replaced.size;
 
     if (input.mode === 'preview') {
       const branch: z.infer<typeof PreviewBranchSchema> = {
@@ -459,7 +629,8 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
         operation: OPERATION,
         clientId: ctx.auth?.clientId ?? '',
         subject: ctx.auth?.sub ?? '',
-        target: `${connection.baseUrl}#${input.studyDbId}`,
+        // Two aliases can hold different logins on one URL.
+        target: `${connection.alias} ${connection.baseUrl}#${input.studyDbId}`,
         contentHash: hashRows(input.observations),
       };
       const answered = ctx.inputs.view('confirm');
@@ -474,6 +645,12 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
               message: [
                 `Apply ${valid} observation row(s) to study \`${input.studyDbId}\`${studyName ? ` (${studyName})` : ''}?`,
                 `POST ${postCount} new · PUT ${putCount} update · ${flagged} flagged for review.`,
+                ...(review.replaced.size > 0
+                  ? [
+                      `Not sent, because a later row (in parentheses) updates the same observation: ${[...review.replaced].map(([row, winner]) => `row ${row} (row ${winner})`).join(', ')}.`,
+                    ]
+                  : []),
+                ...(review.scaleNote ? [review.scaleNote] : []),
               ].join('\n'),
               requestedSchema: ConfirmSchema,
             }),
@@ -492,33 +669,35 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       }
     }
 
-    const [postedEnv, updatedEnv] = await Promise.all([
-      postRows.length > 0
-        ? client.post<unknown>(
-            connection.baseUrl,
-            '/observations',
-            postRows,
-            ctx,
-            buildRequestOptions(connection),
-          )
-        : Promise.resolve(undefined),
-      putRows.length > 0
-        ? client.put<unknown>(
-            connection.baseUrl,
-            '/observations',
-            buildPutBody(putRows),
-            ctx,
-            buildRequestOptions(connection),
-          )
-        : Promise.resolve(undefined),
-    ]);
-
-    const posted = postedEnv ? extractObservationRows(postedEnv.result) : [];
-    const updated = updatedEnv
-      ? extractObservationRows(updatedEnv.result).filter(
-          (r): r is typeof r & { observationDbId: string } => typeof r.observationDbId === 'string',
-        )
-      : [];
+    const { posted, updated, succeeded, failure } = await settleObservationWrites(
+      postCount > 0
+        ? {
+            rows: postCount,
+            answer: client.post<unknown>(
+              connection.baseUrl,
+              '/observations',
+              postRows.map((row) => ({ ...row, studyDbId: input.studyDbId })),
+              ctx,
+              buildRequestOptions(connection),
+            ),
+          }
+        : undefined,
+      putCount > 0
+        ? {
+            rows: putCount,
+            answer: client.put<unknown>(
+              connection.baseUrl,
+              '/observations',
+              buildPutBody(putRows, input.studyDbId),
+              ctx,
+              buildRequestOptions(connection),
+            ),
+          }
+        : undefined,
+      input.observations,
+      ctx,
+      connection.resolvedAuth,
+    );
 
     const studyObservationCount = await fetchStudyObservationCount(
       input.studyDbId,
@@ -536,6 +715,8 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       studyDbId: input.studyDbId,
       posted,
       updated,
+      succeeded,
+      ...(failure && { failure }),
       perRowWarnings,
     };
     if (studyName) branch.studyName = studyName;
@@ -574,12 +755,38 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       }
     } else {
       const r = output.result;
+      if (r.failure) {
+        const f = r.failure;
+        const outcome = { not_sent: 'not sent', rejected: 'failed', unconfirmed: 'not confirmed' }[
+          f.outcome
+        ];
+        lines.push(
+          `# Partial apply · ${f.method === 'POST' ? 'PUT' : 'POST'} succeeded · ${f.method} ${outcome}`,
+          `- ${f.method} row indexes [${f.rowIndexes.join(', ')}] · outcome ${f.outcome} · code ${f.code}${f.reason ? ` · ${prose(f.reason)}` : ''}${f.status ? ` · HTTP ${f.status}` : ''}${f.networkCode ? ` · ${prose(f.networkCode)}` : ''}`,
+        );
+        if (f.upstreamMessage) lines.push(`- ${prose(f.upstreamMessage)}`);
+        if (f.retryAfter !== undefined) lines.push(`- Retry after ${f.retryAfter} s`);
+        lines.push(`- ${prose(f.recovery)} Do not replay the successful method.`, '');
+      }
       lines.push(
         `# Apply · study ${code(r.studyDbId)}${r.studyName ? ` (${prose(r.studyName)})` : ''} — ${code(output.alias)}`,
       );
       lines.push('');
-      lines.push(`- posted: ${r.posted.length}`);
-      lines.push(`- updated: ${r.updated.length}`);
+      for (const s of r.succeeded ?? []) {
+        lines.push(
+          `- ${s.method} succeeded: ${s.sent} sent, ${s.returned} returned by the server${s.note ? `. ${prose(s.note)}` : ''}`,
+        );
+        if (s.upstreamMessage)
+          lines.push(`- ${s.method} server message: ${prose(s.upstreamMessage)}`);
+      }
+      // A bare 0 would read as "nothing was written".
+      const count = (method: 'POST' | 'PUT', listed: number) => {
+        const sent = r.succeeded?.find((s) => s.method === method)?.sent ?? 0;
+        if (listed < sent) return `${listed} listed of ${sent} sent, see ${method} above`;
+        return r.failure?.method === method ? `none confirmed, see ${method} above` : listed;
+      };
+      lines.push(`- posted: ${count('POST', r.posted.length)}`);
+      lines.push(`- updated: ${count('PUT', r.updated.length)}`);
       lines.push(`- studyObservationCount: ${r.studyObservationCount ?? '—'}`);
       lines.push(literal`- latestObservationTimestamp: ${r.latestObservationTimestamp ?? '—'}`);
       lines.push('- mode: apply');
@@ -653,25 +860,26 @@ async function fetchStudyExistence(
   connection: RegisteredServer,
   client: BrapiClient,
   ctx: Context,
-): Promise<{ exists: boolean; studyName?: string }> {
+  profile: CapabilityProfile,
+): Promise<{ exists: true; studyName?: string } | { exists: false } | { exists: 'unknown' }> {
   try {
-    const env = await client.get<Record<string, unknown>>(
-      connection.baseUrl,
-      `/studies/${encodeURIComponent(studyDbId)}`,
+    const study = await lookupRecord({
+      client,
+      connection,
       ctx,
-      buildRequestOptions(connection),
-    );
-    const study = env.result;
-    if (!study || typeof study !== 'object' || !study.studyDbId) {
-      return { exists: false };
-    }
+      profile,
+      noun: 'studies',
+      id: studyDbId,
+      preflight: true,
+    });
+    if (!study) return { exists: false };
     const name = study.studyName;
     return typeof name === 'string' && name.length > 0
       ? { exists: true, studyName: name }
       : { exists: true };
   } catch (err) {
-    if (isUpstreamNotFound(err)) return { exists: false };
-    // Transient errors (timeouts, 5xx) — propagate so the user sees the real cause.
+    if (err instanceof McpError && err.data?.reason === RECORD_LOOKUP_INCONCLUSIVE.reason)
+      return { exists: 'unknown' };
     throw err;
   }
 }
@@ -711,54 +919,16 @@ async function fetchStudyObservationCount(
   }
 }
 
-function buildPutBody(rows: z.infer<typeof ObservationRowSchema>[]): Record<string, unknown> {
+function buildPutBody(
+  rows: z.infer<typeof ObservationRowSchema>[],
+  studyDbId: string,
+): Record<string, unknown> {
   const map: Record<string, unknown> = Object.create(null);
   for (const row of rows) {
     if (!row.observationDbId) continue;
-    map[row.observationDbId] = row;
+    map[row.observationDbId] = { ...row, studyDbId };
   }
   return map;
-}
-
-function extractObservationRows(result: unknown): Array<{
-  observationDbId?: string;
-  observationUnitDbId?: string;
-  observationVariableDbId?: string;
-  value?: string;
-}> {
-  if (!result) return [];
-  let rows: unknown[];
-  if (Array.isArray(result)) {
-    rows = result;
-  } else if (typeof result === 'object' && Array.isArray((result as { data?: unknown }).data)) {
-    rows = (result as { data: unknown[] }).data;
-  } else {
-    return [];
-  }
-  const out: Array<{
-    observationDbId?: string;
-    observationUnitDbId?: string;
-    observationVariableDbId?: string;
-    value?: string;
-  }> = [];
-  for (const entry of rows) {
-    if (typeof entry !== 'object' || entry === null) continue;
-    const record = entry as Record<string, unknown>;
-    const item: {
-      observationDbId?: string;
-      observationUnitDbId?: string;
-      observationVariableDbId?: string;
-      value?: string;
-    } = {};
-    if (typeof record.observationDbId === 'string') item.observationDbId = record.observationDbId;
-    if (typeof record.observationUnitDbId === 'string')
-      item.observationUnitDbId = record.observationUnitDbId;
-    if (typeof record.observationVariableDbId === 'string')
-      item.observationVariableDbId = record.observationVariableDbId;
-    if (typeof record.value === 'string') item.value = record.value;
-    out.push(item);
-  }
-  return out;
 }
 
 function pickLatestTimestamp(rows: z.infer<typeof ObservationRowSchema>[]): string | undefined {

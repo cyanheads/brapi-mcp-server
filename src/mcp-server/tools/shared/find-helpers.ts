@@ -14,10 +14,11 @@ import {
   JsonRpcErrorCode,
   McpError,
   requestCancelled,
+  serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { DEFAULT_OUTLINE_BUDGET_BYTES } from '@cyanheads/mcp-ts-core/utils';
-import { configuredBaseUrl, resolveConnectInput } from '@/config/alias-credentials.js';
+import { type ResolvedConnectInput, resolveConfiguredAlias } from '@/config/alias-credentials.js';
 import type { ServerConfig } from '@/config/server-config.js';
 import { getServerConfig, isDataframeExportRegistered } from '@/config/server-config.js';
 import {
@@ -28,8 +29,10 @@ import {
   CALL_DEADLINE_MS,
   CALL_DEADLINE_REASON,
   callDeadlineAt,
+  isPrivateAddressBlocked,
   type ResolvedAuth,
 } from '@/services/brapi-client/index.js';
+import { reportedErrors } from '@/services/brapi-client/status-message.js';
 import type { BrapiDialect, DialectAdaptation } from '@/services/brapi-dialect/index.js';
 import type {
   CanvasBridge,
@@ -64,7 +67,7 @@ export function isUpstreamNotFound(err: unknown): boolean {
  * Every caller MUST declare an `errors[]` entry whose `reason` is
  * `'unknown_alias'`; the type signature enforces this at compile time. A
  * first-use registration can also fail `alias_base_url_invalid`,
- * `private_address_blocked`, `auth_token_exchange_failed`,
+ * `alias_base_url_unset`, `alias_login_invalid`, `private_address_blocked`, `auth_token_exchange_failed`,
  * `auth_no_access_token`, `capability_discovery_unavailable`,
  * `upstream_unauthorized`, or `upstream_forbidden` (the last three also on a
  * later call whose cached capability profile expired), which each caller
@@ -78,16 +81,17 @@ export async function requireRegisteredConnection(
   const registry = getServerRegistry();
   const connection = await registry.getOptional(ctx, resolved);
   if (connection) return connection;
-  // Not `resolveConnectInput`: it sends an alias with no URL of its own to the
-  // default server, so a mistyped alias would silently query it.
-  if (configuredBaseUrl(resolved) === undefined) {
+  const configured = resolveConfiguredAlias(resolved);
+  if (!configured) {
     throw ctx.fail(
       'unknown_alias',
       `No BrAPI connection is registered under alias '${resolved}', and the server has no base URL configured for it. Call brapi_connect with this alias and a baseUrl first.`,
       { alias: resolved },
     );
   }
-  return await registry.registerOnce(ctx, resolved, () => registerConfiguredAlias(ctx, resolved));
+  return await registry.registerOnce(ctx, resolved, () =>
+    registerConfiguredAlias(ctx, resolved, configured),
+  );
 }
 
 /**
@@ -96,21 +100,20 @@ export async function requireRegisteredConnection(
  * nothing — except that a cached profile is reused. A registration that
  * landed under the alias meanwhile (an explicit `brapi_connect`) is kept.
  */
-async function registerConfiguredAlias(ctx: Context, alias: string): Promise<RegisteredServer> {
+async function registerConfiguredAlias(
+  ctx: Context,
+  alias: string,
+  configured: ResolvedConnectInput,
+): Promise<RegisteredServer> {
   const registry = getServerRegistry();
-  const resolved = resolveConnectInput(alias, {});
-  const connection = await registry.resolve(ctx, {
-    alias,
-    baseUrl: resolved.baseUrl,
-    auth: resolved.auth,
-  });
+  const connection = await registry.resolve(ctx, { alias, ...configured });
   const lookup: CapabilityLookupOptions = {};
   if (connection.resolvedAuth) lookup.auth = connection.resolvedAuth;
   await getCapabilityRegistry().profile(connection.baseUrl, ctx, lookup);
   const registered = await registry.getOptional(ctx, alias);
   if (registered) return registered;
   await registry.save(ctx, connection);
-  logConnectionRegistered(ctx, connection, { authSource: 'env', firstUse: true });
+  logConnectionRegistered(ctx, connection, { firstUse: true });
   return connection;
 }
 
@@ -119,7 +122,7 @@ async function registerConfiguredAlias(ctx: Context, alias: string): Promise<Reg
  * case `ctx.state` collapses every caller into the shared `default` tenant —
  * including the bearer token resolved by SGN/OAuth at connection time.
  */
-export function isSharedTenantHttp(): boolean {
+function isSharedTenantHttp(): boolean {
   return frameworkConfig.mcpTransportType === 'http' && frameworkConfig.mcpAuthMode === 'none';
 }
 
@@ -130,7 +133,7 @@ export function isSharedTenantHttp(): boolean {
 export function logConnectionRegistered(
   ctx: Context,
   connection: RegisteredServer,
-  details: { authSource: 'agent' | 'env'; firstUse?: boolean },
+  details: { firstUse?: boolean } = {},
 ): void {
   ctx.log.info(
     details.firstUse ? 'BrAPI connection registered on first use' : 'BrAPI connection registered',
@@ -138,7 +141,7 @@ export function logConnectionRegistered(
       alias: connection.alias,
       baseUrl: connection.baseUrl,
       authMode: connection.authMode,
-      authSource: details.authSource,
+      authSource: 'env',
     },
   );
   if (isSharedTenantHttp() && connection.authMode !== 'none') {
@@ -265,13 +268,14 @@ export function inlineTrimNotice(
   shown: number,
   loadLimit: number,
   dataframe: DataframeHandle | undefined,
+  label: 'matched' | 'unranked' = 'matched',
 ): string {
   const fired =
     bound === 'budget'
       ? `the ${INLINE_RESULTS_BUDGET_BYTES.toLocaleString('en-US')}-byte inline budget bound before loadLimit (${loadLimit})`
       : `loadLimit (${loadLimit}) bound`;
   const staged = dataframe ? ` ${stagedDataframeNotice([dataframe])}` : '';
-  return `results[] holds the first ${shown} matched row(s): ${fired}.${staged}`;
+  return `results[] holds the first ${shown} ${label} row(s): ${fired}.${staged}`;
 }
 
 /**
@@ -348,24 +352,15 @@ export const InlineTrimEnrichment = {
   notice: z
     .string()
     .optional()
-    .describe(
-      'Why results[] is empty, or which bound cut it short and the dataframe holding the matched rows.',
-    ),
-  truncated: z
-    .boolean()
-    .optional()
-    .describe(
-      'True when results[] holds fewer rows than matched because loadLimit or the inline byte budget bound.',
-    ),
+    .describe('Reason for empty or limited results and where to read more.'),
+  truncated: z.boolean().optional().describe('True if loadLimit or byte budget cut results[].'),
   shown: z.number().int().positive().optional().describe('Length of results[] when truncated.'),
   cap: z
     .number()
     .int()
     .positive()
     .optional()
-    .describe(
-      'The effective loadLimit when truncated; shown is below it when the 24,000-byte inline budget bound first (notice says which).',
-    ),
+    .describe('Effective loadLimit. Fewer shown if the 24,000-byte budget bound first.'),
 };
 
 /**
@@ -422,7 +417,7 @@ export const ExtraFiltersInput = z
   .record(z.string(), z.unknown())
   .optional()
   .describe(
-    'Extra BrAPI filters forwarded verbatim. Valid keys vary by endpoint; brapi_describe_filters enumerates them. Named params on this tool take precedence on conflict.',
+    'Extra BrAPI filters adapted to the selected route. See brapi_describe_filters for endpoint keys. Named params take precedence on conflict.',
   );
 
 /**
@@ -475,8 +470,16 @@ export function applyDialectFiltersOrFail(
   warnings: string[],
 ): DialectAdaptation {
   const adapted = dialect.adaptGetFilters(endpoint, filters);
+  // A GET-only loss may be recoverable on POST. Decide after discovery,
+  // before issuing a request, so only the chosen route reports drops.
+  if (dialect.adaptSearchBody && adapted.dropped.length) {
+    const search = dialect.adaptSearchBody(endpoint, filters);
+    if (search.dropped.length < adapted.dropped.length) {
+      return { ...adapted, dropped: search.dropped, requiresEscalation: true };
+    }
+  }
   warnings.push(...adapted.warnings);
-  if (adapted.dropped.length > 0 && Object.keys(adapted.filters).length === 0) {
+  if (adapted.dropped.length > 0 && !hasScope(adapted.filters)) {
     throw ctx.fail(
       'all_filters_dropped',
       `Every filter you supplied was dropped by the ${dialect.id} dialect (${adapted.dropped.join(', ')}); the call would silently widen to the unfiltered baseline.`,
@@ -484,6 +487,14 @@ export function applyDialectFiltersOrFail(
     );
   }
   return adapted;
+}
+
+function hasScope(filters: Record<string, unknown>) {
+  return Object.entries(filters).some(
+    ([key, value]) =>
+      !['page', 'pageSize', 'pageToken', 'sortBy', 'sortOrder'].includes(key) &&
+      (!Array.isArray(value) || value.length > 0),
+  );
 }
 
 export type FindRoute =
@@ -551,6 +562,20 @@ export function resolveFindRoute(input: ResolveFindRouteInput): FindRoute {
   );
   const escalate = input.requiresEscalation === true && searchSupported && !searchDisabled;
 
+  const search = input.dialect.adaptSearchBody?.(input.endpoint, input.searchBody);
+  const get = search && input.dialect.adaptGetFilters(input.endpoint, input.searchBody);
+  const restoresScope = search && get && search.dropped.length < get.dropped.length;
+  if (restoresScope) {
+    const selected = getSupported && !escalate ? get : search;
+    if (selected.dropped.length && !hasScope(selected.filters)) {
+      throw validationError(
+        `No supported route can apply the requested filters on ${path} (${selected.dropped.join(', ')}).`,
+        { reason: 'all_filters_dropped', dialect: input.dialect.id, dropped: selected.dropped },
+      );
+    }
+    input.warnings.push(...selected.warnings);
+  }
+
   if (getSupported && !escalate) {
     const route: FindRoute = { kind: 'get', service, path, filters: input.filters };
     if (input.requiresEscalation) {
@@ -580,7 +605,11 @@ export function resolveFindRoute(input: ResolveFindRouteInput): FindRoute {
 
   if (searchSupported && !searchDisabled) {
     dropDowncastWarnings(input.warnings);
-    if (escalate) {
+    if (restoresScope) {
+      input.warnings.push(
+        `Route selected: POST /search/${searchNoun} to retain filters unavailable on GET ${path}.`,
+      );
+    } else if (escalate) {
       input.warnings.push(
         `Route escalated to POST /search/${searchNoun} because GET ${path} would have downcast multi-value filters under the active '${input.dialect.id}' dialect; POST /search preserves the original multi-value semantics.`,
       );
@@ -593,7 +622,7 @@ export function resolveFindRoute(input: ResolveFindRouteInput): FindRoute {
       kind: 'search',
       service: searchService,
       noun: searchNoun,
-      searchBody: pruneUndefined(input.searchBody),
+      searchBody: pruneUndefined(search?.filters ?? input.searchBody),
     };
   }
 
@@ -924,24 +953,7 @@ export function renderFindHeader(opts: {
   return `# ${opts.returnedCount} ${opts.noun} — ${code(opts.alias)}`;
 }
 
-/**
- * Character budget for one rendered comma-joined list line before it caps.
- *
- * Sized by rendered width rather than a fixed entry count so a line adapts to
- * its data: the common case (a distribution over a 26-study server, a `find_*`
- * dataframe's ~18 columns) renders complete, while a pathological one (a
- * spilled set whose `fullRows` reach {@link MAX_SPILLOVER_ROWS}; a genotype
- * matrix's 500,000 variant columns) caps instead of emitting megabytes into
- * `content[]`. Mirrors {@link MAX_INLINE_JSON}'s size-aware philosophy; a
- * hardcoded top-N did neither job well.
- *
- * Applied only to lines whose omitted entries stay retrievable elsewhere —
- * never to a line that is the sole carrier of a mapping (see
- * `renderDataframeHandle`'s `renamedColumns`).
- *
- * Exported so `brapi_dataframe_describe` can bound its own per-column listing
- * with the same width-aware budget rather than reimplementing an equivalent.
- */
+/** Bound column lists whose omitted names remain available through dataframe inspection. */
 export const MAX_LIST_LINE = 400;
 
 /**
@@ -964,35 +976,36 @@ export function joinWithinBudget(
   return { text: shown.join(', '), omitted: parts.length - shown.length };
 }
 
-/**
- * Name where a capped distribution's remaining entries can actually be read.
- * When the result spilled, the dataframe holds every row the distribution was
- * computed from, so aggregating there reconstructs it in full — a path a
- * content-only client can take. Without a dataframe there is nothing to point
- * at but `structuredContent`, which those clients cannot read; that residual
- * is only reachable when a small result set carries a very high-cardinality
- * field.
- *
- * Deliberately does not emit a `GROUP BY` snippet: distribution accessors may
- * explode array-valued fields (`find_studies.seasons`), so a per-field
- * `GROUP BY` would return per-array-literal counts rather than the exploded
- * distribution it claims to reconstruct.
- */
-function distributionRecoveryHint(dataframe: DataframeHandle | undefined): string {
-  return dataframe
-    ? ` — aggregate dataframe \`${dataframe.tableName}\` with brapi_dataframe_query for the full distribution`
-    : ' (see structuredContent.distributions)';
+const DISTRIBUTION_LIMIT = 20;
+
+/** Counts distinct values outside each field's preview, not rows. */
+export const DistributionOmitted = z
+  .record(z.string(), z.number().int().positive())
+  .optional()
+  .describe('Distinct values omitted per field.');
+
+/** Project only at the output boundary. Filtering and refinement use the complete counts. */
+export function summarizeDistributions<K extends string>(full: Record<K, Record<string, number>>) {
+  const distributions = { ...full };
+  const omitted: Record<string, number> = Object.create(null);
+  for (const field in full) {
+    const entries = Object.entries(full[field]);
+    if (entries.length <= DISTRIBUTION_LIMIT) continue;
+    // Integer-like keys enumerate in numeric order, irrespective of insertion order.
+    entries.sort(([, a], [, b]) => b - a);
+    distributions[field] = Object.fromEntries(entries.slice(0, DISTRIBUTION_LIMIT));
+    omitted[field] = entries.length - DISTRIBUTION_LIMIT;
+  }
+  return Object.keys(omitted).length
+    ? { distributions, distributionOmitted: omitted }
+    : { distributions };
 }
 
-/**
- * Render a distributions block in markdown. Pass the `find_*` result's
- * dataframe handle (when it spilled): a truncation caveat is prepended when the
- * dataframe hit a row cap, and capped lines point at the dataframe as the
- * content-visible path to the remaining entries.
- */
+/** Render exactly the keys returned to structured clients, including long labels. */
 export function renderDistributions(
   distributions: Record<string, Record<string, number>>,
   dataframe?: DataframeHandle,
+  distributionOmitted?: Record<string, number>,
 ): string {
   const lines: string[] = [];
   if (dataframe?.truncated) {
@@ -1005,12 +1018,16 @@ export function renderDistributions(
   for (const [field, counts] of Object.entries(distributions)) {
     const entries = Object.entries(counts).sort(([, a], [, b]) => b - a);
     if (entries.length === 0) continue;
-    const { text, omitted } = joinWithinBudget(
-      entries.map(([value, count]) => `${prose(value)} (${count})`),
-      MAX_LIST_LINE,
-    );
-    const suffix = omitted > 0 ? `, …+${omitted} more${distributionRecoveryHint(dataframe)}` : '';
-    lines.push(`- **${prose(field)}:** ${text}${suffix}`);
+    const text = entries.map(([value, count]) => `${prose(value)} (${count})`).join(', ');
+    lines.push(`- **${prose(field)}:** ${text}`);
+  }
+  if (distributionOmitted) {
+    const recovery = dataframe
+      ? `aggregate dataframe \`${dataframe.tableName}\` with brapi_dataframe_query`
+      : 'count values in the returned rows';
+    for (const [field, count] of Object.entries(distributionOmitted)) {
+      lines.push(`  ${prose(field)} …+${count} more distinct values — ${recovery}`);
+    }
   }
   return lines.join('\n');
 }
@@ -1029,6 +1046,8 @@ export interface LoadedRows<T> {
   rows: T[];
   /** Page stride reported by the upstream for the loaded first page. */
   servedPageSize?: number;
+  /** Warning for an ERROR status the server sent beside these rows. */
+  serverNote?: string;
   /** Total rows advertised by the server (may be larger than `rows.length`). */
   totalCount?: number;
   /** Only applies while the walk retains this request size. */
@@ -1067,25 +1086,23 @@ export async function loadInitialFindPage<T>(
     normalizeRow?: (row: T) => T;
     pageSize?: number;
     unionRowFilter?: (row: T) => boolean;
+    collection?: GetCollection<T>;
   } = {},
 ): Promise<LoadedRows<T>> {
-  if (route.kind === 'get' && route.fanout) {
-    return collectGetUnion(client, connection, route, route.fanout, ctx, options);
+  if (route.kind === 'get' && (route.fanout || options.collection)) {
+    return collectGetUnion(client, connection, route, ctx, options);
   }
   const pageSize = options.pageSize ?? loadLimit;
-  const envelope = await fetchFindRoutePage<T>(client, connection, route, pageSize, 0, ctx);
-  let rows = extractRows<T>(envelope.result);
-  if (options.normalizeRow) {
-    const normalize = options.normalizeRow;
-    rows = rows.map(normalize);
-  }
-  const pagination = envelope.metadata?.pagination;
+  const page = await readFindRoutePage<T>(client, connection, route, pageSize, 0, ctx);
+  const { pagination, note } = page;
+  const rows = options.normalizeRow ? page.rows.map(options.normalizeRow) : page.rows;
   const totalCount = paginationBound(pagination?.totalCount);
   const totalPages = paginationBound(pagination?.totalPages);
   const step = new PageWalk().advance(0, rows.length, pageSize, pagination);
   const hasMore = step === 'more';
   const result: LoadedRows<T> = { rows, hasMore, pagesFetched: 1 };
   if (!hasMore && step !== 'last') result.partialReason = pageWarning(0, step);
+  if (note) result.serverNote = note;
   if (totalPages !== undefined) result.totalPages = totalPages;
   if (options.pageSize !== undefined) result.requestedPageSize = pageSize;
   const size = paginationBound(pagination?.pageSize);
@@ -1121,13 +1138,44 @@ const FIND_ROW_IDS = new Map([
   ['/variables', 'observationVariableDbId'],
   ['/samples', 'sampleDbId'],
   ['/callsets', 'callSetDbId'],
+  ['/trials', 'trialDbId'],
+  ['/programs', 'programDbId'],
+  ['/people', 'personDbId'],
+  ['/seasons', 'seasonDbId'],
+  ['/lists', 'listDbId'],
+  ['/observationunits', 'observationUnitDbId'],
+  ['/events', 'eventDbId'],
+  ['/pedigree', 'germplasmDbId'],
+  ['/transactions', 'transactionDbId'],
+  ['/crosses', 'crossDbId'],
+  ['/crossingprojects', 'crossingProjectDbId'],
+  ['/plannedcrosses', 'plannedCrossDbId'],
+  ['/seedlots', 'seedLotDbId'],
+  ['/breedingmethods', 'breedingMethodDbId'],
+  ['/attributes', 'attributeDbId'],
+  ['/attributevalues', 'attributeValueDbId'],
+  ['/traits', 'traitDbId'],
+  ['/ontologies', 'ontologyDbId'],
+  ['/methods', 'methodDbId'],
+  ['/scales', 'scaleDbId'],
+  ['/variantsets', 'variantSetDbId'],
+  ['/references', 'referenceDbId'],
+  ['/referencesets', 'referenceSetDbId'],
+  ['/maps', 'mapDbId'],
+  ['/plates', 'plateDbId'],
 ]);
 
 /** Check overlap before filtering or unioning. Duplicate IDs within one response
  * aren't evidence of overlap, but can't certify a change in stride either.
  */
-function findPageWalk(route: FindRoute, bounds: PageWalk, pageSize: number) {
-  const key = FIND_ROW_IDS.get(route.kind === 'get' ? route.path : `/${route.noun}`) ?? 'id';
+export function findPageWalk(
+  route: FindRoute | 'calls' | 'variants',
+  bounds: PageWalk,
+  pageSize: number,
+) {
+  const path = typeof route === 'string' ? route : route.kind === 'get' ? route.path : route.noun;
+  const noun = path.split('/').filter(Boolean).at(-1);
+  const key = FIND_ROW_IDS.get(`/${noun}`);
   const seen = new Map<string, number>();
   let distinct = true;
   return (page: number, rows: readonly unknown[], pagination?: BrapiPagination) => {
@@ -1135,12 +1183,31 @@ function findPageWalk(route: FindRoute, bounds: PageWalk, pageSize: number) {
     if (page === 0 && step !== 'more') return step;
     if (step !== 'last' && step !== 'more' && step !== 'short_terminal') return step;
     for (const row of rows) {
-      const id = row && typeof row === 'object' ? (row as Record<string, unknown>)[key] : undefined;
-      if (!(typeof id === 'string' && id.trim()) && !(key === 'id' && Number.isSafeInteger(id))) {
+      if (!row || typeof row !== 'object') {
         distinct = false;
         continue;
       }
-      const value = String(id).trim();
+      const record = row as Record<string, unknown>;
+      const id = record[key ?? 'id'];
+      let value: string;
+      if (
+        noun === 'calls' &&
+        typeof record.callSetDbId === 'string' &&
+        record.callSetDbId.trim() &&
+        typeof record.variantDbId === 'string' &&
+        record.variantDbId.trim()
+      ) {
+        // BrAPI Call has a composite key. A variant can occur across call sets and vice versa.
+        value = JSON.stringify([record.variantSetDbId, record.callSetDbId, record.variantDbId]);
+      } else if ((typeof id === 'string' && id.trim()) || Number.isSafeInteger(id)) {
+        value = `id:${String(id).trim()}`;
+      } else if (!key) {
+        // Extension routes may expose no stable ID. Compare the complete object across pages.
+        value = `row:${stableStringify(row)}`;
+      } else {
+        distinct = false;
+        continue;
+      }
       const previous = seen.get(value);
       if (previous !== undefined && previous !== page)
         return step === 'short_terminal' ? 'page_size_changed' : 'overlapping_rows';
@@ -1152,7 +1219,8 @@ function findPageWalk(route: FindRoute, bounds: PageWalk, pageSize: number) {
   };
 }
 
-function pageWarning(
+/** Describe why a page cannot be accepted as part of a complete walk. */
+export function pageWarning(
   page: number,
   step: ReturnType<PageWalk['advance']> | 'overlapping_rows',
 ): string {
@@ -1167,6 +1235,18 @@ function pageWarning(
 }
 
 type GetRoute = Extract<FindRoute, { kind: 'get' }>;
+
+/** Shared by the exact and supplemental GET walks of one finder call. */
+interface GetCollection<T> {
+  bestEffort?: boolean;
+  budget?: { pages: number; rows: number; deadlineAt?: number };
+  supplement?: (
+    route: GetRoute,
+    first: T[],
+    total: number,
+  ) => { routes: GetRoute[]; stop: boolean } | undefined;
+  warnings: string[];
+}
 
 /** Lazily expand scalar GET tuples in input order, without building a Cartesian array. */
 export function findRouteBranches(route: FindRoute): {
@@ -1197,10 +1277,16 @@ async function collectGetUnion<T>(
   client: BrapiClient,
   connection: RegisteredServer,
   route: GetRoute,
-  fanout: NonNullable<GetRoute['fanout']>,
   ctx: Context,
-  options: { normalizeRow?: (row: T) => T; unionRowFilter?: (row: T) => boolean },
+  options: {
+    normalizeRow?: (row: T) => T;
+    unionRowFilter?: (row: T) => boolean;
+    collection?: GetCollection<T>;
+  },
 ): Promise<LoadedRows<T>> {
+  const fanout = route.fanout;
+  const warnings = fanout?.warnings ?? options.collection?.warnings;
+  let upstreamTotal: number | undefined;
   const branches = findRouteBranches(route);
   const branchFilters: Record<string, unknown>[] = [];
   function* routes() {
@@ -1216,11 +1302,14 @@ async function collectGetUnion<T>(
     connection,
     ctx,
     routes: routes(),
-    ...(fanout.preflightMaxTotal !== undefined && {
+    ...(warnings && { warnings }),
+    ...(options.collection && { collection: options.collection }),
+    ...(fanout?.preflightMaxTotal !== undefined && {
       preflightMaxTotal: fanout.preflightMaxTotal,
     }),
     ...(options.normalizeRow && { normalizeRow: options.normalizeRow }),
-    consume(id, rows) {
+    consume(id, rows, total) {
+      if (!fanout && !byRoute.has(id)) upstreamTotal = total;
       const branch = byRoute.get(id);
       if (branch) for (const row of rows) branch.push(row);
       else byRoute.set(id, rows);
@@ -1244,12 +1333,12 @@ async function collectGetUnion<T>(
   const skipped = branches.count - BigInt(coverage.length);
   const partial = incomplete.length > 0 || skipped > 0n;
   if (partial) {
-    if (incomplete.length) {
-      fanout.warnings.push(
+    if (incomplete.length && fanout) {
+      warnings?.push(
         `Incomplete GET combinations: ${incomplete.map(({ id, reason }) => `${JSON.stringify(branchFilters[Number(id)])} (${reason ?? 'not started'})`).join(', ')}.`,
       );
     }
-    if (skipped > 0n) {
+    if (skipped > 0n && fanout) {
       fanout.warnings.push(
         `Skipped ${skipped} GET combinations after the first ${coverage.length} of the ordered Cartesian product ${JSON.stringify(Object.fromEntries(fanout.dimensions))}.`,
       );
@@ -1260,7 +1349,12 @@ async function collectGetUnion<T>(
     hasMore: false,
     pagesFetched: coverage.reduce((total, item) => total + item.pagesFetched, 0),
     ...(partial
-      ? { partialReason: 'GET combination collection stopped early (see warnings)' }
+      ? {
+          partialReason: fanout
+            ? 'GET combination collection stopped early (see warnings)'
+            : (incomplete[0]?.reason ?? 'GET walk budget exhausted'),
+          ...(upstreamTotal !== undefined && { totalCount: upstreamTotal }),
+        }
       : { totalCount: rows.length }),
   };
 }
@@ -1270,21 +1364,29 @@ async function collectGetUnion<T>(
  * row reservations are shared across workers, including requests in flight;
  * rows are consumed immediately rather than retained separately per route.
  * Every request, retry and search poll shares the operation's remaining time.
+ * Only the operation's first request is retried after a timeout. A refused
+ * private address ends the operation, best effort or not.
  */
 export async function collectFindRoutes<T>(input: {
   client: BrapiClient;
   connection: RegisteredServer;
   ctx: Context;
   routes: Iterable<{ id: string; route: FindRoute }>;
+  collection?: GetCollection<T>;
   preflightMaxTotal?: number;
   normalizeRow?: (row: T) => T;
-  consume: (id: string, rows: T[]) => void;
+  consume: (id: string, rows: T[], reportedTotal?: number) => void;
+  /** Receives an ERROR status the server sent beside its rows. */
+  warnings?: string[];
 }): Promise<FindRouteCoverage[]> {
   const config = getServerConfig();
-  const deadline = Math.min(
-    callDeadlineAt(input.ctx, config.callDeadlineMs),
-    Date.now() + Math.floor(config.callDeadlineMs * SPILL_WALK_FRACTION),
-  );
+  const budget = input.collection?.budget;
+  const deadline =
+    budget?.deadlineAt ??
+    Math.min(
+      callDeadlineAt(input.ctx, config.callDeadlineMs),
+      Date.now() + Math.floor(config.callDeadlineMs * SPILL_WALK_FRACTION),
+    );
   const pageSize = Math.min(config.pageSize, MAX_SPILLOVER_ROWS);
   const asTask = ({ id, route }: { id: string; route: FindRoute }) => ({
     route,
@@ -1305,13 +1407,17 @@ export async function collectFindRoutes<T>(input: {
     }
   }
   const pending = Array.isArray(input.routes) ? tasks.values() : streamTasks();
-  let pages = 0;
-  let rowsReserved = 0;
+  let pages = budget?.pages ?? 0;
+  let rowsReserved = budget?.rows ?? 0;
   let firstFailure: unknown;
   let anySucceeded = false;
   const budgetReason = () =>
     Date.now() >= deadline ? 'deadline' : pages >= MAX_SPILLOVER_PAGES ? 'page_cap' : 'row_cap';
-  const collectBranch = async (item: FindRouteCoverage, route: FindRoute) => {
+  const collectBranch = async (
+    item: FindRouteCoverage,
+    route: FindRoute,
+    supplemental = false,
+  ): Promise<void> => {
     let previous: string | undefined;
     const advance = findPageWalk(route, new PageWalk(), pageSize);
     for (let page = input.preflightMaxTotal === undefined ? 0 : -1; ; page++) {
@@ -1328,11 +1434,12 @@ export async function collectFindRoutes<T>(input: {
         item.reason = budgetReason();
         break;
       }
+      const first = pages === 0;
       pages++;
       rowsReserved += requestedSize;
-      let envelope: BrapiEnvelope<BrapiListResult<T> | T[]>;
+      let read: ListPage<T>;
       try {
-        envelope = await fetchFindRoutePage<T>(
+        read = await readFindRoutePage<T>(
           input.client,
           input.connection,
           route,
@@ -1345,13 +1452,13 @@ export async function collectFindRoutes<T>(input: {
               remaining,
             ),
             deadlineMs: remaining,
-            retryOnTimeout: false,
+            retryOnTimeout: first,
             ...(preflight && { retryMaxAttempts: 0 }),
           },
         );
       } catch (error) {
         rowsReserved -= requestedSize;
-        if (input.ctx.signal.aborted) throw error;
+        if (input.ctx.signal.aborted || isPrivateAddressBlocked(error)) throw error;
         if (!preflight) firstFailure ??= error;
         item.status = item.pagesFetched === 0 ? 'failed' : 'partial';
         item.reason =
@@ -1360,12 +1467,12 @@ export async function collectFindRoutes<T>(input: {
             : 'upstream_failure';
         break;
       }
-      const rawRows = extractRows<T>(envelope.result);
+      const { rows: rawRows, pagination } = read;
+      noteOnce(input.warnings, read.note);
       rowsReserved -= Math.max(0, requestedSize - rawRows.length);
       item.pagesFetched++;
       anySucceeded = true;
       item.status = 'partial';
-      const pagination = envelope.metadata?.pagination;
       const total = paginationBound(pagination?.totalCount);
       if (preflight && input.preflightMaxTotal !== undefined) {
         if (total === 0 && rawRows.length === 0) {
@@ -1391,10 +1498,37 @@ export async function collectFindRoutes<T>(input: {
       item.rowsScanned += rows.length;
       const normalized = input.normalizeRow ? rows.map(input.normalizeRow) : rows;
       const step = advance(page, normalized, pagination);
-      input.consume(item.id, normalized);
+      input.consume(item.id, normalized, total);
       if (rawRows.length > pageSize) {
         item.reason = 'oversized_page';
         break;
+      }
+      if (
+        input.collection?.supplement &&
+        !supplemental &&
+        page === 0 &&
+        step === 'more' &&
+        route.kind === 'get' &&
+        total !== undefined &&
+        total > spillWalkCeiling()
+      ) {
+        const plan = input.collection.supplement(route, normalized, total);
+        if (plan) {
+          for (const candidate of plan.routes) {
+            const child = asTask({ id: item.id, route: candidate }).coverage;
+            await collectBranch(child, candidate, true);
+            item.pagesFetched += child.pagesFetched;
+            item.rowsScanned += child.rowsScanned;
+            if (child.status !== 'complete')
+              input.collection.warnings.push(
+                `Candidate search ${JSON.stringify(candidate.filters)} incomplete (${child.reason ?? 'not started'}).`,
+              );
+          }
+          if (plan.stop) {
+            item.reason = 'partial text scan above the walk ceiling';
+            break;
+          }
+        }
       }
       if (step === 'more') continue;
       if (step === 'last') item.status = 'complete';
@@ -1450,7 +1584,9 @@ export async function collectFindRoutes<T>(input: {
   const settled = await Promise.allSettled(Array.from({ length: workers }, worker));
   if (input.ctx.signal.aborted) throw requestCancelled('Find collection cancelled by the caller.');
   for (const result of settled) if (result.status === 'rejected') throw result.reason;
-  if (!anySucceeded && firstFailure !== undefined) throw firstFailure;
+  if (budget) Object.assign(budget, { pages, rows: rowsReserved, deadlineAt: deadline });
+  if (!anySucceeded && firstFailure !== undefined && !input.collection?.bestEffort)
+    throw firstFailure;
   return tasks.map((task) => task.coverage);
 }
 
@@ -1503,6 +1639,23 @@ export async function fetchFindRoutePage<T>(
     response.searchResultsDbId,
     ctx,
     buildRequestOptions(connection, { pageSize, page }, pollOptions),
+  );
+}
+
+/** {@link fetchFindRoutePage}, read as a list by {@link readList}. */
+export async function readFindRoutePage<T>(
+  client: BrapiClient,
+  connection: RegisteredServer,
+  route: FindRoute,
+  pageSize: number,
+  page: number,
+  ctx: Context,
+  requestOptions?: BrapiRequestOptions,
+): Promise<ListPage<T>> {
+  return readList(
+    await fetchFindRoutePage<T>(client, connection, route, pageSize, page, ctx, requestOptions),
+    connection,
+    route.kind === 'get' ? `GET ${route.path}` : `POST /search/${route.noun}`,
   );
 }
 
@@ -1617,6 +1770,8 @@ export interface SpillInput<T> {
    * request.
    */
   totalCount: number | undefined;
+  /** Receives an ERROR status the server sent beside a walked page's rows. */
+  warnings?: string[];
 }
 
 /** What a spill walk fetched, before any registration. */
@@ -1659,38 +1814,24 @@ export interface SpillResult<T> extends SpillWalk<T> {
  * `brapi_dataframe_describe` for schema + provenance.
  */
 export const DataframeHandleSchema = z.object({
-  tableName: z
-    .string()
-    .describe('Table name for brapi_dataframe_describe and brapi_dataframe_query.'),
+  tableName: z.string().describe('Table for brapi_dataframe_describe and brapi_dataframe_query.'),
   rowCount: z.number().int().nonnegative().describe('Rows in the dataframe.'),
   columns: z.array(z.string().describe('Column name.')).describe('Every column name.'),
   columnLegend: z
     .record(z.string(), z.string())
     .optional()
-    .describe(
-      'SQL-safe name → original upstream key for renamed columns. Use the safe names in SQL.',
-    ),
+    .describe('SQL name → original key for renamed columns.'),
   createdAt: z.string().describe('ISO 8601 creation time.'),
-  expiresAt: z.string().describe('ISO 8601 expiry of this dataframe’s provenance metadata.'),
-  truncated: z
-    .boolean()
-    .optional()
-    .describe(
-      'True for a capped, failed, timed-out, incomplete, or skipped pull; warnings explains why.',
-    ),
-  maxRows: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe('Row cap that ended the pull, present only when that cap fired.'),
+  expiresAt: z.string().describe('Provenance expiry (ISO 8601).'),
+  truncated: z.boolean().optional().describe('Incomplete or skipped pull. See warnings.'),
+  maxRows: z.number().int().positive().optional().describe('Row cap, only if reached.'),
   totalCount: z
     .number()
     .int()
     .nonnegative()
     .optional()
     .describe(
-      'Matched total for complete local scans; else upstream total. Omitted for incomplete local scans or unknown totals.',
+      'Local match count or upstream total. Absent for partial local scans or unknown totals.',
     ),
 });
 
@@ -1802,9 +1943,8 @@ export interface MaybeSpillInput<T> {
   /**
    * Optional reorder and projection of the matched rows before `results` is
    * cut from them — e.g. rank free-text matches first, strip empty containers.
-   * Must return one row per input row. The inline bounds measure the rows it
-   * returns, so a projection that shrinks rows stages nothing when the
-   * projected set fits. The dataframe holds the rows before this projection.
+   * The inline bounds measure the projected rows. Omitting rows stages the
+   * original set even when every projected row fits.
    */
   inlineView?: (rows: T[]) => T[];
   loadLimit: number;
@@ -1840,6 +1980,8 @@ export interface MaybeSpillInput<T> {
    * {@link SPILL_WALK_DEADLINE_MS}.
    */
   spillRequestOptions?: BrapiRequestOptions;
+  /** Keep a queryable copy of partial multi-anchor results even when all collected rows fit. */
+  stagePartial?: boolean;
   /** Receives the warning when the spill walk stops before the upstream total. */
   warnings?: string[];
 }
@@ -1894,7 +2036,7 @@ export interface FinderCollection {
  * Resolve a find_* call's full row set, its inline `results`, and its
  * dataframe. Walks the remaining pages when the first page shows more exist
  * (`firstPage.hasMore`); otherwise works from the first page alone. Stages a
- * dataframe only when the inline bounds cut `results` short of the kept rows,
+ * dataframe when the preview omits kept rows or partial staging is requested,
  * so every kept row is inline or staged, never both in full. A walk that
  * stopped short of the upstream total adds a warning naming why; a dataframe
  * holding fewer rows than the upstream total is marked truncated.
@@ -1927,6 +2069,8 @@ export async function maybeSpill<T extends Record<string, unknown>>(
   if (input.normalizeRow) spillInput.normalizeRow = input.normalizeRow;
   if (input.route) spillInput.route = input.route;
   if (input.spillRequestOptions) spillInput.pageRequestOptions = input.spillRequestOptions;
+  if (input.warnings) spillInput.warnings = input.warnings;
+  noteOnce(input.warnings, firstPage.serverNote);
 
   const preloadedStopReason = input.preloadedStopReason ?? firstPage.partialReason;
   const walk: SpillWalk<T> = firstPage.hasMore
@@ -1967,7 +2111,11 @@ export async function maybeSpill<T extends Record<string, unknown>>(
       renderInline ? (rows) => renderInline(rows, dataframe) : undefined,
     );
   let inline = selectInline();
-  const dataframe = inline.bound ? await registerSpillRows(spillInput, walk) : undefined;
+  const stagePartial = input.stagePartial && !walk.scanComplete;
+  const dataframe =
+    inline.bound || stagePartial || view.length < walk.fullRows.length
+      ? await registerSpillRows(spillInput, walk)
+      : undefined;
   const matchedTotal = rowFilter
     ? walk.scanComplete
       ? walk.fullRows.length
@@ -2024,7 +2172,9 @@ export function noteSpillStop(
       ? 'The dataframe holds the matches within the row cap and is marked truncated'
       : 'The dataframe holds the rows fetched so far and is marked truncated'
     : spill.fullRows.length > 0
-      ? 'results[] holds every row fetched'
+      ? spill.fullRows.length < spill.rowsScanned
+        ? 'results[] holds every match found'
+        : 'results[] holds every row fetched'
       : 'No dataframe was staged: no fetched row matched';
   const stopped = spill.preloaded
     ? `Collection incomplete at ${spill.rowsScanned} distinct row(s)`
@@ -2152,9 +2302,9 @@ async function walkSpillPages<T extends Record<string, unknown>>(
       break;
     }
     const clippedByBudget = remainingMs < baseTimeoutMs;
-    let envelope: BrapiEnvelope<BrapiListResult<T> | T[]>;
+    let read: ListPage<T>;
     try {
-      envelope = await fetchFindRoutePage<T>(
+      read = await readFindRoutePage<T>(
         input.client,
         input.connection,
         route,
@@ -2176,7 +2326,8 @@ async function walkSpillPages<T extends Record<string, unknown>>(
       break;
     }
     // Changing the request size for the last page would change its offset.
-    const received = extractRows<T>(envelope.result);
+    const received = read.rows;
+    noteOnce(input.warnings, read.note);
     const remaining = MAX_SPILLOVER_ROWS - rows.length;
     let pageRows = received.length > remaining ? received.slice(0, remaining) : received;
     if (input.normalizeRow) pageRows = pageRows.map(input.normalizeRow);
@@ -2189,7 +2340,7 @@ async function walkSpillPages<T extends Record<string, unknown>>(
     for (const row of pageRows) rows.push(row);
     if (pageRows.length > 0) pagesFetched += 1;
     if (received.length > remaining) break;
-    const step = advance(page, pageRows, envelope.metadata?.pagination);
+    const step = advance(page, pageRows, read.pagination);
     if (step === 'more') continue;
     reachedEnd = step === 'last';
     if (!reachedEnd) stopReason = pageWarning(page, step);
@@ -2262,6 +2413,52 @@ export function extractRows<T>(result: BrapiListResult<T> | T[]): T[] {
   if (Array.isArray(result)) return result;
   if (result && Array.isArray(result.data)) return result.data;
   return [];
+}
+
+/** One list response: its rows, its bounds, and a warning when it also reported an error. */
+export interface ListPage<T> {
+  note?: string;
+  pagination?: BrapiPagination;
+  rows: T[];
+}
+
+/**
+ * Read a list response. A server can answer HTTP 200 with an ERROR status and
+ * no list at all: that read failed, and its missing rows prove nothing, so it
+ * throws. An ERROR status beside a list keeps the rows and returns a `note`.
+ */
+export function readList<T>(
+  envelope: BrapiEnvelope<BrapiListResult<T> | T[]>,
+  connection: RegisteredServer,
+  request: string,
+): ListPage<T> {
+  const { metadata, result } = envelope;
+  const page: ListPage<T> = {
+    rows: extractRows<T>(result),
+    ...(metadata?.pagination && { pagination: metadata.pagination }),
+  };
+  const reported = reportedErrors(metadata, connection.resolvedAuth);
+  if (!reported) return page;
+  const upstreamMessage = reported.message;
+  if (Array.isArray(result) || Array.isArray(result?.data)) {
+    page.note = `The server reported an error with its answer to ${request}, so rows may be missing or unfiltered${upstreamMessage ? `: ${upstreamMessage}` : '.'}`;
+    return page;
+  }
+  throw serviceUnavailable(
+    `${request} answered HTTP 200 with an error and no result${upstreamMessage ? ` — ${upstreamMessage}` : '.'}`,
+    {
+      reason: 'upstream_error_status',
+      ...(upstreamMessage && { upstreamMessage }),
+      recovery: {
+        hint: 'Read the message from the server, then change the filters or check access before retrying.',
+      },
+    },
+  );
+}
+
+/** Pages of one walk repeat the same server message. Say it once. */
+export function noteOnce(warnings: string[] | undefined, note: string | undefined): void {
+  if (note && warnings && !warnings.includes(note)) warnings.push(note);
 }
 
 /**
@@ -2408,6 +2605,8 @@ export interface FilterMatchCheck {
   caseInsensitive?: boolean;
   /** Distribution computed from the returned rows for the corresponding field. */
   distribution: Record<string, number>;
+  /** Maps two spellings of one value to the same key. Replaces `caseInsensitive`. */
+  normalize?: (value: string) => string;
   /** User-facing filter name (e.g. "seasons"). Surfaces in the warning. */
   paramName: string;
   /** Requested values from the agent. Undefined or empty means skip this check. */
@@ -2438,7 +2637,7 @@ export function checkFilterMatchRates(
     const distKeys = Object.keys(check.distribution);
     if (distKeys.length === 0) continue;
 
-    const norm = (v: string) => (check.caseInsensitive ? v.toLowerCase() : v);
+    const norm = check.normalize ?? ((v: string) => (check.caseInsensitive ? v.toLowerCase() : v));
     const haystack = new Set(distKeys.map(norm));
     const requested = new Set(check.requestedValues.map((v) => norm(String(v))));
     const matched = [...requested].some((v) => haystack.has(v));
@@ -2569,6 +2768,8 @@ export interface RefinementHintOptions {
    * pick a specific value. Skipped when omitted.
    */
   availableFilters?: readonly string[];
+  /** Text-ranked previews retain unranked context in the table. */
+  textMatchCount?: number;
 }
 
 /**
@@ -2603,7 +2804,8 @@ export function buildRefinementHint(
     const example = best
       ? ` — the ${best.field} distribution spans ${best.cardinality} values, and \`${best.topValue}\` covers ${best.count} row(s)`
       : '';
-    return `All ${spill.fullRows.length} matched rows are in dataframe \`${dataframe.tableName}\`: narrow them there with brapi_dataframe_query rather than re-pulling${example}.`;
+    const label = options.textMatchCount === undefined ? 'matched' : 'fetched';
+    return `All ${spill.fullRows.length} ${label} rows are in dataframe \`${dataframe.tableName}\`: narrow them there with brapi_dataframe_query rather than re-pulling${example}.`;
   }
   const where = dataframe
     ? `Dataframe \`${dataframe.tableName}\` is partial`

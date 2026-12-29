@@ -12,6 +12,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   AUTH_BASE_URL_MISMATCH_RECOVERY,
+  BASE_URL_REQUIRED_RECOVERY,
   discoverConfiguredAliases,
   formatConfiguredAliasesHint,
   resolveConnectInput,
@@ -23,23 +24,19 @@ import {
   getCapabilityRegistry,
 } from '@/services/capability-registry/index.js';
 import { getServerRegistry } from '@/services/server-registry/index.js';
-import { ConnectAuthSchema } from '../shared/connect-auth-schema.js';
-import { isSharedTenantHttp, logConnectionRegistered } from '../shared/find-helpers.js';
+import { logConnectionRegistered, NonBlankString } from '../shared/find-helpers.js';
+import { omitEmptyText } from '../shared/omit-empty-text.js';
 import {
   buildOrientationEnvelope,
   formatOrientationEnvelope,
   OrientationEnvelopeSchema,
 } from '../shared/orientation-envelope.js';
 
-const BASE_DESCRIPTION =
-  'Open a connection to a BrAPI v2 server, authenticate, and return the full orientation envelope (server identity, capability profile, content summary, suggested next tools). Other BrAPI tools connect an alias the server has a URL configured for (a built-in or operator-configured alias, or `default` on a deployment with a default server) on first use; call this to connect any other server by `baseUrl`, to pass `auth`, or to re-point an alias. Supports multiple concurrent connections via named aliases. Credentials can be configured server-side and omitted from this call. When a request carries no MCP session on a deployment without per-user auth, aliases live in one namespace shared by every such caller: re-registering an alias re-points their later calls to it.';
-
-const CONFIGURED_ALIASES_HINT = formatConfiguredAliasesHint(discoverConfiguredAliases());
+const aliasHint = formatConfiguredAliasesHint(discoverConfiguredAliases());
 
 export const brapiConnect = tool('brapi_connect', {
-  description: CONFIGURED_ALIASES_HINT
-    ? `${BASE_DESCRIPTION} ${CONFIGURED_ALIASES_HINT}`
-    : BASE_DESCRIPTION,
+  description:
+    'Connect to a BrAPI v2 server and return its identity, capabilities, content summary and suggested tools. Configured aliases connect on first use. Supply baseUrl to add a public server or re-point an alias. Logins come only from server configuration. Without an MCP session or per-user auth, aliases are shared: re-registering an alias re-points other callers’ requests.',
   annotations: {
     openWorldHint: true,
     readOnlyHint: false,
@@ -47,12 +44,11 @@ export const brapiConnect = tool('brapi_connect', {
   },
   errors: [
     {
-      reason: 'auth_session_required',
-      code: JsonRpcErrorCode.Forbidden,
-      when: 'Caller-supplied credentials on an HTTP deployment without per-user auth, from a request that carries no MCP session',
-      recovery:
-        'Connect from a client that keeps an MCP session (2025-era Streamable HTTP) or over stdio, use a deployment with MCP_AUTH_MODE=jwt or oauth, or omit `auth` to use server-configured credentials or none.',
-      retryable: false,
+      reason: 'base_url_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No baseUrl was supplied and neither the alias nor the default has a server URL.',
+      recovery: BASE_URL_REQUIRED_RECOVERY,
+      thrownBy: 'service',
     },
     {
       reason: 'auth_base_url_mismatch',
@@ -67,16 +63,24 @@ export const brapiConnect = tool('brapi_connect', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'The alias has server-configured credentials but no base URL of its own (no BRAPI_<ALIAS>_BASE_URL and no enabled built-in), so they pair with no server',
       recovery:
-        'Set BRAPI_<ALIAS>_BASE_URL on the server for this alias, or remove its credential variables, before retrying.',
+        'Ask the operator to set BRAPI_<ALIAS>_BASE_URL on the server for this alias, or to remove its login, before retrying.',
       retryable: false,
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'With no `baseUrl` passed, the base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment. Not checked when `baseUrl` is passed and the alias has no login',
       recovery:
-        'Set BRAPI_<ALIAS>_BASE_URL on the server to an absolute http(s) URL for this alias before retrying.',
+        'Ask the operator to set BRAPI_<ALIAS>_BASE_URL on the server to an absolute http(s) URL for this alias before retrying.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery: 'Ask the operator to keep one valid login for this alias before retrying.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -93,7 +97,8 @@ export const brapiConnect = tool('brapi_connect', {
       reason: 'auth_token_exchange_failed',
       code: JsonRpcErrorCode.Forbidden,
       when: 'SGN or OAuth token exchange against the BrAPI /token endpoint failed',
-      recovery: 'Verify the credentials and that the server exposes /token before retrying.',
+      recovery:
+        'Ask the operator to verify the credentials and that the server exposes /token before retrying.',
       thrownBy: 'service',
     },
     {
@@ -101,7 +106,7 @@ export const brapiConnect = tool('brapi_connect', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Token endpoint responded but did not return an access_token',
       recovery:
-        'Confirm the credentials are valid and the upstream IdP issues access tokens for this grant.',
+        'Ask the operator to confirm the credentials are valid and the upstream IdP issues access tokens for this grant.',
       thrownBy: 'service',
     },
     {
@@ -109,7 +114,7 @@ export const brapiConnect = tool('brapi_connect', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The server answered HTTP 401 on /serverinfo or /calls — it requires login for capability discovery',
       recovery:
-        'Retry brapi_connect with credentials in `auth` (sgn, bearer, api_key, or oauth2), or ask the operator to configure credentials for this alias server-side.',
+        'Choose an alias with a configured login or ask the operator to configure credentials for this alias server-side.',
       thrownBy: 'service',
     },
     {
@@ -117,7 +122,7 @@ export const brapiConnect = tool('brapi_connect', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The server answered HTTP 403 on /serverinfo or /calls — the request (anonymous or credentialed) lacks read access',
       recovery:
-        'Retry brapi_connect with credentials that have read access to this server, or ask the operator to configure such credentials for this alias server-side.',
+        'Choose an alias with read access or ask the operator to configure such credentials for this alias server-side.',
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
@@ -133,20 +138,20 @@ export const brapiConnect = tool('brapi_connect', {
   ] as const,
   input: z.object({
     baseUrl: z
-      .string()
-      .optional()
+      .preprocess(omitEmptyText, NonBlankString.optional())
       .describe(
-        'BrAPI v2 base URL (absolute URL) including any path prefix — e.g. https://test-server.brapi.org/brapi/v2. Omit to use the configured default for this alias.',
+        'Absolute BrAPI v2 URL including any path prefix but no query string or fragment, e.g. https://test-server.brapi.org/brapi/v2. Omit to use the configured URL.',
       ),
-    auth: ConnectAuthSchema.optional().describe(
-      'Auth payload. Omit to use credentials configured server-side for this alias (or no auth when none are configured).',
-    ),
     alias: z
-      .string()
-      .regex(/^[a-zA-Z0-9_-]+$/)
-      .default('default')
+      .preprocess(
+        omitEmptyText,
+        z
+          .string()
+          .regex(/^[a-zA-Z0-9_-]+$/)
+          .default('default'),
+      )
       .describe(
-        'Alias for this connection. Use distinct aliases to register multiple BrAPI servers in one session.',
+        `Use a configured alias for its server and login, or a new name with baseUrl for a public server. ${aliasHint}`.trim(),
       ),
   }),
   output: OrientationEnvelopeSchema,
@@ -156,24 +161,7 @@ export const brapiConnect = tool('brapi_connect', {
     const capabilities = getCapabilityRegistry();
     const client = getBrapiClient();
 
-    // Credentialed state fails closed: without a session or per-user auth the
-    // exchanged header would sit where every other session-less caller reads it.
-    if (
-      input.auth &&
-      input.auth.mode !== 'none' &&
-      isSharedTenantHttp() &&
-      registry.isolationFallsBackToShared(ctx)
-    ) {
-      throw ctx.fail(
-        'auth_session_required',
-        'Caller-supplied credentials are refused: this HTTP deployment has no per-user auth and the request carries no MCP session, so the connection would be shared with every other session-less caller.',
-      );
-    }
-
-    const resolved = resolveConnectInput(input.alias, {
-      baseUrl: input.baseUrl,
-      auth: input.auth,
-    });
+    const resolved = resolveConnectInput(input.alias, { baseUrl: input.baseUrl });
 
     // Nothing persists until the connection has proven itself: token exchange
     // and a fresh capability fetch run first, so any failure leaves the previous
@@ -187,7 +175,7 @@ export const brapiConnect = tool('brapi_connect', {
     if (connection.resolvedAuth) profileLookup.auth = connection.resolvedAuth;
     await capabilities.profile(connection.baseUrl, ctx, profileLookup);
     await registry.save(ctx, connection);
-    logConnectionRegistered(ctx, connection, { authSource: input.auth ? 'agent' : 'env' });
+    logConnectionRegistered(ctx, connection);
 
     return buildOrientationEnvelope(ctx, connection, {
       registry: capabilities,

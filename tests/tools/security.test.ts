@@ -137,13 +137,10 @@ describe('credential non-disclosure', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    const result = await brapiConnect.handler(
-      brapiConnect.input.parse({
-        baseUrl: BASE_URL,
-        auth: { mode: 'bearer', token: FAKE_BEARER_TOKEN },
-      }),
-      ctx,
-    );
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', FAKE_BEARER_TOKEN);
+    const result = await brapiConnect.handler(brapiConnect.input.parse({}), ctx);
+    expect(JSON.stringify(result)).not.toContain(FAKE_BEARER_TOKEN);
     const blocks = brapiConnect.format!(result);
     const rendered = blocks.map((b) => ('text' in b ? b.text : '')).join('\n');
     expect(rendered).not.toContain(FAKE_BEARER_TOKEN);
@@ -164,13 +161,10 @@ describe('credential non-disclosure', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    const result = await brapiConnect.handler(
-      brapiConnect.input.parse({
-        baseUrl: BASE_URL,
-        auth: { mode: 'api_key', apiKey: FAKE_API_KEY },
-      }),
-      ctx,
-    );
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_DEFAULT_API_KEY', FAKE_API_KEY);
+    const result = await brapiConnect.handler(brapiConnect.input.parse({}), ctx);
+    expect(JSON.stringify(result)).not.toContain(FAKE_API_KEY);
     const blocks = brapiConnect.format!(result);
     const rendered = blocks.map((b) => ('text' in b ? b.text : '')).join('\n');
     expect(rendered).not.toContain(FAKE_API_KEY);
@@ -223,40 +217,21 @@ describe('credential non-disclosure', () => {
 
   it('brapi_connect error message does not include auth credentials on ValidationError', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', '');
-
-    try {
-      await brapiConnect.handler(
-        brapiConnect.input.parse({
-          baseUrl: BASE_URL,
-          auth: { mode: 'bearer', token: FAKE_BEARER_TOKEN },
-        }),
-        ctx,
-      );
-    } catch (err) {
-      // Even if the handler throws, the error message must not contain the token.
-      const msg = err instanceof Error ? err.message : String(err);
-      expect(msg).not.toContain(FAKE_BEARER_TOKEN);
-    }
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', FAKE_BEARER_TOKEN);
+    await expect(
+      brapiConnect.handler(brapiConnect.input.parse({ baseUrl: 'ftp://invalid.example' }), ctx),
+    ).rejects.toMatchObject({ message: expect.not.stringContaining(FAKE_BEARER_TOKEN) });
   });
 
   it('brapi_connect error message does not leak password on auth misconfiguration', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    // ftp:// is not a valid URL — the input schema should reject before
-    // any auth resolution so the password never reaches an error message.
-    try {
-      await brapiConnect.handler(
-        {
-          baseUrl: 'ftp://badscheme.example.com' as unknown as string,
-          auth: { mode: 'sgn', username: 'user', password: FAKE_PASSWORD },
-          alias: 'default',
-        },
-        ctx,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      expect(msg).not.toContain(FAKE_PASSWORD);
-    }
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', 'ftp://invalid.example');
+    vi.stubEnv('BRAPI_DEFAULT_USERNAME', 'user');
+    vi.stubEnv('BRAPI_DEFAULT_PASSWORD', FAKE_PASSWORD);
+    await expect(brapiConnect.handler(brapiConnect.input.parse({}), ctx)).rejects.toMatchObject({
+      message: expect.not.stringContaining(FAKE_PASSWORD),
+    });
   });
 });
 

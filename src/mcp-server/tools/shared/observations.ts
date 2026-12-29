@@ -45,7 +45,6 @@ import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-
 import type { ServerConfig } from '@/config/server-config.js';
 import {
   type BrapiClient,
-  type BrapiEnvelope,
   type BrapiRequestOptions,
   CALL_DEADLINE_REASON,
   isDialectAllDropped,
@@ -57,10 +56,12 @@ import type { RegisteredServer } from '@/services/server-registry/index.js';
 import {
   type BrapiListResult,
   buildRequestOptions,
-  extractRows,
   firstRowKey,
+  type ListPage,
   MAX_SPILLOVER_PAGES,
   mergeFilters,
+  noteOnce,
+  readList,
 } from './find-helpers.js';
 import { prose } from './markdown-literals.js';
 import { PageWalk, paginationBound } from './pagination.js';
@@ -80,18 +81,21 @@ export interface RawObservationRow {
   [key: string]: unknown;
 }
 
-/** Normalized observation — required fields are non-empty strings after extraction. */
+/** Preserve blank readings for raw coverage and long rows. */
 export interface NormObs {
   germplasmDbId: string;
   germplasmName: string | null;
+  locationDbId?: string | null;
+  locationName?: string | null;
   observationDbId?: string;
   observationUnitDbId?: string;
   observationVariableDbId: string;
-  observationVariableName: string;
+  observationVariableName: string | null;
   position?: ObservationPosition;
   /** Season label from `seasonLabel` — the seasonDbId, else name and year, the name, or the year. */
   season?: string;
   studyDbId: string;
+  studyName?: string | null;
   value: string;
 }
 
@@ -148,6 +152,21 @@ function conflictsWithUnit(unit: Record<string, unknown>, child: RawObservationR
   return ['studyDbId', 'observationUnitDbId'].some(
     (key) => unit[key] != null && child[key] != null && unit[key] !== child[key],
   );
+}
+
+/** A child's own labels take precedence. Never pair a site ID with another site's name. */
+function observationLabels(child: RawObservationRow, unit?: Record<string, unknown>) {
+  const parent = unit && !conflictsWithUnit(unit, child) ? unit : undefined;
+  const site = observedText(child.locationDbId);
+  const parentSite = observedText(parent?.locationDbId);
+  return {
+    studyName: observedText(child.studyName) ?? observedText(parent?.studyName),
+    locationDbId: site ?? parentSite,
+    locationName:
+      observedText(child.locationName) ??
+      (site && parentSite && site !== parentSite ? null : observedText(parent?.locationName)),
+    observationVariableName: observedText(child.observationVariableName),
+  };
 }
 
 /** Filters that scope an observation pull beyond the study anchor. */
@@ -229,7 +248,18 @@ export async function pullStudyObservations(
     };
   }
 
-  // Apply dialect (plurals → singulars on SGN-family servers)
+  // The study remains anchored. The scan matcher applies both lists before
+  // counting rows, so a scalar GET cannot silently narrow either to its first ID.
+  if (dialect.id === 'spec') {
+    if (input.variables && input.variables.length > 1) {
+      delete merged.observationVariableDbIds;
+      delete merged.observationVariableDbId;
+    }
+    if (input.germplasm && input.germplasm.length > 1) {
+      delete merged.germplasmDbIds;
+      delete merged.germplasmDbId;
+    }
+  }
   const adapted = dialect.adaptGetFilters('observations', merged);
   warnings.push(...adapted.warnings);
 
@@ -512,6 +542,18 @@ function isTimeout(err: unknown): boolean {
   return err instanceof McpError && err.code === JsonRpcErrorCode.Timeout;
 }
 
+/** Only recover from unavailable upstream data. Permissions, caller input and cancellation propagate. */
+export function recoverableObservationError(error: unknown): error is McpError {
+  return (
+    error instanceof McpError &&
+    (error.code === JsonRpcErrorCode.Timeout ||
+      error.code === JsonRpcErrorCode.ServiceUnavailable ||
+      error.code === JsonRpcErrorCode.RateLimited ||
+      error.code === JsonRpcErrorCode.NotFound ||
+      (typeof error.data?.httpStatus === 'number' && error.data.httpStatus >= 500))
+  );
+}
+
 /** A bounded embedded-unit scan; totals count raw units, never child observations. */
 export interface EmbeddedObservationPull {
   appliedFilters: Record<string, unknown>;
@@ -538,7 +580,8 @@ export async function collectEmbeddedObservations(args: {
   filters: Record<string, unknown>;
   loadLimit: number;
   perStudyLimit?: number;
-  pageLimit?: number;
+  /** Concurrent anchors claim one page before each request from a shared allowance. */
+  claimPage?: () => boolean;
   warnings: string[];
   keep: (row: RawObservationRow) => boolean;
 }): Promise<EmbeddedObservationPull> {
@@ -589,11 +632,11 @@ export async function collectEmbeddedObservations(args: {
           `${missingEmbeddedUnits} units did not supply observations arrays; embedded measurements are unavailable for those units`,
         )
       : result();
-  const pageLimit = args.pageLimit ?? MAX_SPILLOVER_PAGES;
-  for (let page = 0; page < pageLimit; page++) {
-    let envelope: BrapiEnvelope<BrapiListResult<Record<string, unknown>>>;
+  for (let page = 0; page < MAX_SPILLOVER_PAGES; page++) {
+    if (args.claimPage && !args.claimPage()) break;
+    let read: ListPage<Record<string, unknown>>;
     try {
-      envelope = await client.get(
+      const envelope = await client.get<BrapiListResult<Record<string, unknown>>>(
         connection.baseUrl,
         '/observationunits',
         ctx,
@@ -608,15 +651,15 @@ export async function collectEmbeddedObservations(args: {
           { dialect, retryOnTimeout: false, useCallBudget: true },
         ),
       );
+      read = readList(envelope, connection, 'GET /observationunits');
     } catch (error) {
-      if (page === 0 || ctx.signal.aborted || isDialectAllDropped(error)) throw error;
+      if (page === 0 || ctx.signal.aborted || !recoverableObservationError(error)) throw error;
       return stopped(`page ${page + 1} failed (${describeError(error)})`);
     }
     pagesFetched++;
-    const units = extractRows<Record<string, unknown>>(envelope.result);
-    if (page === 0) {
-      totalCount = paginationBound(envelope.metadata?.pagination?.totalCount);
-    }
+    const { rows: units, pagination } = read;
+    noteOnce(warnings, read.note);
+    if (page === 0) totalCount = paginationBound(pagination?.totalCount);
     const signature = JSON.stringify(units);
     if (page > 0 && units.length > 0 && signature === previousPage)
       return stopped(`page ${page + 1} repeated page ${page}`);
@@ -639,9 +682,13 @@ export async function collectEmbeddedObservations(args: {
       const { observations: _children, ...parent } = unit;
       for (const child of unit.observations) {
         if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
-        const row: RawObservationRow = { ...parent };
+        const row: RawObservationRow = Object.assign(Object.create(null), parent);
         for (const [key, value] of Object.entries(child))
           if (value !== undefined && value !== null) row[key] = value;
+        for (const [key, value] of Object.entries(observationLabels(child, unit))) {
+          if (value !== null) row[key] = value;
+          else if (child[key] == null) delete row[key];
+        }
         if (child.observationUnitPosition == null && conflictsWithUnit(unit, child))
           delete row.observationUnitPosition;
         if (
@@ -674,10 +721,10 @@ export async function collectEmbeddedObservations(args: {
         rawRows.push(row);
       }
     }
-    totalPages = paginationBound(envelope.metadata?.pagination?.totalPages) ?? totalPages;
+    totalPages = paginationBound(pagination?.totalPages) ?? totalPages;
     if (page > 0 && units.length === 0 && totalPages !== undefined && totalPages > page)
       return stopped(`page ${page + 1} came back empty`);
-    const step = walk.advance(page, units.length, config.pageSize, envelope.metadata?.pagination);
+    const step = walk.advance(page, units.length, config.pageSize, pagination);
     if (step === 'short_terminal' && unitIds.size !== scanned)
       return stopped(`page ${page + 1} reported a smaller page size without distinct unit IDs`);
     if (step === 'last' || step === 'short_terminal') return completed();
@@ -687,7 +734,7 @@ export async function collectEmbeddedObservations(args: {
     if (rawRows.length >= args.loadLimit)
       return stopped(`reached loadLimit (${args.loadLimit}) matching observations`);
   }
-  return stopped(`reached the ${pageLimit}-page cap`);
+  return stopped(`reached the ${MAX_SPILLOVER_PAGES}-page cap`);
 }
 
 /** Shared additive coverage contract; contributor fields retain their original meaning. */
@@ -790,9 +837,10 @@ export function studyCoverage(
 /** Render every coverage outcome on clients that only forward formatted content. */
 export function renderObservationCoverage(
   coverage: z.infer<typeof ObservationCoverageSchema>,
+  totals?: { contributing: number; known: number },
 ): string[] {
   return [
-    `Coverage: ${coverage.partial ? 'partial' : 'complete'} · ${coverage.studies.filter((s) => s.observationCount > 0).length} contributing / ${coverage.studies.length} known studies`,
+    `Coverage: ${coverage.partial ? 'partial' : 'complete'} · ${totals?.contributing ?? coverage.studies.filter((s) => s.observationCount > 0).length} contributing / ${totals?.known ?? coverage.studies.length} known studies`,
     ...(coverage.discoveryLimited !== undefined
       ? [`Study discovery limited: ${coverage.discoveryLimited}`]
       : []),
@@ -874,9 +922,9 @@ async function scanObservations(
   });
 
   for (let page = 0; page < MAX_SPILLOVER_PAGES; page++) {
-    let envelope: BrapiEnvelope<BrapiListResult<RawObservationRow>>;
+    let read: ListPage<RawObservationRow>;
     try {
-      envelope = await client.get<BrapiListResult<RawObservationRow>>(
+      const envelope = await client.get<BrapiListResult<RawObservationRow>>(
         connection.baseUrl,
         '/observations',
         ctx,
@@ -886,12 +934,14 @@ async function scanObservations(
           page,
         }),
       );
+      read = readList(envelope, connection, 'GET /observations');
     } catch (err) {
       if (page === 0 || ctx.signal.aborted) throw err;
       return stopped(`page ${page + 1} failed (${describeError(err)})`);
     }
-    const rows = extractRows<RawObservationRow>(envelope.result);
-    if (page === 0) totalCount = paginationBound(envelope.metadata?.pagination?.totalCount);
+    const { rows, pagination } = read;
+    noteOnce(args.warnings, read.note);
+    if (page === 0) totalCount = paginationBound(pagination?.totalCount);
     const firstRow = firstRowKey(rows);
     if (page > 0 && firstRow !== undefined && firstRow === previousFirstRow) {
       return stopped(
@@ -912,7 +962,7 @@ async function scanObservations(
       observations.push(norm);
       rawRows.push(row);
     }
-    const step = walk.advance(page, rows.length, pageSize, envelope.metadata?.pagination);
+    const step = walk.advance(page, rows.length, pageSize, pagination);
     if (step === 'short_terminal' && ids.size !== scanned)
       return stopped(
         `page ${page + 1} reported a smaller page size without distinct observation IDs`,
@@ -948,14 +998,15 @@ async function fetchObservationUnits(
       pageSize: Math.min(args.config.pageSize, loadLimit),
     }),
   );
-  const units = extractRows<Record<string, unknown>>(envelope.result);
-  const totalCount = paginationBound(envelope.metadata?.pagination?.totalCount);
+  const { rows: units, pagination, note } = readList(envelope, connection, 'GET /observationunits');
+  noteOnce(args.warnings, note);
+  const totalCount = paginationBound(pagination?.totalCount);
   const incomplete =
     new PageWalk().advance(
       0,
       units.length,
       Math.min(args.config.pageSize, loadLimit),
-      envelope.metadata?.pagination,
+      pagination,
     ) !== 'last';
   return {
     units,
@@ -1010,10 +1061,7 @@ function extractEmbeddedObservations(
         ...(observationDbId ? { observationDbId } : {}),
         ...(position ? { position } : {}),
         observationVariableDbId: String(varId),
-        observationVariableName:
-          typeof r.observationVariableName === 'string' && r.observationVariableName.length > 0
-            ? r.observationVariableName
-            : String(varId),
+        ...observationLabels(r, unit),
         studyDbId: unitStudyDbId,
         value: String(val),
         ...(season ? { season } : {}),
@@ -1063,15 +1111,16 @@ async function fetchObservationsByGermplasm(
         pageSize: Math.min(args.config.pageSize, loadLimit),
       }),
     );
-    const rows = extractRows<RawObservationRow>(envelope.result);
-    const totalCount = paginationBound(envelope.metadata?.pagination?.totalCount);
+    const { rows, pagination, note } = readList(envelope, connection, 'GET /observations');
+    noteOnce(args.warnings, note);
+    const totalCount = paginationBound(pagination?.totalCount);
     if (
       !truncation &&
       new PageWalk().advance(
         0,
         rows.length,
         Math.min(args.config.pageSize, loadLimit),
-        envelope.metadata?.pagination,
+        pagination,
       ) !== 'last'
     ) {
       truncation = {
@@ -1107,10 +1156,7 @@ export function normalizeObsRow(row: RawObservationRow): NormObs | null {
     ...(observationDbId ? { observationDbId } : {}),
     ...(observationUnitDbId ? { observationUnitDbId } : {}),
     observationVariableDbId: String(varId),
-    observationVariableName:
-      typeof row.observationVariableName === 'string' && row.observationVariableName.length > 0
-        ? row.observationVariableName
-        : String(varId),
+    ...observationLabels(row),
     studyDbId: String(studyId),
     value: String(val),
   };

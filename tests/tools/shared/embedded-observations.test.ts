@@ -62,6 +62,43 @@ async function pull(sgn: boolean) {
   });
 }
 
+it.each([true, false])('keeps unit labels only for consistent identities (SGN %s)', async (sgn) => {
+  const unit = {
+    observationUnitDbId: 'u1',
+    studyDbId: 's1',
+    studyName: 'Trial',
+    locationDbId: 'site',
+    locationName: 'Field',
+    germplasmDbId: 'g1',
+    observations: [
+      { ...observation('one'), observationVariableName: 'Height' },
+      { ...observation('two'), observationUnitDbId: 'u2' },
+      { ...observation('three'), locationDbId: 'other' },
+    ],
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      const data = new URL(url).pathname.endsWith('/observationunits') ? [unit] : [];
+      return jsonResponse(envelope({ data }, { totalCount: data.length }));
+    }),
+  );
+  const rows = (await pull(sgn))?.observations;
+  expect(rows?.[0]).toMatchObject({
+    studyName: 'Trial',
+    locationDbId: 'site',
+    locationName: 'Field',
+    observationVariableName: 'Height',
+  });
+  expect(rows?.[1]).toMatchObject({
+    studyName: null,
+    locationDbId: null,
+    locationName: null,
+    observationVariableName: null,
+  });
+  expect(rows?.[2]).toMatchObject({ locationDbId: 'other', locationName: null });
+});
+
 it('characterizes the non-SGN observation route', async () => {
   vi.stubGlobal(
     'fetch',
@@ -336,3 +373,20 @@ it('caller cancellation remains cancellation after a completed page', async () =
   );
   await expect(run()).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
 });
+
+it.each([true, false])(
+  'treats HTTP 200 with an error and no result as a failed study read (SGN %s)',
+  async (sgn) => {
+    const said = 'You must login and have permission to access this BrAPI call.';
+    vi.stubGlobal('fetch', async () =>
+      jsonResponse({
+        metadata: { status: [{ messageType: 'ERROR', message: said }] },
+        result: null,
+      }),
+    );
+    await expect(pull(sgn)).rejects.toMatchObject({
+      message: expect.stringContaining(said),
+      data: { reason: 'upstream_error_status' },
+    });
+  },
+);

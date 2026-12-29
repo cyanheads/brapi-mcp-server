@@ -32,11 +32,13 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
   FreeTextInput,
   InlineTrimEnrichment,
+  inlineTrimNotice,
   LoadLimitInput,
   loadInitialFindPage,
   maybeSpill,
@@ -51,6 +53,8 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  stagedDataframeNotice,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
 
@@ -159,7 +163,7 @@ const OutputSchema = z.object({
   results: z
     .array(VariableRowSchema)
     .describe(
-      'Leading variables, capped by loadLimit and 24,000 bytes. Text matches lead by textMatchRank; nested objects with no non-empty field are omitted.',
+      'Only ranked rows when text matches, otherwise unranked rows. Capped by loadLimit and 24,000 bytes. Empty nested objects are omitted.',
     ),
   textMatchCount: z
     .number()
@@ -184,12 +188,15 @@ const OutputSchema = z.object({
         .describe('Scale name → count of variables using that scale.'),
       scaleDataType: z.record(z.string(), z.number()).describe('Scale data type → count.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe(
+      '20 most frequent values per field across all retained variables, including unranked rows.',
+    ),
+  distributionOmitted: DistributionOmitted,
   ontologyCandidates: z
     .array(CandidateSchema)
     .describe('Top 10 text matches by textMatchRank; empty without text.'),
   dataframe: DataframeHandleSchema.optional().describe(
-    'Matched rows, staged when results[] holds fewer.',
+    'All retained variables, including unranked rows, staged whenever results[] omits any.',
   ),
 });
 
@@ -222,7 +229,7 @@ const SERVER_TO_USER: Record<string, string> = {
 
 export const brapiFindVariables = tool('brapi_find_variables', {
   description:
-    'Find observation variables (traits) by name, trait class, ontology term, or free-text query. Free-text queries are ranked against every fetched row by PUI, name, synonym, and trait text; every match leads results[] with its textMatchRank, and a candidate carries the ontology PUI of its row as termId when the row has one. results[] holds the leading rows up to loadLimit and a 24,000-byte budget; when it holds fewer rows than matched, the matched set is materialized as a dataframe — read it with brapi_dataframe_describe and brapi_dataframe_query (SQL).',
+    'Find observation variables (traits) by name, trait class, ontology term, or free text. When text matches, results[] shows only matches in rank order. Otherwise it shows unranked rows. A candidate carries the ontology PUI of its row as termId when available. The preview stops at loadLimit or 24,000 bytes. Whenever rows are omitted, inspect the full fetched set with brapi_dataframe_describe and brapi_dataframe_query (SQL).',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -261,7 +268,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_variables.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_variables.',
       thrownBy: 'service',
     },
     {
@@ -269,7 +276,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -295,7 +302,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_variables.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_variables.',
       thrownBy: 'service',
     },
     {
@@ -303,15 +310,33 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_variables.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_variables.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_variables.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_variables.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_variables.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -356,7 +381,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
     scales: z.array(NonBlankString).optional().describe('Filter by scaleDbIds.'),
     crop: NonBlankString.optional().describe('Filter by common crop name (single value).'),
     text: FreeTextInput.optional().describe(
-      'Free-text query. Ranks **every row the call fetched** (the whole dataframe walk, not just the first page) via the ontology resolver: each match carries textMatchRank in results[] and the dataframe, textMatchCount counts them, and results[] — up to loadLimit and the 24,000-byte budget — lists every match first in rank order, then unmatched rows for context. Use exact filters (`variables`, `variableNames`, `variablePUIs`, `traitClasses`, `ontologies`) to actually narrow the upstream pull. Differs from `brapi_find_germplasm.text`, which drops unmatched rows.',
+      'Rank all fetched variables by PUI, name, synonym and trait text. results[] shows only text matches in textMatchRank order unless textMatchCount is zero, when it shows unranked context. The dataframe retains every variable and its rank when matched. Use exact filters to narrow the upstream pull.',
     ),
     loadLimit: LoadLimitInput,
     extraFilters: ExtraFiltersInput,
@@ -482,6 +507,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
             client,
             connection,
             ctx,
+            warnings,
             routes: effectiveStudies.map((id) => {
               const studyFilters = { ...searchBody, studyDbId: id };
               const studyAdapted = applyDialectFiltersOrFail(
@@ -587,11 +613,11 @@ export const brapiFindVariables = tool('brapi_find_variables', {
         });
       },
       /**
-       * results[] carries free-text matches first, with empty nested containers
+       * results[] carries only ranked rows when available, with empty nested containers
        * stripped (CassavaBase emits `method: {}` on every variable); the inline
        * bounds measure those rows.
        */
-      inlineView: (rows) => (text ? promoteRanked(rows) : rows).map(pruneEmptyNestedObjects),
+      inlineView: (rows) => (matches.length ? rankedRows(rows) : rows).map(pruneEmptyNestedObjects),
     });
     const { fullRows, dataframe, results, hasMore, rowsScanned } = spill;
     if (skippedRows)
@@ -641,6 +667,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
 
     const totalCount = firstPage.totalCount ?? rowsScanned;
     const refinementHint = buildRefinementHint(spill, distributions, {
+      ...(text && { textMatchCount: matches.length }),
       availableFilters: [
         'variables',
         'variableNames',
@@ -651,7 +678,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
         'methods',
         'scales',
         'crop',
-        'text',
+        ...(!text ? ['text'] : []),
       ],
     });
 
@@ -662,19 +689,41 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       warnings,
       ...(refinementHint ? { refinementHint } : {}),
     });
-    if (results.length === 0)
+    if (text) {
+      const summary = `Text matched ${matches.length} of ${fullRows.length} fetched variables. Showing ${results.length} ${matches.length ? 'ranked' : 'unranked'} row(s).`;
+      if (spill.inlineBound) {
+        const guidance = inlineTrimNotice(
+          spill.inlineBound,
+          results.length,
+          loadLimit,
+          dataframe,
+          matches.length ? 'matched' : 'unranked',
+        );
+        ctx.enrich.truncated({
+          shown: results.length,
+          cap: loadLimit,
+          guidance: `${summary} ${guidance}`,
+        });
+      } else {
+        ctx.enrich.notice(
+          dataframe
+            ? `${summary} Unranked rows are available in the dataframe. ${stagedDataframeNotice([dataframe])}`
+            : summary,
+        );
+      }
+    } else if (results.length === 0)
       ctx.enrich.notice(
         warnings.length > 0
           ? 'No rows returned. Check the warnings above for filter issues, or broaden your filters.'
           : 'No variables matched the applied filters. Try broadening variableNames, traitClasses, ontologies, or using the text parameter.',
       );
-    discloseInlineTrim(ctx, spill, loadLimit);
+    else discloseInlineTrim(ctx, spill, loadLimit);
 
     const result: Output = {
       alias: connection.alias,
       results: results as z.infer<typeof VariableRowSchema>[],
       hasMore,
-      distributions,
+      ...summarizeDistributions(distributions),
       ontologyCandidates: matches.slice(0, CANDIDATE_LIMIT),
     };
     if (text) result.textMatchCount = matches.length;
@@ -702,7 +751,10 @@ export const brapiFindVariables = tool('brapi_find_variables', {
         );
       lines.push('');
     }
-    const moreRows = renderMoreRowsLine(result);
+    const moreRows =
+      result.textMatchCount !== undefined && result.dataframe
+        ? undefined
+        : renderMoreRowsLine(result);
     if (moreRows) lines.push(moreRows, '');
     if (result.textMatchCount !== undefined) {
       lines.push(
@@ -726,7 +778,8 @@ export const brapiFindVariables = tool('brapi_find_variables', {
     }
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderVariablesRows(result));
@@ -749,14 +802,11 @@ function nestedString(value: unknown, key: string): string | undefined {
   return;
 }
 
-/** Ranked rows first in rank order, then unranked rows in upstream order. */
-function promoteRanked(rows: Record<string, unknown>[]): Record<string, unknown>[] {
-  const rankOf = (row: Record<string, unknown>) =>
-    typeof row.textMatchRank === 'number' ? row.textMatchRank : undefined;
-  const ranked = rows
-    .filter((row) => rankOf(row) !== undefined)
-    .sort((a, b) => (rankOf(a) ?? 0) - (rankOf(b) ?? 0));
-  return [...ranked, ...rows.filter((row) => rankOf(row) === undefined)];
+function rankedRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const ranked: Record<string, unknown>[] = [];
+  for (const row of rows)
+    if (typeof row.textMatchRank === 'number') ranked[row.textMatchRank - 1] = row;
+  return ranked;
 }
 
 /**

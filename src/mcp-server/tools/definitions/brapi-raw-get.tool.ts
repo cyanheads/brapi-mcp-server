@@ -96,7 +96,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_raw_get.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_raw_get.',
       thrownBy: 'service',
     },
     {
@@ -104,7 +104,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -130,7 +130,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_raw_get.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_raw_get.',
       thrownBy: 'service',
     },
     {
@@ -138,15 +138,32 @@ export const brapiRawGet = tool('brapi_raw_get', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_raw_get.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_raw_get.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_raw_get.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery: 'Ask the operator to set the base URL for this alias, then retry brapi_raw_get.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_raw_get.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -200,9 +217,7 @@ export const brapiRawGet = tool('brapi_raw_get', {
     warnings: z
       .array(z.string())
       .optional()
-      .describe(
-        'Advisory messages — present when the dataframe walk stopped before the upstream total.',
-      ),
+      .describe('Incomplete paging or rows contradicting a filter.'),
     notice: z
       .string()
       .optional()

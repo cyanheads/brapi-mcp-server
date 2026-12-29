@@ -764,7 +764,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       const { result } = await build(unitRows(), { observationUnitDbIds: ['u1'] });
 
       expect(
-        observationRequests(fetcher)[0]?.url.searchParams.getAll('observationUnitDbIds'),
+        observationRequests(fetcher)[0]?.url.searchParams.getAll('observationUnitDbId'),
       ).toEqual(['u1']);
       expect(result.observationCount).toBe(2);
       const warning = result.warnings.find((w) => w.includes('extraFilters.observationUnitDbIds'));
@@ -790,7 +790,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
         if (!u.pathname.endsWith('/observations')) {
           return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
         }
-        const study = u.searchParams.getAll('studyDbIds')[0] ?? '';
+        const study = u.searchParams.getAll('studyDbId')[0] ?? '';
         return pageOf(u, [
           { ...obsRow('g1', 'G1', 'v1', 'Height', '1', study), observationUnitDbId: `u-${study}` },
         ]);

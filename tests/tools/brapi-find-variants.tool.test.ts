@@ -82,7 +82,7 @@ describe('brapi_find_variants tool', () => {
     );
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('variantSetDbIds')).toEqual(['vset-1']);
+    expect(url.searchParams.getAll('variantSetDbId')).toEqual(['vset-1']);
     expect(url.searchParams.get('referenceName')).toBe('chr1');
     expect(url.searchParams.get('start')).toBe('1000');
     expect(url.searchParams.get('end')).toBe('5000');
@@ -246,7 +246,7 @@ describe('brapi_find_variants inline budget (#66)', () => {
       { referenceName: 'Chr1', start: 6, end: 7 },
       { start: 6, end: null },
       { referenceName: null, start: 6, end: 7 },
-      { start: 8, end: 8 },
+      { start: 8, end: 8, variantType: null, alternateBases: null },
       { referenceName: null, start: 9, end: 10 },
     ];
     serve(variants(48).map((row, i) => ({ ...row, ...examples[i % examples.length] })));
@@ -276,6 +276,40 @@ describe('brapi_find_variants inline budget (#66)', () => {
     expect(text).toContain('**Upstream total:** 48');
     expect(text).toContain('ref=chr1 · start=0 · end=7');
   });
+
+  it.each([{ start: 5, end: 6 }, { start: 5 }, { end: 6 }])(
+    'verifies identifiable points without changing coordinates %j',
+    async (input) => {
+      const ctx = await connect(fetcher);
+      serve(
+        [
+          { variantType: 'SNP' },
+          { variantType: ' snv ' },
+          { referenceBases: 'a', alternateBases: ['G', 'C'] },
+          { variantType: 'INDEL' },
+          {},
+          { variantType: 'SNP', end: 4 },
+          { variantType: 'SNP', referenceName: 'chr2' },
+          { variantType: 'SNP', start: 6, end: 6 },
+          { variantType: 'SNP', start: 4, end: 4 },
+        ].map((fields, i) => ({
+          variantDbId: String(i),
+          referenceName: 'chr1',
+          start: 5,
+          end: 5,
+          ...fields,
+        })),
+      );
+      const { structured, text } = await call(ctx, { referenceName: 'chr1', ...input });
+      expect(structured.results).toMatchObject(
+        [0, 1, 2, ...(!input.end ? [7] : []), ...(!input.start ? [8] : [])].map((id) => ({
+          variantDbId: String(id),
+        })),
+      );
+      expect(text).toContain('start=5 · end=5');
+      expect(text).toContain('3 could not be verified');
+    },
+  );
 
   it('retains sparse unfiltered variants and excludes them when a region requires the missing fields', async () => {
     const ctx = await connect(fetcher);

@@ -12,7 +12,10 @@ import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/error
 import { getServerConfig } from '@/config/server-config.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { resolveDialect } from '@/services/brapi-dialect/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import { supportsMethod } from '@/services/capability-registry/supports-method.js';
 import {
@@ -23,16 +26,15 @@ import {
   AliasInput,
   appendPassthroughLines,
   asStringArray,
-  buildRequestOptions,
   companionRequestOptions,
   extractCoordinates,
   fetchTotalCount,
   fetchValidatedScopedCount,
-  isUpstreamNotFound,
   NonBlankString,
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
+import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
 
 const StudySchema = z
   .object({
@@ -125,7 +127,7 @@ const LocationSchema = z
 
 const OutputSchema = z.object({
   alias: z.string().describe('Connection alias the call used.'),
-  study: StudySchema.describe('Canonical study record as returned by `/studies/{id}`.'),
+  study: StudySchema.describe('Study record matching the requested DbId.'),
   program: ProgramSchema.optional().describe(
     'Program the study or parent trial names; omitted with a warning when not resolved.',
   ),
@@ -181,7 +183,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_get_study.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_get_study.',
       thrownBy: 'service',
     },
     {
@@ -189,7 +191,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -201,6 +203,8 @@ export const brapiGetStudy = tool('brapi_get_study', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    RECORD_LOOKUP_INCONCLUSIVE,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -215,7 +219,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_get_study.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_get_study.',
       thrownBy: 'service',
     },
     {
@@ -223,15 +227,32 @@ export const brapiGetStudy = tool('brapi_get_study', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_get_study.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_get_study.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_get_study.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery: 'Ask the operator to set the base URL for this alias, then retry brapi_get_study.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_get_study.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -268,37 +289,18 @@ export const brapiGetStudy = tool('brapi_get_study', {
 
     const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
     if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
-    await capabilities.ensure(
-      connection.baseUrl,
-      { service: 'studies', method: 'GET' },
-      ctx,
-      capabilityLookup,
-    );
-
+    const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
     const dialect = await resolveDialect(connection, ctx, capabilityLookup);
-
     const warnings: string[] = [];
-
-    let studyEnv: Awaited<ReturnType<typeof client.get<Record<string, unknown>>>>;
-    try {
-      studyEnv = await client.get<Record<string, unknown>>(
-        connection.baseUrl,
-        `/studies/${encodeURIComponent(input.studyDbId)}`,
-        ctx,
-        buildRequestOptions(connection, undefined, { singleton: true }),
-      );
-    } catch (err) {
-      if (isUpstreamNotFound(err)) {
-        throw ctx.fail(
-          'study_not_found',
-          `Study '${input.studyDbId}' not found on ${connection.baseUrl}.`,
-          { studyDbId: input.studyDbId, baseUrl: connection.baseUrl },
-        );
-      }
-      throw err;
-    }
-    const study = studyEnv.result;
-    if (!study || typeof study !== 'object' || !study.studyDbId) {
+    const study = await lookupRecord({
+      client,
+      connection,
+      ctx,
+      profile,
+      noun: 'studies',
+      id: input.studyDbId,
+    });
+    if (!study) {
       throw ctx.fail(
         'study_not_found',
         `Study '${input.studyDbId}' not found on ${connection.baseUrl}.`,
@@ -313,7 +315,6 @@ export const brapiGetStudy = tool('brapi_get_study', {
       }
     }
 
-    const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
     const referenceLookup: ReferenceLookupOptions = { dialect, profile, warnings };
     if (connection.resolvedAuth) referenceLookup.auth = connection.resolvedAuth;
     const supportsObservations = supportsMethod(profile.supported.observations, 'GET');

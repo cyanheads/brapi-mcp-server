@@ -308,6 +308,25 @@ describe('pullStudyObservations', () => {
   });
 
   describe('/observations page walk', () => {
+    it('keeps multiple requested variables and germplasm on a scalar GET route', async () => {
+      const requests = upstream((u) =>
+        pageOf(
+          u,
+          [row(1), row(2), { ...row(3), observationVariableDbId: 'v2' }].filter(
+            (r) =>
+              (!u.searchParams.has('observationVariableDbId') ||
+                u.searchParams.get('observationVariableDbId') === r.observationVariableDbId) &&
+              (!u.searchParams.has('germplasmDbId') ||
+                u.searchParams.get('germplasmDbId') === r.germplasmDbId),
+          ),
+        ),
+      );
+      const result = await pullStudyObservations(
+        studyArgs({ input: { germplasm: ['g1', 'g3'], variables: ['v1', 'v2'] } }),
+      );
+      expect(result?.observations.map((o) => o.value)).toEqual(['1', '3']);
+      expect(requests[0]?.searchParams.get('studyDbId')).toBe('s1');
+    });
     it('pages against totalCount until the study is exhausted, with no warning for an honored filter', async () => {
       const rows = Array.from({ length: 25 }, (_, i) => row(i));
       const requests = upstream((u) => pageOf(u, rows));
@@ -332,7 +351,7 @@ describe('pullStudyObservations', () => {
       expect(result?.truncation).toBeUndefined();
       expect(requests).toHaveLength(3);
       // The filter was sent; the upstream ignored it.
-      expect(requests[0]?.searchParams.getAll('germplasmDbIds')).toEqual(['target']);
+      expect(requests[0]?.searchParams.getAll('germplasmDbId')).toEqual(['target']);
     });
 
     it('keeps only the study’s rows when the upstream ignores studyDbId, and says so', async () => {
@@ -586,7 +605,7 @@ describe('pullStudyObservations', () => {
       'discloses %s fallback coverage from totalPages=%i without a row total',
       async (mode, totalPages) => {
         upstream((url) => {
-          if (url.pathname.endsWith('/observations') && url.searchParams.has('studyDbIds'))
+          if (url.pathname.endsWith('/observations') && url.searchParams.has('studyDbId'))
             return emptyPage();
           const unit = { observationUnitDbId: 'u1', germplasmDbId: 'g1', studyDbId: 's1' };
           const isUnits = url.pathname.endsWith('/observationunits');
@@ -778,7 +797,7 @@ describe('pullStudyObservations', () => {
           );
         }
         // Study-anchored pull fails; the per-germplasm pull answers with another study's rows.
-        if (u.searchParams.has('studyDbIds')) return new Response('boom', { status: 500 });
+        if (u.searchParams.has('studyDbId')) return new Response('boom', { status: 500 });
         return pageOf(u, [row(1, 'g1', 'other-study')]);
       });
 
@@ -816,7 +835,7 @@ describe('pullStudyObservations', () => {
             ),
           );
         }
-        if (u.searchParams.has('studyDbIds')) return emptyPage();
+        if (u.searchParams.has('studyDbId')) return emptyPage();
         return new Response('down', { status: 503 });
       });
 
@@ -824,9 +843,9 @@ describe('pullStudyObservations', () => {
         pullStudyObservations(studyArgs({ config: { retryMaxAttempts: 1 } })),
       ).rejects.toMatchObject({ data: { status: 503 } });
 
-      const germplasmRequests = requests.filter((u) => u.searchParams.has('germplasmDbIds'));
+      const germplasmRequests = requests.filter((u) => u.searchParams.has('germplasmDbId'));
       // One germplasm, two attempts (one retry) — g2 and g3 are never requested.
-      expect(germplasmRequests.map((u) => u.searchParams.get('germplasmDbIds'))).toEqual([
+      expect(germplasmRequests.map((u) => u.searchParams.get('germplasmDbId'))).toEqual([
         'g1',
         'g1',
       ]);
@@ -848,7 +867,7 @@ describe('pullStudyObservations', () => {
             ),
           );
         }
-        if (u.searchParams.has('studyDbIds')) return emptyPage();
+        if (u.searchParams.has('studyDbId')) return emptyPage();
         // The per-germplasm request ignores its filter and answers other studies and variables too.
         return jsonResponse(
           envelope({
@@ -871,8 +890,8 @@ describe('pullStudyObservations', () => {
       // Only the requested germplasm is fanned out to.
       expect(
         requests
-          .filter((u) => !u.searchParams.has('studyDbIds'))
-          .map((u) => u.searchParams.getAll('germplasmDbIds')),
+          .filter((u) => !u.searchParams.has('studyDbId'))
+          .map((u) => u.searchParams.getAll('germplasmDbId')),
       ).toEqual([['g1']]);
     });
 
@@ -900,7 +919,7 @@ describe('pullStudyObservations', () => {
 
   it('one call deadline spans studies: a study whose turn comes after it fails without a request', async () => {
     const requests = upstream((u, signal) =>
-      u.searchParams.get('studyDbIds') === 'slow' ? hang(signal) : emptyPage(),
+      u.searchParams.get('studyDbId') === 'slow' ? hang(signal) : emptyPage(),
     );
     const args = studyArgs({ remainingMs: 100 });
 
@@ -915,7 +934,7 @@ describe('pullStudyObservations', () => {
       JsonRpcErrorCode.Timeout,
       JsonRpcErrorCode.Timeout,
     ]);
-    expect(requests.every((u) => u.searchParams.get('studyDbIds') === 'slow')).toBe(true);
+    expect(requests.every((u) => u.searchParams.get('studyDbId') === 'slow')).toBe(true);
   });
 });
 

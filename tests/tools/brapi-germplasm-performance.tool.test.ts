@@ -8,10 +8,14 @@
  * @module tests/tools/brapi-germplasm-performance.tool.test
  */
 
+import { tmpdir } from 'node:os';
+import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { brapiDataframeQuery } from '@/mcp-server/tools/definitions/brapi-dataframe-query.tool.js';
 import { brapiGermplasmPerformance } from '@/mcp-server/tools/definitions/brapi-germplasm-performance.tool.js';
+import { initCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
   connectTestServer,
   envelope,
@@ -152,6 +156,59 @@ describe('brapi_germplasm_performance tool', () => {
       code: JsonRpcErrorCode.NotFound,
       data: { reason: 'germplasm_not_found' },
     });
+  });
+
+  it('excludes blanks from counts and extrema while preserving raw coverage', async () => {
+    const ctx = await connect(fetcher);
+    mockServer(fetcher, {
+      obs: ['', '10', ' \t', 'red', ' ', ' '].map((value, index) => ({
+        ...GERMPLASM1_OBS[0],
+        observationDbId: String(index),
+        value,
+        observationVariableDbId: ['a', 'a', 'a', 'b', 'b', 'c'][index],
+      })),
+    });
+    const result = await brapiGermplasmPerformance.handler(
+      brapiGermplasmPerformance.input.parse({
+        germplasmDbId: 'germplasm1',
+        studyDbIds: ['study1'],
+      }),
+      ctx,
+    );
+    expect(result.perVariable).toMatchObject([
+      { n: 1, mean: 10, median: 10, min: '10', max: '10' },
+      { n: 1, min: 'red', max: 'red' },
+    ]);
+    expect(result.perVariable[0]).not.toHaveProperty('sd');
+    expect(result.coverage.studies).toMatchObject([{ observationCount: 6 }]);
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('Excluded 4 blank');
+  });
+
+  it('counts the numeric values behind the statistics when text is mixed in', async () => {
+    const ctx = await connect(fetcher);
+    mockServer(fetcher, {
+      obs: ['10', 'NR', '20', '5Orange', 'red', '3'].map((value, index) => ({
+        ...GERMPLASM1_OBS[0],
+        observationDbId: String(index),
+        value,
+        observationVariableDbId: ['a', 'a', 'a', 'a', 'b', 'c'][index],
+      })),
+    });
+    const result = await brapiGermplasmPerformance.handler(
+      brapiGermplasmPerformance.input.parse({
+        germplasmDbId: 'germplasm1',
+        studyDbIds: ['study1'],
+      }),
+      ctx,
+    );
+    expect(result.perVariable).toMatchObject([
+      { n: 4, numericCount: 2, mean: 15, min: '10', max: '20' },
+      { n: 1, min: 'red' },
+      { n: 1, mean: 3 },
+    ]);
+    for (const uniform of result.perVariable.slice(1))
+      expect(uniform).not.toHaveProperty('numericCount');
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('n=4 · numericCount=2');
   });
 
   it('aggregates per-variable stats via the study-anchored → germplasm fallback', async () => {
@@ -333,9 +390,12 @@ describe('brapi_germplasm_performance tool', () => {
     expect(a.perVariable[0]?.n).toBe(2);
     expect(a.perVariable[0]?.mean).toBe(15);
     expect(a.perVariable[0]?.studyDbIds).toEqual(['study1', 'study2']);
-    // Output (including warning order) is identical across identical runs — the
-    // per-study warnings buffers keep the concurrent fan-out deterministic.
-    expect(b).toEqual(a);
+    // Each call registers a fresh table. Its schema and the complete summary remain deterministic.
+    expect(a.dataframe?.rowCount).toBe(2);
+    expect(b.dataframe?.columns).toEqual(a.dataframe?.columns);
+    expect(b.dataframe?.rowCount).toBe(2);
+    expect(b.dataframe?.tableName).not.toBe(a.dataframe?.tableName);
+    expect({ ...b, dataframe: undefined }).toEqual({ ...a, dataframe: undefined });
   });
 });
 
@@ -411,6 +471,153 @@ describe('brapi_germplasm_performance observation pull', () => {
     resetTestServices();
   });
 
+  describe('DuckDB study summaries', () => {
+    let ctx: Awaited<ReturnType<typeof connect>>;
+    let canvas: DataCanvas;
+    beforeEach(async () => {
+      ctx = await connect(fetcher);
+      const provider = new DuckdbProvider({
+        exportRootPath: tmpdir(),
+        tempRootPath: tmpdir(),
+        memoryLimitMb: 256,
+        defaultRowLimit: 10000,
+        schemaSniffRows: 100,
+      });
+      canvas = new DataCanvas(
+        provider,
+        new CanvasRegistry(provider, {
+          absoluteCapMs: 600000,
+          maxCanvasesPerTenant: 10,
+          sweeperIntervalMs: 0,
+          ttlMs: 600000,
+        }),
+      );
+      const bridge = initCanvasBridge(canvas, TEST_CONFIG);
+      await bridge.getInstance(ctx);
+    });
+    afterEach(async () => {
+      await canvas.shutdown(ctx);
+    });
+    it('retrieves study IDs, multiple seasons and per-site statistics through DuckDB', async () => {
+      const ids = Array.from({ length: 11 }, (_, i) => String(i + 10));
+      const base = {
+        germplasmDbId: '38884',
+        observationVariableName: 'Height',
+        observationVariableDbId: 'height',
+        locationName: 'Farm',
+        locationDbId: 'site',
+        studyName: 'Trial',
+        season: 'Spring',
+        value: '0',
+      };
+      mockPagedServer(fetcher, [
+        ...ids.map((studyDbId) => ({ ...base, studyDbId })),
+        ...ids.slice(0, 10).map((studyDbId) => ({
+          ...base,
+          studyDbId,
+          observationVariableDbId: 'color',
+          observationVariableName: null,
+          value: 'red',
+        })),
+        { ...base, studyDbId: '10', value: 12, locationName: 'Other', season: 'Fall' },
+        { ...base, studyDbId: '10', value: ' ' },
+      ]);
+      const run = await runToolContract<typeof brapiGermplasmPerformance>(
+        {
+          ...brapiGermplasmPerformance,
+          handler: (input, c) =>
+            brapiGermplasmPerformance.handler(input, { ...c, state: ctx.state }),
+        },
+        { germplasmDbId: '38884', studyDbIds: [...ids, 'missing'] },
+        { context: { tenantId: 't1' } },
+      );
+      const output = brapiGermplasmPerformance.output.parse(run.structuredContent);
+      expect(output).toMatchObject({
+        studyDbIds: ids,
+        coverage: {
+          partial: false,
+          counts: { contributed: 11, empty: 1, partial: 0, failed: 0, unprocessed: 0 },
+          studies: [{ studyDbId: 'missing', status: 'empty' }],
+        },
+        perVariable: [
+          { studyDbIds: ids.slice(0, 10), n: 10, min: 'red' },
+          { n: 12, mean: 1, median: 0, studyCount: 11 },
+        ],
+        dataframe: { rowCount: 21 },
+      });
+      expect(output.perVariable[1]).not.toHaveProperty('studyDbIds');
+      const table = output.dataframe!.tableName;
+      const text = JSON.stringify(run.content);
+      for (const token of [
+        table,
+        'contributed=11',
+        'empty=1',
+        '11 contributing / 12 known',
+        'missing: empty',
+        'SELECT studyDbId',
+        'ORDER BY locationName',
+        'n=12',
+        'Excluded 1 blank',
+      ])
+        expect(text).toContain(token);
+      expect(run.structuredContent).toHaveProperty(
+        'notice',
+        expect.stringContaining('SELECT studyDbId'),
+      );
+      const query = async (sql: string) =>
+        (
+          await brapiDataframeQuery.handler(brapiDataframeQuery.input.parse({ sql }), {
+            ...createMockContext({ tenantId: 't1', errors: brapiDataframeQuery.errors }),
+            state: ctx.state,
+          })
+        ).rows;
+      const sql = `SELECT * FROM ${table} WHERE observationVariableDbId='height' ORDER BY studyDbId`;
+      const rows = await query(sql);
+      expect(rows.map((row) => row.studyDbId)).toEqual(ids);
+      expect(rows[0]).toMatchObject({
+        studyName: 'Trial',
+        locationName: null,
+        locationDbId: 'site',
+        observationVariableName: 'Height',
+        mean: '6',
+        n: '2',
+        numericCount: '2',
+        median: '6',
+        min: '0',
+        max: '12',
+        seasons: '["Fall","Spring"]',
+      });
+      expect(Number(rows[0]?.sd)).toBeCloseTo(8.485);
+      expect(rows[1]).toMatchObject({ mean: '0', sd: null, locationName: 'Farm' });
+      expect(await query(`${sql} LIMIT 1 OFFSET 11`)).toEqual([]);
+      expect(
+        await query(
+          `SELECT mean, min, numericCount, observationVariableName FROM ${table} WHERE observationVariableDbId='color' LIMIT 1`,
+        ),
+      ).toEqual([{ mean: null, min: 'red', numericCount: '0', observationVariableName: null }]);
+    });
+  });
+
+  it('retains raw study membership without materializing all-blank measurements', async () => {
+    const ctx = await connect(fetcher);
+    mockPagedServer(fetcher, [
+      { studyDbId: 's', germplasmDbId: '38884', observationVariableDbId: 'v', value: ' ' },
+    ]);
+    const result = await brapiGermplasmPerformance.handler(
+      brapiGermplasmPerformance.input.parse({ germplasmDbId: '38884', studyDbIds: ['s'] }),
+      ctx,
+    );
+    expect(result).toMatchObject({
+      studyDbIds: ['s'],
+      perVariable: [],
+      coverage: { counts: { contributed: 1 } },
+    });
+    expect(result.dataframe).toBeUndefined();
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain(
+      'No nonblank measurements collected',
+    );
+  });
+
   it('honors an explicit lower per-study limit in coverage and text', async () => {
     const ctx = await connect(fetcher);
     mockPagedServer(fetcher, study139Rows());
@@ -424,8 +631,11 @@ describe('brapi_germplasm_performance observation pull', () => {
     );
     expect(result.coverage).toMatchObject({
       partial: true,
+      counts: { partial: 1, contributed: 0 },
       studies: [{ status: 'partial', observationCount: 1 }],
     });
+    expect(result.dataframe).toMatchObject({ truncated: true, rowCount: 1 });
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('partial=1');
     expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('loadLimit (1)');
     expect(
       brapiGermplasmPerformance.input.safeParse({ germplasmDbId: '38884', loadLimit: 0 }).success,

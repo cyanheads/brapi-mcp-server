@@ -306,7 +306,11 @@ describe('formatter boundary wiring', () => {
       germplasmDbId: 'g1',
       studyCount: 1,
       studyDbIds: ['s1'],
-      coverage: { partial: false, studies: [] },
+      coverage: {
+        partial: false,
+        studies: [],
+        counts: { contributed: 1, empty: 0, partial: 0, failed: 0, unprocessed: 0 },
+      },
       perVariable: [
         {
           observationVariableDbId: 'v1',
@@ -505,6 +509,8 @@ describe('formatter boundary wiring', () => {
         germplasm: { germplasmDbId: payload, germplasmName: payload },
         parents: [{ germplasmName: payload }],
         attributes: [{ attributeValue: payload }],
+        attributesStatus: 'complete',
+        parentsStatus: 'complete',
         directParentCount: 1,
         warnings: [payload],
       },

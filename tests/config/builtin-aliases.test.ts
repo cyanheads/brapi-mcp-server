@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { BUILTIN_ALIASES, findBuiltinAlias, listBuiltinAliases } from '@/config/builtin-aliases.js';
 
 describe('BUILTIN_ALIASES registry', () => {
-  it('ships exactly the anonymous-read BTI Breedbase family', () => {
+  it('ships exactly the BTI Breedbase family', () => {
     expect(BUILTIN_ALIASES.map((b) => b.alias)).toEqual([
       'bti-cassava',
       'bti-sweetpotato',
@@ -49,6 +49,11 @@ describe('BUILTIN_ALIASES registry', () => {
       expect(entry.homepage).toMatch(/^https:\/\//);
       expect(entry.organizationName.length).toBeGreaterThan(0);
     }
+  });
+
+  it('marks CassavaBase alone as needing a login', () => {
+    const gated = BUILTIN_ALIASES.filter((b) => b.requiresLogin);
+    expect(gated.map((b) => b.alias)).toEqual(['bti-cassava']);
   });
 
   it('only the breedbase demo entry is flagged as demo', () => {

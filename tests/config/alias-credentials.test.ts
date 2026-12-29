@@ -159,19 +159,26 @@ describe('deriveAuthFromCredentials', () => {
     });
   });
 
-  it('throws on intra-alias ambiguity (sgn + api_key)', () => {
-    expect(() =>
-      deriveAuthFromCredentials({ username: 'u', password: 'p', apiKey: 'k' }, 'cassava'),
-    ).toThrowError(/Ambiguous auth config for alias 'cassava'/);
-  });
-
-  it('throws with ValidationError code', () => {
+  it('refuses two logins for one alias with a next step for the operator, not the caller', () => {
+    const creds = { username: 'u', password: 'SYNTHPASS', apiKey: 'SYNTHKEY' };
+    let err: unknown;
     try {
-      deriveAuthFromCredentials({ bearerToken: 't', apiKey: 'k' }, 'x');
-      expect.fail('should have thrown');
-    } catch (err) {
-      expect((err as { code: number }).code).toBe(JsonRpcErrorCode.ValidationError);
+      deriveAuthFromCredentials(creds, 'cassava');
+    } catch (caught) {
+      err = caught;
     }
+    expect.assert(err instanceof McpError);
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      data: {
+        reason: 'alias_login_invalid',
+        alias: 'cassava',
+        retryable: false,
+        recovery: { hint: expect.stringMatching(/^Ask the operator to keep one login/) },
+      },
+    });
+    const surface = JSON.stringify([err.message, err.data]);
+    expect(surface).not.toMatch(/SYNTH|env var|environment|BRAPI_/);
   });
 
   it('treats partial sgn (username only) as no auth', () => {
@@ -225,14 +232,9 @@ describe('resolveConnectInput', () => {
     );
   });
 
-  it('agent auth wins over env', () => {
-    const result = resolveConnectInput(
-      'cassava',
-      { auth: { mode: 'bearer', token: 'agent-tok' } },
-      ENV,
-    );
-    expect(result.auth).toEqual({ mode: 'bearer', token: 'agent-tok' });
-    expect(result.baseUrl).toBe('https://cassavabase.org/brapi/v2');
+  it('uses only server credentials even if a caller bypasses tool parsing', () => {
+    const input = { baseUrl: 'https://cassavabase.org/brapi/v2', auth: { mode: 'none' } };
+    expect(resolveConnectInput('cassava', input, ENV).auth.mode).toBe('sgn');
   });
 
   it('throws when no baseUrl is resolvable', () => {
@@ -285,6 +287,14 @@ describe('resolveConnectInput', () => {
         'BRAPI_FOO_BASE_URL',
       ],
       ['the default one, reached by another alias', 'notaurl', 'bar', {}, 'BRAPI_DEFAULT_BASE_URL'],
+      [
+        'carrying a query string',
+        'https://brapi.example/v2?api_key=hunter2',
+        'foo',
+        {},
+        'BRAPI_FOO_BASE_URL',
+      ],
+      ['carrying a fragment', 'https://brapi.example/v2#hunter2', 'foo', {}, 'BRAPI_FOO_BASE_URL'],
     ])(
       'fails alias_base_url_invalid naming the variable when it is %s',
       (_label, url, alias, extra, envVar) => {
@@ -310,6 +320,38 @@ describe('resolveConnectInput', () => {
         expect(JSON.stringify({ m: err?.message, d: err?.data })).not.toContain(url);
       },
     );
+
+    it('says which rule the configured URL breaks', () => {
+      const messageFor = (url: string) => {
+        try {
+          resolveConnectInput('foo', {}, { ...NO_BUILTINS, BRAPI_FOO_BASE_URL: url });
+        } catch (caught) {
+          return (caught as McpError).message;
+        }
+        return '';
+      };
+      expect(messageFor('notaurl')).toMatch(/not an absolute URL/);
+      expect(messageFor('ftp://x.example/v2')).toMatch(/http or https/);
+      expect(messageFor('https://a:b@x.example/v2')).toMatch(/credentials in the URL/);
+      expect(messageFor('https://x.example/v2?k=1')).toMatch(/query string/);
+      expect(messageFor('https://x.example/v2#k')).toMatch(/fragment/);
+    });
+
+    it('is checked when the caller names a URL and the alias has a login to pair', () => {
+      const env = {
+        ...NO_BUILTINS,
+        BRAPI_FOO_BASE_URL: 'https://brapi.example/v2?k=1',
+        BRAPI_FOO_BEARER_TOKEN: 'tok',
+      };
+      const input = { baseUrl: 'https://brapi.example/v2' };
+      expect(() => resolveConnectInput('foo', input, env)).toThrowError(/query string/);
+      // Without a login the configured URL plays no part in that connect.
+      const { BRAPI_FOO_BEARER_TOKEN: _login, ...anonymous } = env;
+      expect(resolveConnectInput('foo', input, anonymous)).toEqual({
+        ...input,
+        auth: { mode: 'none' },
+      });
+    });
 
     it('leaves a caller-supplied baseUrl to the registry’s own validation', () => {
       expect(resolveConnectInput('foo', { baseUrl: 'notaurl' }, NO_BUILTINS)).toEqual({
@@ -378,7 +420,6 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
       ['path case', 'https://cassavabase.org/BRAPI/v2'],
       ['port', 'https://cassavabase.org:8443/brapi/v2'],
       ['subdomain', 'https://evil.cassavabase.org/brapi/v2'],
-      ['query', 'https://cassavabase.org/brapi/v2?x=1'],
     ])('refuses when only the %s differs', (_label, baseUrl) => {
       expect(refusal(() => resolveConnectInput('cassava', { baseUrl }, ENV)).data).toMatchObject({
         reason: 'auth_base_url_mismatch',
@@ -386,9 +427,11 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
     });
 
     it.each([
-      ['the configured host', 'https://someone:pw@cassavabase.org/brapi/v2'],
-      ['another host', 'https://someone:pw@evil.example/brapi/v2'],
-    ])('attaches no credentials to a caller baseUrl carrying userinfo (%s)', (_label, baseUrl) => {
+      ['userinfo on the configured host', 'https://someone:pw@cassavabase.org/brapi/v2'],
+      ['userinfo on another host', 'https://someone:pw@evil.example/brapi/v2'],
+      ['a query string', 'https://cassavabase.org/brapi/v2?x=1'],
+      ['a fragment', 'https://cassavabase.org/brapi/v2#x'],
+    ])('attaches no credentials to a caller baseUrl it will refuse (%s)', (_label, baseUrl) => {
       // baseUrl validation refuses it downstream without echoing the URL.
       expect(resolveConnectInput('cassava', { baseUrl }, ENV)).toEqual({
         baseUrl,
@@ -396,18 +439,11 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
       });
     });
 
-    it('leaves caller-supplied auth untouched, whatever the baseUrl', () => {
-      const auth = { mode: 'bearer', token: 'agent-tok' } as const;
-      expect(
-        resolveConnectInput('cassava', { baseUrl: 'https://agent.example/brapi/v2', auth }, ENV),
-      ).toEqual({ baseUrl: 'https://agent.example/brapi/v2', auth });
-      expect(
-        resolveConnectInput(
-          'cassava',
-          { baseUrl: 'https://agent.example/brapi/v2', auth: { mode: 'none' } },
-          ENV,
-        ),
-      ).toEqual({ baseUrl: 'https://agent.example/brapi/v2', auth: { mode: 'none' } });
+    it('cannot bypass URL binding with a caller auth object', () => {
+      const input = { baseUrl: 'https://agent.example/brapi/v2', auth: { mode: 'none' } };
+      expect(refusal(() => resolveConnectInput('cassava', input, ENV)).data).toMatchObject({
+        reason: 'auth_base_url_mismatch',
+      });
     });
 
     it('refuses for every env credential family, including oauth2 with a pinned token URL', () => {
@@ -531,11 +567,10 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
         });
       });
 
-      it('do not block caller-supplied auth', () => {
-        const auth = { mode: 'bearer', token: 'agent-tok' } as const;
-        expect(resolveConnectInput('foo', { auth }, ORPHAN_ENV)).toEqual({
-          baseUrl: DEFAULT_URL,
-          auth,
+      it('cannot be overridden with caller credentials', () => {
+        const input = { baseUrl: DEFAULT_URL, auth: { mode: 'bearer', token: 'agent-tok' } };
+        expect(refusal(() => resolveConnectInput('foo', input, ORPHAN_ENV)).data).toMatchObject({
+          reason: 'alias_base_url_unset',
         });
       });
     });
@@ -557,13 +592,31 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
     });
 
     it('normalizes a caller baseUrl in linear time', () => {
-      for (const n of [5_000, 20_000, 80_000, 200_000]) {
-        const baseUrl = `${CASSAVA_URL}${'/'.repeat(n)}`;
-        const started = performance.now();
-        expect(resolveConnectInput('cassava', { baseUrl }, ENV).auth).toEqual(SGN);
-        expect(performance.now() - started).toBeLessThan(200);
+      const baseline = 5_000;
+      function measureCpuUs(size: number): number {
+        const baseUrl = `${CASSAVA_URL}${'/'.repeat(size)}`;
+        const count = size === baseline ? 8 : 1;
+        const start = process.threadCpuUsage();
+        let resolved: ReturnType<typeof resolveConnectInput> | undefined;
+        for (let i = 0; i < count; i++) resolved = resolveConnectInput('cassava', { baseUrl }, ENV);
+        const cpu = process.threadCpuUsage(start);
+        expect(resolved?.auth).toEqual(SGN);
+        return (cpu.user + cpu.system) / count;
       }
-    });
+      measureCpuUs(baseline);
+      for (let size = baseline * 2; size <= baseline * 64; size *= 2) {
+        let leastUs = Infinity;
+        let leastGrowth = Infinity;
+        for (let trial = 0; trial < 3; trial++) {
+          const baseUs = measureCpuUs(baseline);
+          const elapsedUs = measureCpuUs(size);
+          leastUs = Math.min(leastUs, elapsedUs);
+          leastGrowth = Math.min(leastGrowth, elapsedUs / Math.max(baseUs, 1));
+        }
+        expect(leastUs).toBeLessThan(200_000);
+        expect(leastGrowth).toBeLessThan((4 * size) / baseline);
+      }
+    }, 0);
 
     it('does not refuse an unparsable caller baseUrl and attaches no credentials to it', () => {
       expect(resolveConnectInput('cassava', { baseUrl: 'not a url' }, ENV)).toEqual({
@@ -704,6 +757,7 @@ describe('discoverConfiguredAliases', () => {
       authMode: 'none',
       origin: 'builtin',
       baseUrl: 'https://cassavabase.org/brapi/v2',
+      requiresLogin: true,
     });
     expect(resolveConnectInput('bti-cassava', {}, env)).toEqual({
       baseUrl: 'https://cassavabase.org/brapi/v2',
@@ -758,7 +812,7 @@ describe('discoverConfiguredAliases', () => {
     ]);
   });
 
-  it('reports authMode "none" when credential families collide (still surfaces alias)', () => {
+  it('lists an alias with two logins as invalid, which connecting it confirms', () => {
     const env = {
       ...NO_BUILTINS,
       BRAPI_BAD_BASE_URL: 'https://bad.example/brapi/v2',
@@ -767,8 +821,12 @@ describe('discoverConfiguredAliases', () => {
       BRAPI_BAD_API_KEY: 'k',
     };
     expect(discoverConfiguredAliases(env)).toEqual([
-      { alias: 'bad', authMode: 'none', baseUrl: 'https://bad.example/brapi/v2', origin: 'env' },
+      { alias: 'bad', authMode: 'invalid', baseUrl: 'https://bad.example/brapi/v2', origin: 'env' },
     ]);
+    expect(formatConfiguredAliasesHint(discoverConfiguredAliases(env))).toContain(
+      '`bad` (check configuration)',
+    );
+    expect(() => resolveConnectInput('bad', {}, env)).toThrowError(/must keep one/);
   });
 
   it('does not match unrelated BRAPI_* env vars', () => {
@@ -788,6 +846,7 @@ describe('discoverConfiguredAliases', () => {
       authMode: 'none',
       baseUrl: 'https://cassavabase.org/brapi/v2',
       origin: 'builtin',
+      requiresLogin: true,
     });
     expect(result.find((a) => a.alias === 'bti-sweetpotato')?.origin).toBe('builtin');
     expect(result.find((a) => a.alias === 'bti-breedbase-demo')?.origin).toBe('builtin');
@@ -821,7 +880,22 @@ describe('discoverConfiguredAliases', () => {
       authMode: 'sgn',
       baseUrl: 'https://cassavabase.org/brapi/v2',
       origin: 'builtin',
+      requiresLogin: true,
     });
+  });
+
+  it('says a built-in needs a login only while none is configured for that server', () => {
+    const hint = (env: NodeJS.ProcessEnv) =>
+      formatConfiguredAliasesHint(discoverConfiguredAliases(env));
+    expect(hint({})).toContain(
+      '`bti-cassava` (cassavabase.org, login required, none configured), `bti-sweetpotato` (sweetpotatobase.org, no login)',
+    );
+    expect(hint({ BRAPI_BTI_CASSAVA_USERNAME: 'u', BRAPI_BTI_CASSAVA_PASSWORD: 'p' })).toContain(
+      '`bti-cassava` (cassavabase.org, sgn login)',
+    );
+    expect(hint({ BRAPI_BTI_CASSAVA_BASE_URL: 'https://mine.example/brapi/v2' })).toContain(
+      '`bti-cassava` (mine.example, no login)',
+    );
   });
 
   it('reports the auth mode an argument-free connect would actually use', () => {
@@ -870,7 +944,7 @@ describe('formatConfiguredAliasesHint', () => {
     expect(formatConfiguredAliasesHint([])).toBe('');
   });
 
-  it('lists env-only aliases and notes that other servers stay reachable', () => {
+  it('lists configured login modes alongside safe host identifiers', () => {
     const hint = formatConfiguredAliasesHint([
       {
         alias: 'default',
@@ -888,9 +962,26 @@ describe('formatConfiguredAliasesHint', () => {
     expect(hint).toContain('`default`');
     expect(hint).toContain('`cassava`');
     expect(hint).toContain('Operator-configured');
-    expect(hint).toContain('shortcuts only');
-    expect(hint).toMatch(/any other BrAPI v2 server is reachable/i);
-    expect(hint).toContain('`baseUrl`');
+    expect(hint).toContain('test-server.brapi.org, no login');
+    expect(hint).toContain('cassavabase.org, sgn login');
+  });
+
+  it('never publishes userinfo, paths, queries, fragments or malformed URLs', () => {
+    const hint = formatConfiguredAliasesHint(
+      discoverConfiguredAliases({
+        BRAPI_BAD_BASE_URL: 'https://secret:secret@bad.example',
+        BRAPI_RAW_BASE_URL: 'secret',
+        BRAPI_QUERY_BASE_URL: 'https://query.example/secret?q=secret',
+        BRAPI_HASH_BASE_URL: 'https://hash.example/secret#secret',
+        BRAPI_SAFE_BASE_URL: 'https://safe.example/secret',
+        BRAPI_SAFE_API_KEY: 'secret',
+      }),
+    );
+    expect(hint).toContain('safe.example, api_key login');
+    for (const alias of ['bad', 'raw', 'query', 'hash']) {
+      expect(hint).toContain(`\`${alias}\` (check configuration)`);
+    }
+    expect(hint).not.toContain('secret');
   });
 
   it('splits builtins and env aliases into separate sentences', () => {

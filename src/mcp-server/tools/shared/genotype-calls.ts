@@ -19,8 +19,8 @@ import {
   callDeadlineAt,
 } from '@/services/brapi-client/index.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
-import { buildRequestOptions } from './find-helpers.js';
-import { paginationBound } from './pagination.js';
+import { buildRequestOptions, extractListRows, findPageWalk, pageWarning } from './find-helpers.js';
+import { PageWalk, paginationBound } from './pagination.js';
 
 const PAGE_SIZE = 10_000;
 
@@ -105,13 +105,12 @@ export interface CollectCallsInput {
 export interface CollectCallsResult {
   callFormatting: CallFormatting;
   rows: WireCallRow[];
-  /**
-   * Why the page walk ended before the last page: this call's deadline for
-   * upstream requests. The calls collected up to then are kept in `rows`.
-   */
+  /** A deadline or inconsistent page stopped the walk before completion. */
   stopReason?: string;
   /** The pull limit (`maxCalls`) cut the pull short. */
   truncated: boolean;
+  /** Reported upstream count before a pull cap and any membership checks. */
+  upstreamTotalCount?: number;
 }
 
 /**
@@ -145,6 +144,36 @@ export function buildCallsSearchBody(input: {
   return { ...body, pageSize: PAGE_SIZE };
 }
 
+/** Repeat synchronous POSTs, retaining an async job ID once the server issues one. */
+export function genotypeSearchPages(
+  { client, connection, ctx }: Pick<CollectCallsInput, 'client' | 'connection' | 'ctx'>,
+  noun: 'calls' | 'variants',
+  body: Record<string, unknown>,
+  pageSize: number,
+) {
+  let job: string | undefined;
+  return async (page: number) => {
+    if (!job) {
+      const response = await client.postSearch<Record<string, unknown>>(
+        connection.baseUrl,
+        noun,
+        { ...body, pageSize, page },
+        ctx,
+        buildRequestOptions(connection),
+      );
+      if (response.kind === 'sync') return response.envelope;
+      job = response.searchResultsDbId;
+    }
+    return client.getSearchResults<Record<string, unknown>>(
+      connection.baseUrl,
+      noun,
+      job,
+      ctx,
+      buildRequestOptions(connection, { page, pageSize }),
+    );
+  };
+}
+
 /**
  * Pull all genotype call pages for a given search body, capping at `maxCalls`.
  * Uses BrAPI's async-search pattern: `POST /search/calls` → `GET /search/calls/{id}`
@@ -164,77 +193,50 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
   const deadlineLabel = `this call's ${callDeadlineMs / 1000} s deadline for upstream requests`;
 
   const body = scope ? { ...input.body, callSetDbIds: [...scope.keys()] } : input.body;
-  const firstBody = { ...body, page: 0 };
-  const first = await input.client.postSearch<Record<string, unknown>>(
-    input.connection.baseUrl,
-    'calls',
-    firstBody,
-    input.ctx,
-    buildRequestOptions(input.connection),
-  );
+  const fetchPage = genotypeSearchPages(input, 'calls', body, PAGE_SIZE);
+  let envelope = await fetchPage(0);
+  const callFormatting: CallFormatting = {};
+  const advance = findPageWalk('calls', new PageWalk(), PAGE_SIZE);
+  let upstreamTotalCount: number | undefined;
 
-  const fetchResults = (id: string, page: number) =>
-    input.client.getSearchResults<Record<string, unknown>>(
-      input.connection.baseUrl,
-      'calls',
-      id,
-      input.ctx,
-      buildRequestOptions(input.connection, { page, pageSize: PAGE_SIZE }),
-    );
-
-  let envelope: Awaited<ReturnType<BrapiClient['get']>>;
-  let searchResultsDbId: string | undefined;
-  if (first.kind === 'sync') {
-    envelope = first.envelope;
-  } else {
-    searchResultsDbId = first.searchResultsDbId;
-    envelope = await fetchResults(first.searchResultsDbId, 0);
-  }
-
-  const callFormatting = consumePage(envelope, rows) ?? {};
-  const totalPages = paginationBound(envelope.metadata?.pagination?.totalPages);
-
-  const fetchPage = async (page: number): Promise<Awaited<ReturnType<BrapiClient['get']>>> => {
-    if (searchResultsDbId) {
-      return fetchResults(searchResultsDbId, page);
-    }
-    const nextSearch = await input.client.postSearch<Record<string, unknown>>(
-      input.connection.baseUrl,
-      'calls',
-      { ...body, page },
-      input.ctx,
-      buildRequestOptions(input.connection),
-    );
-    if (nextSearch.kind === 'sync') return nextSearch.envelope;
-    return fetchResults(nextSearch.searchResultsDbId, page);
-  };
-
-  for (let page = 1; page < (totalPages ?? 1); page++) {
-    if (rows.length >= input.maxCalls) {
-      truncated = true;
-      break;
-    }
+  for (let page = 0; ; page++) {
     if (input.ctx.signal.aborted) {
       throw requestCancelled('Genotype-call pull cancelled by the caller.');
     }
-    if (Date.now() >= callDeadlineAt(input.ctx, callDeadlineMs)) {
-      stopReason = `${deadlineLabel} ran out before page ${page}`;
+    const data = extractListRows<WireCallRow>(envelope.result);
+    if (!data) {
+      stopReason = `page ${page} did not return a list of calls`;
       break;
     }
-    let pageEnvelope: Awaited<ReturnType<BrapiClient['get']>>;
+    const pagination = envelope.metadata?.pagination;
+    const step = advance(page, data, pagination);
+    if (step !== 'last' && step !== 'more') {
+      stopReason = pageWarning(page, step);
+      break;
+    }
+    upstreamTotalCount = paginationBound(pagination?.totalCount) ?? upstreamTotalCount;
+    Object.assign(callFormatting, formattingHints(envelope.result));
+    const remaining = input.maxCalls - rows.length;
+    for (const row of data) {
+      if (rows.length === input.maxCalls) break;
+      rows.push(row);
+    }
+    if (data.length > remaining || (data.length === remaining && step === 'more')) {
+      truncated = true;
+      break;
+    }
+    if (step === 'last') break;
+    if (Date.now() >= callDeadlineAt(input.ctx, callDeadlineMs)) {
+      stopReason = `${deadlineLabel} ran out before page ${page + 1}`;
+      break;
+    }
     try {
-      pageEnvelope = await fetchPage(page);
+      envelope = await fetchPage(page + 1);
     } catch (err) {
       if (input.ctx.signal.aborted || !isCallDeadline(err)) throw err;
-      stopReason = `${deadlineLabel} ran out during page ${page}`;
+      stopReason = `${deadlineLabel} ran out during page ${page + 1}`;
       break;
     }
-    Object.assign(callFormatting, consumePage(pageEnvelope, rows));
-  }
-
-  if (rows.length > input.maxCalls) {
-    rows.length = input.maxCalls;
-    truncated = true;
   }
   // Whether a dataframe holds the kept calls is the calling tool's to say.
   if (truncated) {
@@ -245,7 +247,7 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
   if (stopReason) {
     input.ctx.log.warning('Genotype-call pull stopped before the last page', {
       callsCollected: rows.length,
-      totalPages,
+      upstreamTotalCount,
       stopReason,
     });
     input.warnings.push(
@@ -264,6 +266,7 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
     );
   }
   const result: CollectCallsResult = { rows: scopedRows, callFormatting, truncated };
+  if (truncated && upstreamTotalCount !== undefined) result.upstreamTotalCount = upstreamTotalCount;
   if (stopReason) result.stopReason = stopReason;
   return result;
 }
@@ -277,30 +280,14 @@ function isCallDeadline(err: unknown): boolean {
   );
 }
 
-/**
- * Append call rows and return the formatting hints from this envelope page.
- */
-function consumePage(
-  envelope: Awaited<ReturnType<BrapiClient['get']>>,
-  rows: WireCallRow[],
-): CallFormatting | undefined {
-  const result = envelope.result;
-  if (!result || typeof result !== 'object') return;
-  const record = result as Record<string, unknown>;
+/** Omitted hints leave earlier pages' formatting in place. */
+function formattingHints(record: Record<string, unknown>): CallFormatting {
   const cf: CallFormatting = {};
   if (typeof record.expandHomozygotes === 'boolean')
     cf.expandHomozygotes = record.expandHomozygotes;
   if (typeof record.unknownString === 'string') cf.unknownString = record.unknownString;
   if (typeof record.sepPhased === 'string') cf.sepPhased = record.sepPhased;
   if (typeof record.sepUnphased === 'string') cf.sepUnphased = record.sepUnphased;
-  const data = record.data;
-  if (Array.isArray(data)) {
-    for (const entry of data) {
-      if (typeof entry === 'object' && entry !== null) {
-        rows.push(entry as WireCallRow);
-      }
-    }
-  }
   return cf;
 }
 

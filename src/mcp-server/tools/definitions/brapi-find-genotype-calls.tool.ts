@@ -22,7 +22,10 @@ import {
   getCanvasBridge,
   type RegisterDataframeInput,
 } from '@/services/canvas-bridge/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import {
@@ -31,6 +34,7 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   inlineTrimNotice,
   NonBlankString,
   renderDataframeHandle,
@@ -39,6 +43,7 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   selectInlineRows,
+  summarizeDistributions,
   toDataframeHandle,
 } from '../shared/find-helpers.js';
 import {
@@ -64,7 +69,7 @@ const OutputSchema = z.object({
   hasMore: z
     .boolean()
     .describe(
-      'True when the pull stopped early: the deployment pull limit fired (`truncated`), or time for upstream requests ran out before the last page (`warnings` says so). Unlike the filter finders, it ignores the inline cut — shown and cap report that.',
+      'True if the pull stopped at its limit, deadline or an inconsistent page. See warnings for the reason. The inline preview has separate shown and cap fields.',
     ),
   callFormatting: z
     .object({
@@ -98,7 +103,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Variant set ID → count of calls from that set.'),
     })
-    .describe('Value frequency per field across the full collected call set.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'Every collected call, staged when results[] holds fewer rows than were collected.',
   ),
@@ -138,7 +144,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_genotype_calls.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_genotype_calls.',
       thrownBy: 'service',
     },
     {
@@ -146,7 +152,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -158,6 +164,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -172,7 +179,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_genotype_calls.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_genotype_calls.',
       thrownBy: 'service',
     },
     {
@@ -180,15 +187,33 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_genotype_calls.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_genotype_calls.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_genotype_calls.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_genotype_calls.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_genotype_calls.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -269,8 +294,14 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       .number()
       .int()
       .nonnegative()
+      .describe('Calls retained across all accepted pages after scope verification.'),
+    upstreamTotalCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
       .describe(
-        'Total calls collected across all pages (below the upstream total when `hasMore` is true: the deployment-wide pull limit fired, or the upstream deadline ended the pull).',
+        'Upstream call count before the pull limit and local scope checks, when reported on a capped pull.',
       ),
     returnedCount: z.number().int().nonnegative().describe('Length of results[].'),
     appliedFilters: z
@@ -306,6 +337,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
   },
 
   enrichmentTrailer: {
+    upstreamTotalCount: { label: 'Upstream total' },
     appliedFilters: {
       render: (filters) => {
         const entries = Object.entries(filters);
@@ -419,11 +451,19 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
 
     ctx.enrich({
       totalCount: collected.rows.length,
+      ...(collected.upstreamTotalCount !== undefined && {
+        upstreamTotalCount: collected.upstreamTotalCount,
+      }),
       returnedCount: inline.rows.length,
       appliedFilters,
       warnings,
     });
-    if (collected.rows.length === 0) ctx.enrich.notice(NO_MATCHING_CALLS_NOTICE);
+    if (collected.rows.length === 0)
+      ctx.enrich.notice(
+        stoppedEarly || collected.truncated
+          ? 'No matching calls were verified before the pull stopped. See warnings.'
+          : NO_MATCHING_CALLS_NOTICE,
+      );
     /**
      * The output's own `truncated` means the pull cap fired, so the inline cut is
      * disclosed through shown / cap and the notice, not ctx.enrich.truncated.
@@ -440,7 +480,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       results: inline.rows,
       hasMore: collected.truncated || stoppedEarly,
       callFormatting: collected.callFormatting,
-      distributions,
+      ...summarizeDistributions(distributions),
       truncated: collected.truncated,
     };
     if (dataframeHandle) result.dataframe = dataframeHandle;
@@ -468,7 +508,8 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
     lines.push('');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderCallRows(result));

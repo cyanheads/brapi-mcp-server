@@ -5,8 +5,12 @@
 
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { brapiGermplasmResource } from '@/mcp-server/resources/definitions/brapi-germplasm.resource.js';
+import { brapiStudyResource } from '@/mcp-server/resources/definitions/brapi-study.resource.js';
 import { brapiVariableResource } from '@/mcp-server/resources/definitions/brapi-variable.resource.js';
+import { brapiFindGenotypeCalls } from '@/mcp-server/tools/definitions/brapi-find-genotype-calls.tool.js';
 import { brapiFindGermplasm } from '@/mcp-server/tools/definitions/brapi-find-germplasm.tool.js';
 import { brapiFindVariables } from '@/mcp-server/tools/definitions/brapi-find-variables.tool.js';
 import { brapiGetGermplasm } from '@/mcp-server/tools/definitions/brapi-get-germplasm.tool.js';
@@ -35,6 +39,44 @@ describe('client error contracts', () => {
     initOntologyResolver();
   });
   afterEach(resetTestServices);
+  it('exposes only validated status messages on the raw GET error wire', async () => {
+    const ctx = await connect();
+    fetcher.mockImplementation(async () => {
+      throw await httpErrorFromResponse(
+        jsonResponse(
+          {
+            metadata: {
+              status: [
+                { message: 'Required *filter*' },
+                { message: 'Bearer private' },
+                { message: 'Also required' },
+              ],
+            },
+            other: 'hidden',
+          },
+          400,
+        ),
+      );
+    });
+    const definition = {
+      ...brapiRawGet,
+      handler: (args, contractCtx) =>
+        brapiRawGet.handler(args, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiRawGet;
+    const result = await runWireContract(definition, { path: '/germplasm' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'upstream_bad_request',
+          upstreamMessage: 'Required *filter*\nAlso required',
+        },
+      },
+    });
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+    expect(text).toContain('Required \\*filter\\*');
+    expect(text).toContain('Also required');
+    expect(JSON.stringify(result)).not.toMatch(/hidden|private/);
+  });
   async function connect(serverName = 'Test', service = 'germplasm', methods = ['GET']) {
     fetcher.mockImplementation(async (url: string) =>
       pathnameOf(url).endsWith('/serverinfo')
@@ -46,6 +88,75 @@ describe('client error contracts', () => {
     fetcher.mockReset();
     return ctx;
   }
+  it('reports missing required services on both surfaces', async () => {
+    const ctx = await connect('Test', 'other');
+    const definition = {
+      ...brapiGetGermplasm,
+      handler: (input, contractCtx) =>
+        brapiGetGermplasm.handler(input, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiGetGermplasm;
+    const result = await runToolContract(definition, { germplasmDbId: 'missing' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'service_unsupported',
+          recovery: { hint: expect.stringContaining('brapi_server_info') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('service_unsupported');
+    expect(JSON.stringify(result.content)).toContain('brapi_server_info');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing POST method even when GET is available', async () => {
+    const ctx = await connect('Test', 'search/calls');
+    const definition = {
+      ...brapiFindGenotypeCalls,
+      handler: (input, contractCtx) =>
+        brapiFindGenotypeCalls.handler(input, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiFindGenotypeCalls;
+    const result = await runToolContract(definition, { variantSetDbId: 'absent' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'service_unsupported',
+          requestedMethod: 'POST',
+          recovery: { hint: expect.stringContaining('brapi_server_info') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('brapi_server_info');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('propagates unsupported services through both singleton resources', async () => {
+    const { state } = await connect('Test', 'other');
+    const study = {
+      ...brapiStudyResource,
+      handler: (params, ctx) => brapiStudyResource.handler(params, { ...ctx, state }),
+    } satisfies typeof brapiStudyResource;
+    const germplasm = {
+      ...brapiGermplasmResource,
+      handler: (params, ctx) => brapiGermplasmResource.handler(params, { ...ctx, state }),
+    } satisfies typeof brapiGermplasmResource;
+    for (const [resource, uri] of [
+      [study, 'brapi://study/s'],
+      [germplasm, 'brapi://germplasm/g'],
+    ] as const) {
+      expect(resource.errors?.map((e) => e.reason)).toContain('service_unsupported');
+      expect(await readResourceError(resource, uri)).toMatchObject({
+        code: -32007,
+        data: {
+          reason: 'service_unsupported',
+          recovery: { hint: expect.stringContaining('brapi_server_info') },
+        },
+      });
+    }
+  });
+
   it('characterizes singleton 404 translation and empty raw results', async () => {
     const ctx = await connect();
     fetcher.mockImplementation(async () => {
@@ -202,6 +313,16 @@ describe('client error contracts', () => {
     ]);
     for (const definition of [...readOnlyToolDefinitions, ...writeToolDefinitions]) {
       const reasons = definition.errors?.map((e) => e.reason) ?? [];
+      expect(reasons.includes('service_unsupported'), definition.name).toBe(
+        [
+          'brapi_get_study',
+          'brapi_get_germplasm',
+          'brapi_find_genotype_calls',
+          'brapi_export_genotype_matrix',
+          'brapi_germplasm_performance',
+          'brapi_walk_pedigree',
+        ].includes(definition.name),
+      );
       expect(reasons.includes('upstream_not_found'), definition.name).toBe(
         with404.has(definition.name),
       );

@@ -9,10 +9,16 @@
  */
 
 import { type Context, type HandlerContext, tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  type McpError,
+  requestCancelled,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
 import {
   type BrapiClient,
+  callDeadlineAt,
   getBrapiClient,
   isDialectAllDropped,
 } from '@/services/brapi-client/index.js';
@@ -38,6 +44,7 @@ import {
   companionRequestOptions,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
@@ -63,11 +70,15 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  stagedDataframeNotice,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
 import {
   collectEmbeddedObservations,
+  describeError,
   type RawObservationRow,
+  recoverableObservationError,
   seasonLabel,
 } from '../shared/observations.js';
 import { paginationBound } from '../shared/pagination.js';
@@ -146,7 +157,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Season label → count of observations in that season.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -191,6 +203,49 @@ const SERVER_TO_USER: Record<string, string> = {
   observationTimeStampRangeEnd: 'timestampTo',
 };
 
+const CalendarDay = z.iso.date();
+const Instant = z.iso.datetime({ offset: true });
+const TIMESTAMP_HINT =
+  'Use an ISO 8601 date or date-time, for example 2024-02-29 or 2024-02-29T10:30:00Z.';
+/** Date, time, seconds, offset hours and offset minutes. SGN appends Z after an offset, so the offset wins. */
+const TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(?:Z|([+-]\d{2})(?::?(\d{2}))?Z?)?$/i;
+
+/**
+ * Epoch milliseconds of a date bound or a row's timestamp. A missing zone is
+ * UTC on every host. The calendar and clock ranges are checked on the canonical form.
+ */
+function observationTime(value: unknown, endOfDay = false): number | undefined {
+  if (typeof value !== 'string') return;
+  if (CalendarDay.safeParse(value).success) return Date.parse(value) + (endOfDay ? 86_399_999 : 0);
+  const [, day, time, seconds = ':00', hours, minutes = '00'] = TIMESTAMP.exec(value) ?? [];
+  const instant = `${day}T${time}${seconds}${hours ? `${hours}:${minutes}` : 'Z'}`;
+  return day && Instant.safeParse(instant).success ? Date.parse(instant) : undefined;
+}
+
+const DAY_MS = 86_400_000;
+const FIRST_DAY = Date.parse('0001-01-01');
+const LAST_DAY = Date.parse('9999-12-31');
+
+/**
+ * Whole-day bounds for a dialect with `observationDayBounds`: one day wider on
+ * each side, since a server's day can differ from the UTC day, and always a
+ * pair, since one bound alone is ignored.
+ */
+function dayBounds(from: number | undefined, to: number | undefined) {
+  const day = (time: number) =>
+    new Date(Math.min(Math.max(time, FIRST_DAY), LAST_DAY)).toISOString().slice(0, 10);
+  return {
+    observationTimeStampRangeStart: day(from === undefined ? FIRST_DAY : from - DAY_MS),
+    observationTimeStampRangeEnd: day(to === undefined ? LAST_DAY : to + DAY_MS),
+  };
+}
+
+const TimestampInput = NonBlankString.refine(
+  (value) => observationTime(value) !== undefined,
+  TIMESTAMP_HINT,
+).optional();
+
 const InputSchema = z.object({
   alias: AliasInput,
   studies: z.array(NonBlankString).optional().describe('Filter by studyDbIds.'),
@@ -205,10 +260,12 @@ const InputSchema = z.object({
     .array(NonBlankString)
     .optional()
     .describe('Observation unit level (plot, plant, field, etc.).'),
-  timestampFrom: NonBlankString.optional().describe(
-    'ISO 8601 start of the observation-time window.',
+  timestampFrom: TimestampInput.describe(
+    'Inclusive ISO 8601 lower bound. Dates and times without offsets use UTC.',
   ),
-  timestampTo: NonBlankString.optional().describe('ISO 8601 end of the observation-time window.'),
+  timestampTo: TimestampInput.describe(
+    'Inclusive ISO 8601 upper bound. A date includes its entire UTC day.',
+  ),
   loadLimit: LoadLimitInput,
   extraFilters: ExtraFiltersInput,
 });
@@ -254,7 +311,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_observations.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_observations.',
       thrownBy: 'service',
     },
     {
@@ -262,7 +319,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -288,7 +345,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_observations.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_observations.',
       thrownBy: 'service',
     },
     {
@@ -296,15 +353,33 @@ export const brapiFindObservations = tool('brapi_find_observations', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_observations.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_observations.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_observations.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_observations.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_observations.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -344,6 +419,8 @@ export const brapiFindObservations = tool('brapi_find_observations', {
     programDbIds: 'programs',
     trialDbId: 'trials',
     trialDbIds: 'trials',
+    observationTimeStampRangeStart: 'timestampFrom',
+    observationTimeStampRangeEnd: 'timestampTo',
   },
   output: OutputSchema,
 
@@ -363,7 +440,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
     appliedFilters: z
       .record(z.string(), z.unknown())
       .describe(
-        'Upstream filter map, or separate upstreamRequests and clientSide criteria for embedded-unit collection.',
+        'Upstream filter map, or separate upstreamRequests and clientSide criteria when rows are also checked here.',
       ),
     refinementHint: z
       .string()
@@ -398,7 +475,8 @@ export const brapiFindObservations = tool('brapi_find_observations', {
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderObservationsRows(result));
@@ -432,14 +510,6 @@ export async function findObservations(
   const bridge = getCanvasBridge();
   const config = getServerConfig();
 
-  const connection = await requireRegisteredConnection(ctx, input.alias);
-
-  const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
-  if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
-  const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
-
-  const dialect = await resolveDialect(connection, ctx, capabilityLookup);
-
   const warnings: string[] = [];
   const merged = mergeFilters(
     {
@@ -459,10 +529,36 @@ export async function findObservations(
     warnings,
   );
 
+  const from = observationTime(merged.observationTimeStampRangeStart);
+  const to = observationTime(merged.observationTimeStampRangeEnd, true);
+  if (
+    (merged.observationTimeStampRangeStart !== undefined && from === undefined) ||
+    (merged.observationTimeStampRangeEnd !== undefined && to === undefined)
+  ) {
+    throw validationError(TIMESTAMP_HINT);
+  }
+  const exactRange = {
+    ...(from !== undefined && { observationTimeStampRangeStart: new Date(from).toISOString() }),
+    ...(to !== undefined && { observationTimeStampRangeEnd: new Date(to).toISOString() }),
+  };
+  Object.assign(merged, exactRange);
+
+  const connection = await requireRegisteredConnection(ctx, input.alias);
+
+  const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
+  if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
+  const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
+
+  const dialect = await resolveDialect(connection, ctx, capabilityLookup);
+
   if (input.germplasm?.length && Object.hasOwn(merged, 'germplasmDbId')) {
     delete merged.germplasmDbId;
     warnings.push('extraFilters.germplasmDbId was overridden by the named germplasm filter.');
   }
+  const hasTimeRange = from !== undefined || to !== undefined;
+  const checkTimes = hasTimeRange && dialect.observationDayBounds === true;
+  /** The merged filters as this server reads them. */
+  const requested = checkTimes ? { ...merged, ...dayBounds(from, to) } : merged;
   const studyIds = scopeIds(merged.studyDbIds ?? merged.studyDbId);
   const germplasmIds = scopeIds(merged.germplasmDbIds ?? merged.germplasmDbId);
   const embeddedRoute =
@@ -471,8 +567,8 @@ export async function findObservations(
   const fallbackGermplasm =
     !embeddedRoute && germplasmIds.length ? new Set(germplasmIds) : undefined;
   const adapted = embeddedRoute
-    ? { filters: merged, requiresEscalation: false }
-    : applyDialectFiltersOrFail(ctx, dialect, 'observations', merged, warnings);
+    ? { filters: requested, requiresEscalation: false }
+    : applyDialectFiltersOrFail(ctx, dialect, 'observations', requested, warnings);
   const filters = adapted.filters;
   const hasAnchor = [
     'studyDbId',
@@ -491,7 +587,7 @@ export async function findObservations(
         dialect,
         endpoint: 'observations',
         filters,
-        searchBody: merged,
+        searchBody: requested,
         warnings,
         ...(!hasAnchor && { getFanoutPreflightMaxTotal: PREFLIGHT_BULK_THRESHOLD }),
         ...(adapted.requiresEscalation ? { requiresEscalation: true } : {}),
@@ -534,50 +630,112 @@ export async function findObservations(
   let firstPage: Awaited<ReturnType<typeof loadObservations>> | undefined;
   let bulkPullSkipped = false;
   let embeddedPartial = false;
+  let undated = 0;
+  const undatedIds = new Set<string>();
+  /** Check one row against the exact bounds. A row whose time can't be read is counted once and left out. */
+  const inTimeRange = (row: { observationDbId?: unknown; observationTimeStamp?: unknown }) => {
+    if (!hasTimeRange) return true;
+    const time = observationTime(row.observationTimeStamp);
+    if (time === undefined) {
+      const id = asString(row.observationDbId);
+      if (!id || !undatedIds.has(id)) undated++;
+      if (id) undatedIds.add(id);
+      return false;
+    }
+    return (from === undefined || time >= from) && (to === undefined || time <= to);
+  };
   const embeddedRequests: Record<string, unknown>[] = [];
   if (embeddedRoute) {
     const rows: Record<string, unknown>[] = [];
     const seen = new Set<string>();
     const anchors = studyIds.length ? studyIds : germplasmIds;
+    const key = studyIds.length ? 'studyDbIds' : 'germplasmDbIds';
+    const deadline = callDeadlineAt(ctx, config.callDeadlineMs);
     let pagesFetched = 0;
-    for (const [index, id] of anchors.entries()) {
-      const unitFilters = studyIds.length
-        ? { ...merged, studyDbIds: [id] }
-        : { germplasmDbIds: [id] };
-      const pulled = await collectEmbeddedObservations({
-        client,
-        connection,
-        config,
-        ctx,
-        dialect,
-        filters: unitFilters,
-        loadLimit: MAX_SPILLOVER_ROWS - rows.length,
-        pageLimit: MAX_SPILLOVER_PAGES - pagesFetched,
-        warnings,
-        keep: (row) =>
-          !seen.has(row.observationDbId ?? '') && matchesEmbeddedObservation(row, merged),
-      });
-      embeddedRequests.push(pulled.appliedFilters);
-      pagesFetched += pulled.pagesFetched;
-      embeddedPartial ||= pulled.truncation !== undefined;
-      for (const row of pulled.rawRows) {
-        const id = row.observationDbId;
-        if (typeof id === 'string' && id.length > 0) {
-          if (seen.has(id)) continue;
-          seen.add(id);
+    let next = 0;
+    let failure: McpError | undefined;
+    const claimPage = () => {
+      if (pagesFetched >= MAX_SPILLOVER_PAGES) return false;
+      pagesFetched++;
+      return true;
+    };
+    while (
+      next < anchors.length &&
+      rows.length < MAX_SPILLOVER_ROWS &&
+      pagesFetched < MAX_SPILLOVER_PAGES
+    ) {
+      if (next > 0 && Date.now() >= deadline) break;
+      const width = Math.min(config.maxConcurrentRequests, MAX_SPILLOVER_PAGES - pagesFetched);
+      const batch = anchors.slice(next, next + width);
+      const pulls = await Promise.allSettled(
+        batch.map(async (id) => {
+          const filters = studyIds.length
+            ? { ...requested, studyDbIds: [id] }
+            : { germplasmDbIds: [id] };
+          const notes: string[] = [];
+          const pull = await collectEmbeddedObservations({
+            client,
+            connection,
+            config,
+            ctx,
+            dialect,
+            filters,
+            loadLimit: MAX_SPILLOVER_ROWS - rows.length,
+            claimPage,
+            warnings: notes,
+            keep(row) {
+              return (
+                !seen.has(row.observationDbId ?? '') &&
+                matchesEmbeddedObservation(row, merged) &&
+                inTimeRange(row)
+              );
+            },
+          });
+          return { pull, notes };
+        }),
+      );
+      if (ctx.signal.aborted)
+        throw requestCancelled('Observation collection cancelled by the caller.');
+      next += batch.length;
+      for (const [i, outcome] of pulls.entries()) {
+        const id = batch[i];
+        if (outcome.status === 'rejected') {
+          const error: unknown = outcome.reason;
+          if (!recoverableObservationError(error)) throw error;
+          failure ??= error;
+          embeddedPartial = true;
+          warnings.push(
+            `Failed to read ${key} '${id}' (${describeError(error)}). Retry this ID separately.`,
+          );
+          continue;
         }
-        rows.push(normalizeRow ? normalizeRow(row) : row);
+        const { pull, notes } = outcome.value;
+        embeddedRequests.push(pull.appliedFilters);
+        warnings.push(...notes);
+        let partial = !!pull.truncation;
+        for (const row of pull.rawRows) {
+          if (row.observationDbId && seen.has(row.observationDbId)) continue;
+          if (rows.length >= MAX_SPILLOVER_ROWS) {
+            partial = true;
+            break;
+          }
+          if (row.observationDbId) seen.add(row.observationDbId);
+          rows.push(normalizeRow ? normalizeRow(row) : row);
+        }
+        if (partial) {
+          embeddedPartial = true;
+          warnings.push(
+            `Incomplete ${key} '${id}'. Retry this ID separately with narrower filters.`,
+          );
+        }
       }
-      if (
-        index < anchors.length - 1 &&
-        (rows.length >= MAX_SPILLOVER_ROWS || pagesFetched >= MAX_SPILLOVER_PAGES)
-      ) {
-        embeddedPartial = true;
-        warnings.push(
-          `Embedded observation collection reached its ${MAX_SPILLOVER_ROWS}-row or ${MAX_SPILLOVER_PAGES}-page budget; ${anchors.length - index - 1} remaining ${studyIds.length ? 'studies' : 'germplasm IDs'} were not processed.`,
-        );
-        break;
-      }
+    }
+    if (!embeddedRequests.length && failure) throw failure;
+    if (next < anchors.length) {
+      embeddedPartial = true;
+      warnings.push(
+        `Collection budget exhausted. Retry unprocessed ${key}: ${JSON.stringify(anchors.slice(next))}.`,
+      );
     }
     firstPage = {
       rows,
@@ -615,6 +773,8 @@ export async function findObservations(
   }
   firstPage ??= await loadObservations(loadLimit);
 
+  /** Checks this route needs beyond what the server filtered. Embedded rows are already checked. */
+  const checkRowTimes = checkTimes && !embeddedRoute;
   const spill = await maybeSpill({
     /** A skipped bulk pull works from the preflight page alone — no walk; the upstream total keeps hasMore honest. */
     firstPage: bulkPullSkipped ? { ...firstPage, hasMore: false } : firstPage,
@@ -631,14 +791,17 @@ export async function findObservations(
     bridge,
     warnings,
     collectOnly,
+    stagePartial: embeddedPartial,
     ...(embeddedPartial
       ? { preloadedStopReason: 'embedded observation scan stopped early (see warnings)' }
       : bulkPullSkipped && firstPage.totalCount === undefined
         ? { preloadedStopReason: 'preflight skipped the bulk observation pull' }
         : {}),
-    ...(fallbackGermplasm && {
+    ...((fallbackGermplasm || checkRowTimes) && {
       rowFilter: (row: Record<string, unknown>) =>
-        typeof row.germplasmDbId === 'string' && fallbackGermplasm.has(row.germplasmDbId),
+        (!fallbackGermplasm ||
+          (typeof row.germplasmDbId === 'string' && fallbackGermplasm.has(row.germplasmDbId))) &&
+        (!checkRowTimes || inTimeRange(row)),
     }),
     ...(normalizeRow ? { normalizeRow } : {}),
     spillRequestOptions: {
@@ -647,10 +810,15 @@ export async function findObservations(
     },
   });
   const { fullRows, dataframe, results, rowsScanned, scanComplete, hasMore } = spill;
-  if (fallbackGermplasm && (!scanComplete || fullRows.length < rowsScanned)) {
-    const scannedOf = firstPage.totalCount === undefined ? '' : ` of ${firstPage.totalCount}`;
+  if (undated)
     warnings.push(
-      `Germplasm checked client-side: ${fullRows.length} matched among ${rowsScanned}${scannedOf} observation rows scanned.${scanComplete ? '' : ' Remaining rows were not checked.'}`,
+      `Excluded ${undated} observation(s) with missing or unusable timestamps. Use seasons to filter by growing season.`,
+    );
+  if ((fallbackGermplasm || checkRowTimes) && (!scanComplete || fullRows.length < rowsScanned)) {
+    const scannedOf = firstPage.totalCount === undefined ? '' : ` of ${firstPage.totalCount}`;
+    const checked = fallbackGermplasm ? `Germplasm${checkRowTimes ? ' and times' : ''}` : 'Times';
+    warnings.push(
+      `${checked} checked client-side: ${fullRows.length} matched among ${rowsScanned}${scannedOf} observation rows scanned.${scanComplete ? '' : ' Remaining rows were not checked.'}`,
     );
   }
 
@@ -689,7 +857,9 @@ export async function findObservations(
   ]);
 
   const totalCount =
-    embeddedRoute || fallbackGermplasm ? fullRows.length : (firstPage.totalCount ?? rowsScanned);
+    embeddedRoute || fallbackGermplasm || checkRowTimes
+      ? fullRows.length
+      : (firstPage.totalCount ?? rowsScanned);
   const refinementHint = buildRefinementHint(spill, distributions, {
     availableFilters: [
       'studies',
@@ -710,7 +880,12 @@ export async function findObservations(
 
   const appliedFilters = embeddedRoute
     ? { upstreamRequests: embeddedRequests, clientSide: merged }
-    : appliedFindFilters(route);
+    : checkRowTimes
+      ? {
+          upstreamRequests: [appliedFindFilters(route)],
+          clientSide: exactRange,
+        }
+      : appliedFindFilters(route);
   ctx.enrich({
     totalCount,
     returnedCount: results.length,
@@ -718,23 +893,27 @@ export async function findObservations(
     warnings,
     ...(refinementHint ? { refinementHint } : {}),
   });
-  if (results.length === 0)
+  if (results.length === 0) {
     ctx.enrich.notice(
-      warnings.length > 0
-        ? 'No rows returned. Check the warnings above for filter issues, or broaden your filters.'
-        : 'No observations matched the applied filters. Try broadening your filters.',
+      undated
+        ? 'Observation dates could not be verified for all eligible rows. Try seasons instead.'
+        : warnings.length > 0
+          ? 'No rows returned. Check the warnings above for filter issues, or broaden your filters.'
+          : 'No observations matched the applied filters. Try broadening your filters.',
     );
+  }
   discloseInlineTrim(ctx, spill, loadLimit);
-  if (embeddedPartial)
+  if (embeddedPartial) {
     ctx.enrich.notice(
-      'Embedded observation coverage is partial. Inspect warnings and retry with a narrower scope.',
+      `Embedded observation coverage is partial. Retry the IDs in warnings.${dataframe && !spill.inlineBound ? ` ${stagedDataframeNotice([dataframe])}` : ''}`,
     );
+  }
 
   const result: Output = {
     alias: connection.alias,
     results: results as z.infer<typeof ObservationRowSchema>[],
     hasMore,
-    distributions,
+    ...summarizeDistributions(distributions),
   };
   if (dataframe) result.dataframe = dataframe;
   return result;
@@ -778,19 +957,6 @@ function matchesEmbeddedObservation(
     )
       return false;
   }
-  const timestamp = row.observationTimeStamp;
-  if (
-    filters.observationTimeStampRangeStart !== undefined &&
-    (typeof timestamp !== 'string' ||
-      !(Date.parse(timestamp) >= Date.parse(String(filters.observationTimeStampRangeStart))))
-  )
-    return false;
-  if (
-    filters.observationTimeStampRangeEnd !== undefined &&
-    (typeof timestamp !== 'string' ||
-      !(Date.parse(timestamp) <= Date.parse(String(filters.observationTimeStampRangeEnd))))
-  )
-    return false;
   return true;
 }
 

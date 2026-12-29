@@ -17,6 +17,7 @@ import {
   initTestServices,
   jsonResponse,
   resetTestServices,
+  runWireContract,
   TEST_CONFIG,
 } from './_tool-test-helpers.js';
 
@@ -74,7 +75,7 @@ async function setup(serverName = 'Test', units = true) {
 it('pools observations from two contributing studies with counts and no unit request', async () => {
   const { fetcher, definition, register } = await setup();
   fetcher.mockImplementation(async (url) =>
-    page([observation(new URL(url).searchParams.get('studyDbIds') ?? '')]),
+    page([observation(new URL(url).searchParams.get('studyDbId') ?? '')]),
   );
   const run = await runToolContract(definition, { studies: ['s', 't'] });
   expect(run.structuredContent).toMatchObject({ warnings: [pooling], countLegend: { v: 'n_v' } });
@@ -94,11 +95,11 @@ it.each([['s'], ['s', 'empty'], ['s', 's']])(
   },
 );
 
-it('joins by study and unit after primary collection and reuses a lookup for duplicate requests', async () => {
+it('collects each distinct study once before joining by study and unit', async () => {
   const { fetcher, definition, register } = await setup();
   fetcher.mockImplementation(async (url) => {
     const u = new URL(url);
-    const id = u.searchParams.get('studyDbIds') ?? '';
+    const id = u.searchParams.get('studyDbId') ?? '';
     if (u.pathname.endsWith('/observations')) return page([observation(id), observation(id, 'v')]);
     if (u.searchParams.get('page') === '0') return page([unit('wrong'), unit(id, 'v', '07')], 3);
     return page([unit(id, 'u', id === 's' ? 0 : 2)], 3);
@@ -114,7 +115,7 @@ it('joins by study and unit after primary collection and reuses a lookup for dup
   });
   expect(firstText(run.content)).toContain('`block` → block');
   expect(register.mock.calls[0]?.[1].rows).toMatchObject(
-    ['s', 't', 's'].flatMap((studyDbId) => [
+    ['s', 't'].flatMap((studyDbId) => [
       {
         studyDbId,
         observationUnitDbId: 'u',
@@ -132,13 +133,124 @@ it('joins by study and unit after primary collection and reuses a lookup for dup
   expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname.split('/').at(-1))).toEqual([
     'observations',
     'observations',
-    'observations',
     'observationunits',
     'observationunits',
     'observationunits',
     'observationunits',
   ]);
 });
+
+it('deduplicates alias inputs and failed pulls in order, including provenance', async () => {
+  const { fetcher, definition, register } = await setup('Test', false);
+  fetcher.mockImplementation(async (url) => {
+    const params = new URL(url).searchParams;
+    const study = params.get('studyDbId') ?? params.get('studyDbIds') ?? '';
+    return study === 'bad'
+      ? jsonResponse({}, 503)
+      : page([observation(study), { ...observation(study), value: study === 's' ? '10' : '2' }]);
+  });
+  const run = await runWireContract(definition, { studyDbIds: ['s', 'bad', 't', 's', 'bad'] });
+  const studies = ['s', 'bad', 't'];
+  expect(run.structuredContent).toMatchObject({
+    studies,
+    observationCount: 4,
+    coverage: { partial: true, studies: studies.map((studyDbId) => ({ studyDbId })) },
+  });
+  expect(firstText(run.content).match(/observation pull failed/g)).toHaveLength(1);
+  expect(register.mock.calls[0]?.[1]).toMatchObject({
+    query: { studies },
+    rows: [{ v: 3, n_v: 4 }],
+  });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+it.each(['mean', 'median', 'first'] as const)(
+  'excludes blanks from the wide %s including all-blank cells',
+  async (aggregate) => {
+    const { fetcher, definition, register } = await setup();
+    fetcher.mockImplementation(async () =>
+      page(
+        ['', '10', ' \t'].map((value, i) => ({
+          ...observation(),
+          observationVariableDbId: i === 2 ? 'empty' : 'v',
+          value,
+        })),
+      ),
+    );
+    const run = await runToolContract(definition, { studies: ['s'], aggregate });
+    expect(register.mock.calls[0]?.[1].rows).toMatchObject([
+      { v: aggregate === 'first' ? '10' : 10, n_v: 1, empty: null, n_empty: 0 },
+    ]);
+    expect(run.structuredContent).toMatchObject({
+      observationCount: 3,
+      warnings: [expect.stringContaining('Excluded 2 blank')],
+    });
+    expect(firstText(run.content)).toContain('Excluded 2 blank');
+  },
+);
+
+it('keeps resolved design without a scan warning when later units remain unseen', async () => {
+  const { fetcher, definition, register } = await setup();
+  fetcher
+    .mockImplementationOnce(async () => page([observation(), observation('s', 'v')]))
+    .mockImplementationOnce(async () => page([unit(), unit('s', 'v')], 10));
+  const run = await runToolContract(definition, { studies: ['s'], shape: 'long', loadLimit: 2 });
+  expect(run.structuredContent).toMatchObject({ coverage: { partial: false }, warnings: [] });
+  expect(firstText(run.content)).not.toContain('lookup stopped');
+  expect(register.mock.calls[0]?.[1].rows).toMatchObject([{ block: 'b1' }, { block: 'b1' }]);
+});
+
+it.each(['long', 'all'] as const)(
+  'uses raw variable IDs and nullable labels for %s',
+  async (mode) => {
+    const { fetcher, definition, register } = await setup();
+    const base = { ...observation(), observationVariableDbId: '77223' };
+    fetcher.mockImplementation(async () =>
+      page([
+        {
+          ...base,
+          value: '',
+          observationVariableName: 'Height',
+          studyName: 'Trial',
+          locationDbId: 'A',
+          locationName: 'Farm',
+          observationUnitPosition: {
+            observationLevelRelationships: [{ levelName: 'studyName', levelCode: 1 }],
+          },
+        },
+        base,
+      ]),
+    );
+    const run = await runToolContract(definition, {
+      studies: ['s'],
+      ...(mode === 'long' ? { shape: 'long' as const } : { aggregate: 'all' as const }),
+    });
+    expect(run.structuredContent).toMatchObject({
+      variableLegend: { '77223': 'Height' },
+      designLegend: { studyName_2: 'studyName' },
+    });
+    expect(firstText(run.content)).toContain('`77223` → Height');
+    expect(register.mock.calls[0]?.[1].rows).toMatchObject([
+      {
+        replicateIndex: 0,
+        value: '',
+        studyName: 'Trial',
+        locationDbId: 'A',
+        locationName: 'Farm',
+        observationVariableName: 'Height',
+        studyName_2: 1,
+      },
+      {
+        replicateIndex: 1,
+        value: '0',
+        studyName: null,
+        locationDbId: null,
+        locationName: null,
+        observationVariableName: null,
+      },
+    ]);
+  },
+);
 
 it('keeps direct positions and nulls for sparse or conflicting levels without a lookup', async () => {
   const { fetcher, definition, register } = await setup();
@@ -258,6 +370,9 @@ it.each(['failed', 'repeated', 'empty', 'loadLimit', 'deadline'])(
       coverage: { partial: false },
       observationCount: 2,
     });
+    expect(matrix.output.parse(run.structuredContent).warnings).toEqual([
+      expect.stringContaining('unknown for 1 observation'),
+    ]);
     expect(firstText(run.content)).toContain(stop);
     expect(register.mock.calls[0]?.[1].rows).toMatchObject([{ block: 'b1' }, { block: null }]);
     expect(fetcher).toHaveBeenCalledTimes(['deadline', 'loadLimit'].includes(stop) ? 2 : 3);
@@ -335,7 +450,7 @@ it('does not add unit lookups to finders or performance summaries', async () => 
 it('warns when the shorter final page overlaps earlier unit identities', async () => {
   const { fetcher, definition, register } = await setup();
   fetcher
-    .mockImplementationOnce(async () => page([observation()]))
+    .mockImplementationOnce(async () => page([observation(), observation('s', 'missing')]))
     .mockImplementationOnce(async () =>
       jsonResponse(envelope({ data: [unit(), unit('s', 'x')] }, { totalCount: 3, pageSize: 2 })),
     )
@@ -343,7 +458,7 @@ it('warns when the shorter final page overlaps earlier unit identities', async (
       jsonResponse(envelope({ data: [unit('s', 'x')] }, { totalCount: 3, pageSize: 1 })),
     );
   const run = await runToolContract(definition, { studies: ['s'], shape: 'long' });
-  expect(register.mock.calls[0]?.[1].rows).toMatchObject([{ block: 'b1' }]);
+  expect(register.mock.calls[0]?.[1].rows).toMatchObject([{ block: 'b1' }, { block: null }]);
   expect(firstText(run.content)).toContain('overlap');
 });
 

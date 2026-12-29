@@ -52,8 +52,20 @@ describe('brapi_meta_analysis prompt', () => {
     expect(text).toContain('unanchored observation query stalled');
     expect(text).toContain('`brapi_germplasm_performance`');
     expect(text).toContain('contributing `studyDbIds`');
+    expect(text).toContain('perVariable[].studyDbIds');
+    expect(text).toContain('SELECT studyDbId, locationName, mean, n');
+    expect(text).toContain('coverage.partial');
     expect(text).toContain('studies: ["<studyDbId>"]');
     expect(text).toContain('germplasm');
+  });
+
+  it('collects the contributing studies from observations and reads the full set from the dataframe', async () => {
+    const args = schema.parse({ germplasmDbIds: 'g-1', traitName: 'Yield' });
+    const [message] = await brapiMetaAnalysis.generate(args);
+    expect.assert(message?.content.type === 'text');
+    const { text } = message.content;
+    expect(text).toContain('SELECT DISTINCT studyDbId, studyName');
+    expect(text).toContain('If `hasMore` is true');
   });
 
   it('reads past the top-10 ontologyCandidates through textMatchRank', async () => {

@@ -207,6 +207,9 @@ function createSgnFamilyDialect(id: string, label: string): BrapiDialect {
       normalizeRow: normalizeSgnRow,
     }),
     expandLocationCountryCodes: true,
+    observationDayBounds: true,
+    sgnNameSearch: true,
+    verifyImageList: true,
   };
 }
 
@@ -224,6 +227,11 @@ function createSgnFamilyDialect(id: string, label: string): BrapiDialect {
  */
 function normalizeSgnRow(endpoint: string, row: Record<string, unknown>): Record<string, unknown> {
   const normalized = stripNulls(row) as Record<string, unknown>;
+  if (endpoint === 'images' && Array.isArray(normalized.observationDbIds)) {
+    normalized.observationDbIds = normalized.observationDbIds.map((id) =>
+      Number.isSafeInteger(id) ? String(id) : id,
+    );
+  }
   if (endpoint === 'studies') {
     const additionalInfo = row.additionalInfo;
     if (additionalInfo !== undefined) normalized.additionalInfo = additionalInfo;

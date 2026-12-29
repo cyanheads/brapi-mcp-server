@@ -5,7 +5,8 @@
  * BrAPI doesn't define a spec-level bounding-box filter. On SGN servers,
  * country names also send ISO numeric and E.164 calling codes, and a row
  * matched only through one is checked against its own `countryName` before
- * the bbox. Standard find_* pattern: distributions + dataframe spillover.
+ * the bbox. A standard server that can only list locations takes no country
+ * filter, so its rows are compared by country here. Standard find_* pattern: distributions + dataframe spillover.
  *
  * @module mcp-server/tools/definitions/brapi-find-locations.tool
  */
@@ -18,7 +19,12 @@ import { resolveDialect } from '@/services/brapi-dialect/index.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
-import { resolveCountryName } from '@/services/iso-country/index.js';
+import { supportsMethod } from '@/services/capability-registry/supports-method.js';
+import {
+  type IsoCountry,
+  resolveCountryCode,
+  resolveCountryName,
+} from '@/services/iso-country/index.js';
 import {
   AliasInput,
   appliedFindFilters,
@@ -31,13 +37,13 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
   extractCoordinates,
   InlineTrimEnrichment,
   LoadLimitInput,
-  loadInitialFindPage,
   maybeSpill,
   mergeFilters,
   NonBlankString,
@@ -50,7 +56,9 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
+import { loadNamedRows } from '../shared/load-named-rows.js';
 import { literal } from '../shared/markdown-literals.js';
 
 const LocationRowSchema = z
@@ -106,7 +114,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Location type → count of locations of that type.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -188,7 +197,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_locations.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_locations.',
       thrownBy: 'service',
     },
     {
@@ -196,7 +205,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -222,7 +231,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_locations.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_locations.',
       thrownBy: 'service',
     },
     {
@@ -230,15 +239,33 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_locations.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_locations.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_locations.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_locations.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_locations.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -263,12 +290,17 @@ export const brapiFindLocations = tool('brapi_find_locations', {
   input: z.object({
     alias: AliasInput,
     locations: z.array(NonBlankString).optional().describe('Filter by locationDbIds.'),
-    locationNames: z.array(NonBlankString).optional().describe('Filter by display name.'),
+    locationNames: z
+      .array(NonBlankString)
+      .optional()
+      .describe(
+        'Filter by display name. SGN tries exact names first, then checks unresolved names as substrings in a bounded scan within the other filters. Ignores case, accents, spaces, dashes and underscores, retaining separators between digits.',
+      ),
     countryCodes: z
       .array(NonBlankString)
       .optional()
       .describe(
-        'Country codes sent as given: alphabetic codes are uppercased, numeric codes keep their spelling, and rows they match are never re-checked against countryName.',
+        'Country codes sent as given: alphabetic codes are uppercased, numeric codes keep their spelling, and rows they match are never re-checked against countryName. On a standard server without location search, rows are compared locally by country, so US also finds rows stored as USA.',
       ),
     countryNames: z
       .array(NonBlankString)
@@ -336,7 +368,9 @@ export const brapiFindLocations = tool('brapi_find_locations', {
     returnedCount: z.number().int().nonnegative().describe('Length of results[].'),
     appliedFilters: z
       .record(z.string(), z.unknown())
-      .describe('Filter map sent upstream (named filters plus extraFilters).'),
+      .describe(
+        'Effective filters, including country codes checked locally when search is unavailable.',
+      ),
     refinementHint: z
       .string()
       .optional()
@@ -427,6 +461,22 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       );
     }
 
+    const localCodes =
+      dialect.id === 'spec' &&
+      hasCountryRestriction &&
+      !supportsMethod(profile.supported['search/locations'], 'POST')
+        ? (Array.isArray(effectiveCodes) ? effectiveCodes : [effectiveCodes]).map(String)
+        : undefined;
+    const wantedCountries =
+      localCodes && new Set(localCodes.flatMap((code) => [code.trim(), countryKey(code)]));
+    let unreadableCountries = 0;
+    let excludedCountries = 0;
+    if (localCodes) {
+      delete merged.countryCodes;
+      warnings.push(
+        'GET /locations does not define countryCodes. Compared countries locally on the scanned rows, by countryCode or countryName.',
+      );
+    }
     const adapted = applyDialectFiltersOrFail(ctx, dialect, 'locations', merged, warnings);
     const filters = adapted.filters;
     const route = resolveFindRoute({
@@ -441,14 +491,17 @@ export const brapiFindLocations = tool('brapi_find_locations', {
 
     const loadLimit = input.loadLimit ?? config.loadLimit;
     const normalizeRow = dialectRowMapper<Record<string, unknown>>(dialect, 'locations');
-    const firstPage = await loadInitialFindPage<Record<string, unknown>>(
+    const firstPage = await loadNamedRows({
       client,
       connection,
       route,
       loadLimit,
       ctx,
-      normalizeRow ? { normalizeRow } : {},
-    );
+      normalizeRow,
+      warnings,
+      dialect,
+      resource: 'location',
+    });
 
     const coordinateAxisOrder = dialect.locationPointAxisOrder ?? 'spec';
     if (coordinateAxisOrder === 'swapped') {
@@ -461,9 +514,15 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       : undefined;
     // The country check runs first, so a row it drops never counts against the bbox.
     const rowFilter =
-      countryCheck || bboxFilter
-        ? (r: Record<string, unknown>) =>
-            (countryCheck?.keep(r) ?? true) && (bboxFilter?.(r) ?? true)
+      countryCheck || bboxFilter || wantedCountries
+        ? (r: Record<string, unknown>) => {
+            if (wantedCountries && !inCountries(r, wantedCountries)) {
+              excludedCountries++;
+              if (!rowCountry(r)) unreadableCountries++;
+              return false;
+            }
+            return (countryCheck?.keep(r) ?? true) && (bboxFilter?.(r) ?? true);
+          }
         : undefined;
 
     const spillInput: Parameters<typeof maybeSpill<Record<string, unknown>>>[0] = {
@@ -489,6 +548,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
     // dataframe and SQL surface see the same set, and results[] holds its
     // leading rows, not just the first upstream page's matches.
     const filteredFull = spill.fullRows;
+    firstPage.reportNames?.(filteredFull);
     const filteredReturned = spill.results;
 
     // Counts describe the rows the scan examined; rows past an incomplete scan
@@ -496,7 +556,11 @@ export const brapiFindLocations = tool('brapi_find_locations', {
     const { rowsScanned, scanComplete } = spill;
     const countryReport = countryCheck?.report();
     if (countryReport) warnings.push(...countryReport.warnings);
-    const bboxScanned = rowsScanned - (countryReport?.dropped ?? 0);
+    if (unreadableCountries)
+      warnings.push(
+        `Excluded ${unreadableCountries} location(s) whose countryCode and countryName name no ISO 3166-1 country, so they could not be compared.`,
+      );
+    const bboxScanned = rowsScanned - (countryReport?.dropped ?? 0) - excludedCountries;
     const upstreamTotal = firstPage.totalCount;
     const scope = scanComplete
       ? ''
@@ -516,8 +580,14 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       locationType: computeDistribution(filteredFull, (r) => asString(r.locationType)),
     };
 
-    const appliedFilters = appliedFindFilters(route);
-    const sentCodes = appliedFilters.countryCodes ?? appliedFilters.countryCode;
+    const appliedFilters: Record<string, unknown> = {
+      ...appliedFindFilters(route),
+      ...(localCodes && { countryCodes: localCodes }),
+    };
+    // Rows compared here need no check that the server honored the filter.
+    const sentCodes = localCodes
+      ? undefined
+      : (appliedFilters.countryCodes ?? appliedFilters.countryCode);
     const requestedCountryCodes = (Array.isArray(sentCodes) ? sentCodes : [sentCodes]).filter(
       (code): code is string | number =>
         typeof code === 'number' || (typeof code === 'string' && code.length > 0),
@@ -532,7 +602,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
         paramName: 'countryCodes',
         requestedValues: requestedCountryCodes,
         distribution: distributions.countryCode,
-        caseInsensitive: true,
+        normalize: countryKey,
         requireEveryRowMatch: true,
       },
       {
@@ -557,7 +627,9 @@ export const brapiFindLocations = tool('brapi_find_locations', {
     }
 
     const totalCount =
-      bbox || countryCheck ? filteredFull.length : (firstPage.totalCount ?? spill.rowsScanned);
+      bbox || countryCheck || localCodes
+        ? filteredFull.length
+        : (firstPage.totalCount ?? spill.rowsScanned);
     const refinementHint = buildRefinementHint(spill, distributions, {
       availableFilters: [
         'locations',
@@ -589,7 +661,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       alias: connection.alias,
       results: filteredReturned as z.infer<typeof LocationRowSchema>[],
       hasMore: spill.hasMore,
-      distributions,
+      ...summarizeDistributions(distributions),
       coordinateAxisOrder,
     };
     if (spill.dataframe) result.dataframe = spill.dataframe;
@@ -612,7 +684,8 @@ export const brapiFindLocations = tool('brapi_find_locations', {
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderLocationsRows(result));
@@ -827,6 +900,33 @@ function numericCountryCheck(
       return { dropped: droppedCount, warnings };
     },
   };
+}
+
+/** One key per country for every ISO spelling of its code. Other codes keep their own. */
+function countryKey(code: string): string {
+  return resolveCountryCode(code)?.alpha3 ?? code.trim().toUpperCase();
+}
+
+/**
+ * The ISO country a row names. `countryName` decides over a number, which can
+ * be a calling code as well as an ISO numeric code.
+ */
+function rowCountry(row: Record<string, unknown>): IsoCountry | undefined {
+  const code = asString(row.countryCode)?.trim();
+  const name = asString(row.countryName);
+  const byCode = code ? resolveCountryCode(code) : undefined;
+  const byName = name ? resolveCountryName(name) : undefined;
+  return code && /^\d+$/.test(code) ? (byName ?? byCode) : (byCode ?? byName);
+}
+
+/** Whether a row carries a wanted code as spelled, or names a wanted country. */
+function inCountries(row: Record<string, unknown>, wanted: ReadonlySet<string>): boolean {
+  const code = asString(row.countryCode)?.trim().toUpperCase();
+  const country = rowCountry(row);
+  return (
+    (code !== undefined && wanted.has(code)) ||
+    (country !== undefined && wanted.has(country.alpha3))
+  );
 }
 
 /** Render the exact row section used by both formatting and preview sizing. */

@@ -1,8 +1,7 @@
 /**
  * @fileoverview Unit tests for CanvasBridge — the per-tenant default-canvas
  * resolver, dataframe naming, provenance tracking, and register/drop hooks.
- * Drives the framework canvas API via an in-memory `FakeDataCanvas` so DuckDB
- * isn't pulled into the test path.
+ * Uses DuckDB for registration and type checks and a fake for isolated state tests.
  *
  * @module tests/services/canvas-bridge.test
  */
@@ -233,6 +232,43 @@ describe('CanvasBridge with DuckDB', () => {
       expect(await ctx.state.get('brapi/canvas/default')).toBeNull();
       expect(canvas.countForTenant(ctx)).toBe(0);
       await expect(bridge.getInstance(ctx)).resolves.toMatchObject({ isNew: true });
+    } finally {
+      await canvas.shutdown(ctx);
+    }
+  });
+
+  it('keeps late columns, fractions, and mixed markers beyond the sniff window', async () => {
+    const { canvas, bridge } = setup();
+    const ctx = createMockContext();
+    try {
+      const { tableName } = await bridge.registerDataframe(ctx, {
+        source: 'raw_get',
+        baseUrl: 'https://b/v2',
+        query: {},
+        rows: [
+          ...Array.from({ length: 10 }, () => ({ score: 1, reading: 2, note: '' })),
+          { score: 1.5, reading: 'N/A', late: true, note: ['a', 'b'] },
+        ],
+      });
+      const result = await bridge.query(ctx, `SELECT * FROM ${tableName} WHERE late`);
+      expect(result.rows).toEqual([{ score: 1.5, reading: 'N/A', note: '["a","b"]', late: true }]);
+    } finally {
+      await canvas.shutdown(ctx);
+    }
+  });
+
+  it('stages a whole number outside the BIGINT range', async () => {
+    const { canvas, bridge } = setup();
+    const ctx = createMockContext();
+    try {
+      const { tableName } = await bridge.registerDataframe(ctx, {
+        source: 'raw_get',
+        baseUrl: 'https://b/v2',
+        query: {},
+        rows: [{ reading: 1e20 }],
+      });
+      const result = await bridge.query(ctx, `SELECT reading FROM ${tableName}`);
+      expect(result.rows).toEqual([{ reading: 1e20 }]);
     } finally {
       await canvas.shutdown(ctx);
     }

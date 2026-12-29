@@ -13,7 +13,7 @@ export interface FilterDescriptor {
   description: string;
   /** Example value, always stringified — renderable directly in tool output. */
   example: string;
-  /** Filter parameter name (matches what BrAPI accepts on the query string). */
+  /** Finder input key. The description includes the GET and search spellings. */
   name: string;
   type: FilterType;
 }

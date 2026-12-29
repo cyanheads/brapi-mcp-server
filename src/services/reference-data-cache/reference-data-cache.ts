@@ -3,7 +3,7 @@
  * trials, locations — used by `brapi_get_study` (and the `brapi://study`
  * resource) to resolve a study's foreign keys. A noun whose detail route
  * (`GET /{noun}/{id}`) the capability profile advertises resolves one
- * singleton request per ID; otherwise one list request filters by the IDs.
+ * singleton request per ID. Scalar list filters also need one request per ID.
  * Every request runs on the companion budget. A requested ID the lookup
  * doesn't return yields a warning and stays uncached. Cache keys are
  * tenant-scoped via `ctx.state` with TTL from
@@ -12,7 +12,6 @@
  * @module services/reference-data-cache/reference-data-cache
  */
 
-import { createHash } from 'node:crypto';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { ServerConfig } from '@/config/server-config.js';
@@ -25,10 +24,13 @@ import {
 import type { BrapiDialect } from '@/services/brapi-dialect/index.js';
 import { supportsMethod } from '@/services/capability-registry/supports-method.js';
 import type { CapabilityProfile } from '@/services/capability-registry/types.js';
+import { connectionCacheKey } from '@/services/server-registry/connection-cache-key.js';
+import type { ConnectionLogin } from '@/services/server-registry/types.js';
 import type { Location, Program, Trial } from './types.js';
 
 export interface ReferenceLookupOptions {
-  auth?: BrapiRequestOptions['auth'];
+  /** The connection's login. Records are cached per login, since it decides which ones are visible. */
+  auth?: ConnectionLogin;
   /**
    * Active dialect for the connection, used on the list route so the v2.1
    * plural ID filter (`trialDbIds`, `programDbIds`, …) reaches the wire in
@@ -123,8 +125,8 @@ export class ReferenceDataCache {
     if (ids.length === 0) return new Map();
 
     const uniqueIds = Array.from(new Set(ids));
-    const serverSlug = serverKey(baseUrl);
-    const keyFor = (id: string) => `brapi/ref/${cfg.cachePrefix}/${serverSlug}/${id}`;
+    const scope = connectionCacheKey(baseUrl, options.auth);
+    const keyFor = (id: string) => `brapi/ref/${cfg.cachePrefix}/${scope}/${id}`;
 
     const cached = await ctx.state.getMany<T>(uniqueIds.map(keyFor));
 
@@ -139,9 +141,14 @@ export class ReferenceDataCache {
     if (missing.length === 0) return results;
 
     const detail = supportsMethod(options.profile?.supported[cfg.detailService], 'GET');
-    const fetched = detail
-      ? await this.fetchDetails(cfg, baseUrl, missing, ctx, options)
-      : await this.fetchList(cfg, baseUrl, missing, ctx, options);
+    const scalar =
+      missing.length > 1 &&
+      options.dialect?.adaptGetFilters(cfg.endpoint.slice(1), { [cfg.idFilter]: missing })
+        .requiresEscalation;
+    const fetched =
+      detail || scalar
+        ? await this.fetchById(cfg, baseUrl, missing, ctx, options, detail)
+        : await this.fetchList(cfg, baseUrl, missing, ctx, options);
     const ttl = this.serverConfig.referenceCacheTtlSeconds;
     await Promise.all(
       missing.map(async (id) => {
@@ -186,23 +193,26 @@ export class ReferenceDataCache {
   }
 
   /**
-   * One `GET /{noun}/{id}` per ID, at most `maxConcurrentRequests` at a time.
+   * One detail or filtered list GET per ID, at most `maxConcurrentRequests` at a time.
    * Every worker settles before a failure propagates, and the first failure
    * stops the queue.
    */
-  private async fetchDetails<T extends object>(
+  private async fetchById<T extends object>(
     cfg: NounConfig<T>,
     baseUrl: string,
     ids: string[],
     ctx: Context,
     options: ReferenceLookupOptions,
+    detail: boolean,
   ): Promise<Map<string, T>> {
     const found = new Map<string, T>();
     const queue = [...ids];
     const worker = async () => {
       for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
         try {
-          const record = await this.fetchDetail(cfg, baseUrl, id, ctx, options);
+          const record = detail
+            ? await this.fetchDetail(cfg, baseUrl, id, ctx, options)
+            : (await this.fetchList(cfg, baseUrl, [id], ctx, options)).get(id);
           if (record) found.set(id, record);
         } catch (err) {
           queue.length = 0;
@@ -272,14 +282,6 @@ function extractDataArray<T>(envelope: BrapiEnvelope<T[] | { data: T[] }>): T[] 
     return result.data;
   }
   return [];
-}
-
-/**
- * State keys admit only `[A-Za-z0-9._/-]`, so the base URL is hashed rather
- * than character-mapped: a lossy mapping lets distinct servers share entries.
- */
-function serverKey(baseUrl: string): string {
-  return createHash('sha256').update(baseUrl).digest('hex');
 }
 
 let _cache: ReferenceDataCache | undefined;

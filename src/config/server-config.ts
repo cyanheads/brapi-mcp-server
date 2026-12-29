@@ -95,7 +95,7 @@ export const ServerConfigSchema = z.object({
     .min(0)
     .default(3)
     .describe(
-      'Max retries on 429/5xx and timeouts before surfacing. A timed-out request is retried only while the upstream call budget still fits another attempt.',
+      'Max retries on 429/5xx and timeouts before surfacing. A timed-out request is retried only while the upstream call budget still fits another attempt. Observation creates are sent once.',
     ),
   retryBaseDelayMs: z.coerce
     .number()

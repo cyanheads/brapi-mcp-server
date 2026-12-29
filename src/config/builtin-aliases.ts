@@ -1,7 +1,7 @@
 /**
  * @fileoverview Built-in known-server registry. Curated list of public BrAPI v2
  * endpoints that ship as default connection aliases — operators can call
- * `brapi_connect({ alias: 'bti-cassava' })` (or any other entry) without setting
+ * `brapi_connect({ alias: 'bti-sweetpotato' })` (or any other entry) without setting
  * `BRAPI_<ALIAS>_BASE_URL`. Each entry carries CC-BY attribution metadata so
  * the orientation envelope can surface license + citation alongside the data.
  *
@@ -33,15 +33,17 @@ export interface BuiltinAlias {
   readonly isDemo?: boolean;
   readonly license: 'CC-BY';
   readonly organizationName: string;
+  /** The server answers data reads only to its own registered users. */
+  readonly requiresLogin?: true;
 }
 
 /**
- * Frozen registry of known public BrAPI v2 servers. Each entry was verified
- * against the live upstream surface — anonymous reads return real data and
- * the standard `/studies`, `/germplasm`, `/variables` endpoints respond with
- * non-trivial totals. Servers that flipped to an auth wall (musabase,
- * solgenomics, the Triticeae Toolbox hosts) are intentionally absent; they
- * stay reachable through `BRAPI_<ALIAS>_BASE_URL` plus credentials.
+ * Frozen registry of known BrAPI v2 servers. Entries answer anonymous reads of
+ * `/studies`, `/germplasm` and `/variables` with real data. The exception is
+ * CassavaBase, which now asks for a login: its entry stays because operators
+ * pair `BRAPI_BTI_CASSAVA_*` credentials with the URL it carries. Other servers
+ * behind a login (musabase, solgenomics, the Triticeae Toolbox hosts) are
+ * absent and connect through `BRAPI_<ALIAS>_BASE_URL` plus credentials.
  */
 export const BUILTIN_ALIASES: ReadonlyArray<BuiltinAlias> = Object.freeze([
   Object.freeze({
@@ -50,6 +52,7 @@ export const BUILTIN_ALIASES: ReadonlyArray<BuiltinAlias> = Object.freeze([
     homepage: 'https://cassavabase.org/',
     organizationName: 'Boyce Thompson Institute',
     cropFocus: 'Cassava',
+    requiresLogin: true,
     license: 'CC-BY',
     citation: BREEDBASE_CITATION,
   }),

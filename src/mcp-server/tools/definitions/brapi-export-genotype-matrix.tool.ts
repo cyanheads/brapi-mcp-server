@@ -49,7 +49,10 @@ import {
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { resolveDialect } from '@/services/brapi-dialect/index.js';
 import { getCanvasBridge, type RegisterDataframeInput } from '@/services/canvas-bridge/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import { resolveCallSetGermplasm } from '../shared/callset-germplasm.js';
 import {
@@ -133,7 +136,7 @@ const OutputSchema = z.object({
   truncated: z
     .boolean()
     .describe(
-      'True when the matrix is not the complete upstream result: the call pull reached the effective maxCalls cap or ran out of time before the last page, or more distinct variants came back than the effective maxColumns cap. `warnings` names which.',
+      'True if the call pull reached its limit, deadline or an inconsistent page, or the matrix reached its variant column limit. See warnings for the reason.',
     ),
   warnings: z.array(z.string()).describe('Advisory messages (truncation, missing fields, etc.).'),
 });
@@ -171,7 +174,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_export_genotype_matrix.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_export_genotype_matrix.',
       thrownBy: 'service',
     },
     {
@@ -179,7 +182,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -191,6 +194,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -205,7 +209,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_export_genotype_matrix.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_export_genotype_matrix.',
       thrownBy: 'service',
     },
     {
@@ -213,15 +217,33 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_export_genotype_matrix.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_export_genotype_matrix.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_export_genotype_matrix.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_export_genotype_matrix.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_export_genotype_matrix.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -302,8 +324,17 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
   },
   output: OutputSchema,
   enrichment: {
+    upstreamTotalCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Upstream call count before the pull limit and local scope checks, when reported on a capped pull.',
+      ),
     notice: z.string().optional().describe('The matrix dataframe and the tools that read it.'),
   },
+  enrichmentTrailer: { upstreamTotalCount: { label: 'Upstream total calls' } },
 
   async handler(input, ctx) {
     const capabilities = getCapabilityRegistry();
@@ -399,6 +430,8 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
       maxCalls,
       warnings,
     });
+    if (collected.upstreamTotalCount !== undefined)
+      ctx.enrich({ upstreamTotalCount: collected.upstreamTotalCount });
     const callRows = keepRequestedVariants(collected.rows, input.variantDbIds, warnings);
 
     // Build the pivot matrix plus the structured data the text encoders need.
@@ -440,6 +473,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
             dialect,
             variantSetDbId: input.variantSetDbId,
             neededIds: new Set(matrix.variantIdOrder),
+            supported,
             ctx,
             warnings: metadataWarnings,
           })

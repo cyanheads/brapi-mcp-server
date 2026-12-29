@@ -36,8 +36,10 @@ import {
 } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { type CanvasBridge, getCanvasBridge } from '@/services/canvas-bridge/index.js';
+import { NonBlankString } from '../shared/find-helpers.js';
 import { selectPreviewRows } from '../shared/inline-preview.js';
 import { literal } from '../shared/markdown-literals.js';
+import { omitEmptyText } from '../shared/omit-empty-text.js';
 
 /**
  * Refusals that reach the caller as the typed `sql_rejected` contract reason,
@@ -105,16 +107,17 @@ function quoteCallerSql(message: string, sql: string, tableName: string): string
 }
 
 const InputSchema = z.object({
-  sql: z
-    .string()
-    .min(1)
-    .describe(
-      'One read-only SQL statement against dataframes. Use SELECT for rows and aggregation, DESCRIBE or SHOW for a known table or query, and SUMMARIZE for column statistics. Writes, DDL, file reads, and exports are rejected. Use `LIMIT/OFFSET` to page a large dataframe and projection to trim columns.',
-    ),
+  sql: NonBlankString.describe(
+    'One read-only SQL statement against dataframes. Use SELECT for rows and aggregation, DESCRIBE or SHOW for a known table or query, and SUMMARIZE for column statistics. Writes, DDL, file reads, and exports are rejected. Use `LIMIT/OFFSET` to page a large dataframe and projection to trim columns.',
+  ),
   registerAs: z
-    .string()
-    .regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)
-    .optional()
+    .preprocess(
+      omitEmptyText,
+      z
+        .string()
+        .regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)
+        .optional(),
+    )
     .describe(
       'Persist the full result as a new dataframe under this name. The response is bounded by preview and a 24,000-byte row budget. Conflicts fail — choose a different name, or remove the existing dataframe with brapi_dataframe_drop where this deployment enables it. Identifier rules: letters, digits, and underscores; must start with a letter or underscore; max 63 characters.',
     ),

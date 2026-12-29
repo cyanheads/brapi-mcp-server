@@ -1,12 +1,16 @@
 /**
- * @fileoverview Tests for `resolveCountryName` and the static ISO 3166-1
+ * @fileoverview Tests for `resolveCountryName`, `resolveCountryCode` and the static ISO 3166-1
  * table backing `brapi_find_locations`' `countryNames` input.
  *
  * @module tests/services/iso-country.test
  */
 
 import { describe, expect, it } from 'vitest';
-import { ISO_3166_1_COUNTRIES, resolveCountryName } from '@/services/iso-country/index.js';
+import {
+  ISO_3166_1_COUNTRIES,
+  resolveCountryCode,
+  resolveCountryName,
+} from '@/services/iso-country/index.js';
 
 describe('resolveCountryName', () => {
   it('resolves an exact ISO short name to its alpha-3 code', () => {
@@ -101,5 +105,27 @@ describe('resolveCountryName', () => {
       alpha2.add(c.alpha2);
       numeric.add(c.numeric);
     }
+  });
+});
+
+describe('resolveCountryCode', () => {
+  it.each([
+    ['US', 'USA'],
+    ['usa', 'USA'],
+    [' KE ', 'KEN'],
+    ['840', 'USA'],
+    ['004', 'AFG'],
+    ['UK', 'GBR'],
+  ])('reads %j as %s', (code, alpha3) => {
+    expect(resolveCountryCode(code)?.alpha3).toBe(alpha3);
+  });
+
+  it.each([
+    ['256', 'a calling code that is no ISO numeric code'],
+    ['44', 'a number that is not three digits long'],
+    ['XKX', 'a user-assigned code'],
+    ['', 'an empty value'],
+  ])('reads %j as no country (%s)', (code) => {
+    expect(resolveCountryCode(code)).toBeUndefined();
   });
 });

@@ -288,6 +288,51 @@ describe('brapi_find_genotype_calls inline budget (#66)', () => {
     expect(text).toContain(`> ${structured.notice as string}`);
   });
 
+  it.each(['sync', 'async', 'unknown', 'repeat', 'cap', 'short'])(
+    'walks server-sized calls pages under %s pagination',
+    async (mode) => {
+      if (mode === 'cap') vi.stubEnv('BRAPI_GENOTYPE_CALLS_MAX_PULL', '3');
+      const ctx = await connect(fetcher);
+      const pages: number[] = [];
+      fetcher.mockImplementation(async (url, _timeout, _context, init) => {
+        if (mode === 'async' && pathnameOf(url).endsWith('/search/calls'))
+          return jsonResponse(envelope({ searchResultsDbId: 'job' }), 202);
+        const page = Number(
+          mode === 'async'
+            ? new URL(url).searchParams.get('page')
+            : JSON.parse(String(init.body)).page,
+        );
+        pages.push(page);
+        const count = mode === 'short' ? 5 : 6;
+        const data = Array.from({ length: Math.min(2, count - page * 2) }, (_, i) =>
+          call({ variantDbId: `v${(mode === 'repeat' ? 0 : page) * 2 + i}` }),
+        );
+        return jsonResponse(
+          envelope(
+            { data },
+            {
+              currentPage: page,
+              pageSize: mode === 'short' ? data.length : 2,
+              ...(mode !== 'unknown' && page === 0 && { totalCount: count }),
+            },
+          ),
+        );
+      });
+      const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+      if (mode === 'repeat') {
+        expect(structured).toMatchObject({ totalCount: 2, hasMore: true, truncated: false });
+        expect(text).toContain('repeated');
+      } else if (mode === 'cap') {
+        expect(structured).toMatchObject({ totalCount: 3, upstreamTotalCount: 6, truncated: true });
+        expect(text).toContain('Upstream total');
+      } else {
+        expect(pages).toEqual(mode === 'unknown' ? [0, 1, 2, 3] : [0, 1, 2]);
+        expect(structured).toMatchObject({ totalCount: mode === 'short' ? 5 : 6, hasMore: false });
+        expect(text).toContain('v4');
+      }
+    },
+  );
+
   it('warns when the pull cap stops the page walk on a page boundary', async () => {
     vi.stubEnv('BRAPI_GENOTYPE_CALLS_MAX_PULL', '8');
     const ctx = await connect(fetcher);

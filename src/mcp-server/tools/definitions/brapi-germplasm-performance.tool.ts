@@ -18,7 +18,7 @@
  * @module mcp-server/tools/definitions/brapi-germplasm-performance.tool
  */
 
-import type { Context, HandlerContext } from '@cyanheads/mcp-ts-core';
+import type { Context } from '@cyanheads/mcp-ts-core';
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
@@ -28,7 +28,11 @@ import {
   prefersEmbeddedObservations,
   resolveDialect,
 } from '@/services/brapi-dialect/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import type { RegisteredServer } from '@/services/server-registry/index.js';
 import {
@@ -36,14 +40,17 @@ import {
   asString,
   type BrapiListResult,
   buildRequestOptions,
+  DataframeHandleSchema,
   extractRows,
   fetchTotalCount,
-  isUpstreamNotFound,
   LoadLimitInput,
   MAX_SPILLOVER_PAGES,
   MAX_SPILLOVER_ROWS,
   NonBlankString,
+  renderAdvisoryTrailer,
+  renderDataframeHandle,
   requireRegisteredConnection,
+  stagedDataframeNotice,
 } from '../shared/find-helpers.js';
 import { code, literal, prose } from '../shared/markdown-literals.js';
 import {
@@ -58,10 +65,12 @@ import {
   studyCoverage,
 } from '../shared/observations.js';
 import { PageWalk, paginationBound } from '../shared/pagination.js';
+import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
 
 /** Upper bound on studies discovered per germplasm (guards the filter-ignored case). */
 const STUDY_DISCOVERY_CAP = 200;
 const STUDY_DISCOVERY_PAGE_SIZE = 100;
+const INLINE_STUDIES = 10;
 
 // ---------------------------------------------------------------------------
 // Output schema
@@ -76,6 +85,12 @@ const PerVariableSchema = z
       .int()
       .nonnegative()
       .describe('Number of observations of this variable for the germplasm.'),
+    numericCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Numeric values behind the statistics, given when the rest of n is text.'),
     mean: z
       .number()
       .optional()
@@ -105,7 +120,10 @@ const PerVariableSchema = z
       .describe('Number of distinct studies contributing observations of this variable.'),
     studyDbIds: z
       .array(z.string())
-      .describe('Distinct studyDbIds contributing observations of this variable.'),
+      .optional()
+      .describe(
+        `Contributing studies. Above ${INLINE_STUDIES}, query the dataframe by observationVariableDbId.`,
+      ),
     seasons: z
       .array(z.string())
       .describe(
@@ -129,7 +147,27 @@ const OutputSchema = z.object({
     .nonnegative()
     .describe('Number of distinct studies that contributed any observation.'),
   studyDbIds: z.array(z.string()).describe('Distinct studyDbIds that contributed observations.'),
-  coverage: ObservationCoverageSchema,
+  coverage: ObservationCoverageSchema.extend({
+    studies: ObservationCoverageSchema.shape.studies.describe(
+      `All outcomes through ${INLINE_STUDIES} known studies, then only empty, partial, failed and unprocessed outcomes.`,
+    ),
+    counts: z
+      .object({
+        contributed: z.number().int().nonnegative().describe('Complete studies with observations.'),
+        empty: z.number().int().nonnegative().describe('Complete studies without observations.'),
+        partial: z
+          .number()
+          .int()
+          .nonnegative()
+          .describe('Incomplete studies, including those with rows.'),
+        failed: z.number().int().nonnegative().describe('Failed study pulls.'),
+        unprocessed: z.number().int().nonnegative().describe('Studies never requested.'),
+      })
+      .describe('Study counts by collection outcome, before excluding blank values.'),
+  }).describe('Observation coverage and study discovery limits.'),
+  dataframe: DataframeHandleSchema.optional().describe(
+    'One row per variable and study with measurements. Includes trait, study and site labels, seasons as a JSON array and the same statistics as perVariable. Absent without measurements.',
+  ),
   truncated: z
     .boolean()
     .optional()
@@ -153,7 +191,7 @@ type PerVariable = z.infer<typeof PerVariableSchema>;
 
 export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
   description:
-    "Aggregate a single germplasm's observations across studies, returning per-variable statistics (n, mean, median, sd, min, max), contributing studies, seasons, and collection coverage. SGN/Breedbase uses advertised germplasm-scoped observation units with embedded measurements, including zeros. Other servers discover up to 200 studies before pulling per study. Pass studyDbIds to skip discovery and restrict collection to known studies. Per-study observation limits, page limits, failures, and incomplete scans appear in coverage and warnings. For the underlying matrix, use brapi_build_phenotype_matrix.",
+    "Summarize one germplasm's nonblank measurements by variable and stage statistics by variable and study for site comparisons via brapi_dataframe_describe and brapi_dataframe_query. Check coverage for partial scans and discovery limits. Discovery stops at 200 studies on servers without germplasm-scoped units. Pass studyDbIds to bypass it. For the underlying matrix, use brapi_build_phenotype_matrix.",
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -178,7 +216,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_germplasm_performance.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_germplasm_performance.',
       thrownBy: 'service',
     },
     {
@@ -186,7 +224,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -198,6 +236,8 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    RECORD_LOOKUP_INCONCLUSIVE,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -212,7 +252,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_germplasm_performance.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_germplasm_performance.',
       thrownBy: 'service',
     },
     {
@@ -220,15 +260,33 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_germplasm_performance.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_germplasm_performance.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_germplasm_performance.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_germplasm_performance.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_germplasm_performance.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -274,6 +332,13 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     observationVariableDbIds: 'variables',
   },
   output: OutputSchema,
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('SQL for retrieving contributing studies and comparing site means.'),
+  },
+  enrichmentTrailer: { notice: { render: renderAdvisoryTrailer } },
 
   async handler(input, ctx) {
     const client = getBrapiClient();
@@ -283,17 +348,22 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     const connection = await requireRegisteredConnection(ctx, input.alias);
     const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
     if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
-    await capabilities.ensure(
-      connection.baseUrl,
-      { service: 'germplasm', method: 'GET' },
-      ctx,
-      capabilityLookup,
-    );
-
-    // 1. Confirm the germplasm exists and capture its display name.
-    const germplasmName = await fetchGermplasmName(client, connection, input.germplasmDbId, ctx);
-
     const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
+    const record = await lookupRecord({
+      client,
+      connection,
+      ctx,
+      profile,
+      noun: 'germplasm',
+      id: input.germplasmDbId,
+    });
+    if (!record)
+      throw ctx.fail(
+        'germplasm_not_found',
+        `Germplasm '${input.germplasmDbId}' not found on ${connection.baseUrl}.`,
+        { germplasmDbId: input.germplasmDbId, baseUrl: connection.baseUrl },
+      );
+    const germplasmName = asString(record.germplasmName);
     const dialect = await resolveDialect(connection, ctx, capabilityLookup);
     const loadLimit = input.loadLimit ?? MAX_SPILLOVER_ROWS;
     const warnings: string[] = [];
@@ -439,15 +509,29 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       );
 
     // 4. Aggregate per variable.
-    const perVariable = aggregatePerVariable(collected);
+    const { perVariable, table, blanks } = aggregatePerVariable(collected);
+    if (blanks) warnings.push(`Excluded ${blanks} blank values from performance statistics.`);
     const allStudyDbIds = [...new Set(collected.map((o) => o.studyDbId))].sort();
+    const counts = { contributed: 0, empty: 0, partial: 0, failed: 0, unprocessed: 0 };
+    for (const study of coverage.studies) {
+      counts[study.status]++;
+      if (study.status === 'failed' && !study.reason)
+        study.reason = 'No observation path available.';
+    }
 
     const result: Output = {
       alias: connection.alias,
       germplasmDbId: input.germplasmDbId,
       studyCount: allStudyDbIds.length,
       studyDbIds: allStudyDbIds,
-      coverage,
+      coverage: {
+        ...coverage,
+        counts,
+        studies:
+          coverage.studies.length > INLINE_STUDIES
+            ? coverage.studies.filter((s) => s.status !== 'contributed')
+            : coverage.studies,
+      },
       perVariable,
       warnings,
     };
@@ -458,6 +542,34 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       result.truncated = true;
     }
     if (germplasmName) result.germplasmName = germplasmName;
+    if (table.length) {
+      const dataframe = await getCanvasBridge().registerDataframe(ctx, {
+        source: 'germplasm_performance',
+        baseUrl: connection.baseUrl,
+        query: {
+          germplasmDbId: input.germplasmDbId,
+          studyDbIds,
+          variables: input.variables,
+          loadLimit,
+          partial: coverage.partial,
+        },
+        rows: table,
+        truncated: coverage.partial,
+      });
+      result.dataframe = dataframe;
+      if (dataframe.rowCount === table.length) {
+        for (const item of perVariable)
+          if (item.studyCount > INLINE_STUDIES) delete item.studyDbIds;
+      } else {
+        dataframe.truncated = true;
+        warnings.push(
+          `Only ${dataframe.rowCount} of ${table.length} study summaries were staged. See perVariable for all collected memberships.`,
+        );
+      }
+      ctx.enrich.notice(
+        `${stagedDataframeNotice([dataframe])} Compare study means by site and retrieve contributing IDs with SELECT studyDbId, locationDbId, locationName, mean, n FROM ${dataframe.tableName} WHERE observationVariableDbId = '<trait ID>' ORDER BY locationName, studyDbId.${dataframe.truncated ? ' Coverage is incomplete. Missing rows cannot rule out measurements.' : ''}`,
+      );
+    }
     return result;
   },
 
@@ -471,24 +583,36 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       literal`germplasmDbId: \`${result.germplasmDbId}\` · studies: ${result.studyCount} · variables: ${result.perVariable.length}`,
     );
     lines.push(literal`studyDbIds: ${result.studyDbIds.join(', ') || '—'}`);
-    lines.push(...renderObservationCoverage(result.coverage));
+    const counts = result.coverage.counts;
+    const known = Object.values(counts).reduce((a, b) => a + b, 0);
+    lines.push(
+      ...renderObservationCoverage(result.coverage, { contributing: result.studyCount, known }),
+    );
+    lines.push(
+      `Study outcomes: ${Object.entries(counts)
+        .map(([status, n]) => `${status}=${n}`)
+        .join(' · ')}`,
+    );
+    if (result.dataframe)
+      lines.push('## Per-study statistics', ...renderDataframeHandle(result.dataframe));
     if (result.truncated)
       lines.push('Observation collection truncated. See coverage for the affected scans.');
     lines.push('');
 
     if (result.perVariable.length === 0) {
-      lines.push('_No observations found for this germplasm across the discovered studies._');
+      lines.push('_No nonblank measurements collected. Check coverage for incomplete studies._');
     } else {
       lines.push('## Per-variable aggregates');
       for (const v of result.perVariable) {
         const stats: string[] = [`n=${v.n}`];
+        if (v.numericCount !== undefined) stats.push(`numericCount=${v.numericCount}`);
         if (v.mean !== undefined) stats.push(`mean=${fmtNum(v.mean)}`);
         if (v.median !== undefined) stats.push(`median=${fmtNum(v.median)}`);
         if (v.sd !== undefined) stats.push(`sd=${fmtNum(v.sd)}`);
         if (v.min !== undefined) stats.push(literal`min=${v.min}`);
         if (v.max !== undefined) stats.push(literal`max=${v.max}`);
         stats.push(`studies=${v.studyCount}`);
-        if (v.studyDbIds.length > 0) stats.push(literal`studyDbIds=${v.studyDbIds.join(',')}`);
+        if (v.studyDbIds?.length) stats.push(literal`studyDbIds=${v.studyDbIds.join(',')}`);
         if (v.seasons.length > 0) stats.push(literal`seasons=${v.seasons.join('/')}`);
         lines.push(
           `- **${prose(v.observationVariableName ?? v.observationVariableDbId)}** (${code(v.observationVariableDbId)}): ${stats.join(' · ')}`,
@@ -505,48 +629,6 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
-
-// ---------------------------------------------------------------------------
-// Germplasm existence
-// ---------------------------------------------------------------------------
-
-async function fetchGermplasmName(
-  client: BrapiClient,
-  connection: RegisteredServer,
-  germplasmDbId: string,
-  ctx: HandlerContext<'germplasm_not_found'>,
-): Promise<string | undefined> {
-  const id = encodeURIComponent(germplasmDbId);
-  let env: Awaited<ReturnType<typeof client.get<Record<string, unknown>>>>;
-  try {
-    env = await client.get<Record<string, unknown>>(
-      connection.baseUrl,
-      `/germplasm/${id}`,
-      ctx,
-      buildRequestOptions(connection, undefined, { singleton: true }),
-    );
-  } catch (err) {
-    if (isUpstreamNotFound(err)) throw germplasmNotFound(ctx, connection, germplasmDbId);
-    throw err;
-  }
-  const rec = env.result;
-  if (!rec || typeof rec !== 'object' || !(rec as Record<string, unknown>).germplasmDbId) {
-    throw germplasmNotFound(ctx, connection, germplasmDbId);
-  }
-  return asString((rec as Record<string, unknown>).germplasmName);
-}
-
-function germplasmNotFound(
-  ctx: HandlerContext<'germplasm_not_found'>,
-  connection: RegisteredServer,
-  germplasmDbId: string,
-): Error {
-  return ctx.fail(
-    'germplasm_not_found',
-    `Germplasm '${germplasmDbId}' not found on ${connection.baseUrl}.`,
-    { germplasmDbId, baseUrl: connection.baseUrl },
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Study discovery
@@ -683,59 +765,89 @@ async function discoverStudiesForGermplasm(
 // Aggregation
 // ---------------------------------------------------------------------------
 
-function aggregatePerVariable(obs: NormObs[]): PerVariable[] {
-  const byVar = new Map<string, NormObs[]>();
-  for (const o of obs) {
-    const arr = byVar.get(o.observationVariableDbId);
-    if (arr) arr.push(o);
-    else byVar.set(o.observationVariableDbId, [o]);
-  }
-
-  const out: PerVariable[] = [];
-  for (const [varId, rows] of byVar) {
-    const values = rows.map((r) => r.value);
-    const nums = values.map(Number).filter((n) => !Number.isNaN(n));
-    const studyDbIds = [...new Set(rows.map((r) => r.studyDbId))].sort();
-    const seasons = [
-      ...new Set(rows.map((r) => r.season).filter((s): s is string => typeof s === 'string')),
-    ].sort();
-
-    const pv: PerVariable = {
-      observationVariableDbId: varId,
-      observationVariableName: rows[0]?.observationVariableName ?? varId,
-      n: rows.length,
-      studyCount: studyDbIds.length,
-      studyDbIds,
-      seasons,
-    };
-
-    if (nums.length > 0) {
-      pv.mean = mean(nums);
-      pv.median = median(nums);
-      pv.min = String(Math.min(...nums));
-      pv.max = String(Math.max(...nums));
-      if (nums.length >= 2) pv.sd = sampleStdDev(nums);
-    } else {
-      const sorted = [...values].sort();
-      const first = sorted[0];
-      const last = sorted[sorted.length - 1];
-      if (first !== undefined) pv.min = first;
-      if (last !== undefined) pv.max = last;
+function aggregatePerVariable(obs: NormObs[]) {
+  const measurements = obs.filter((row) => row.value.trim());
+  const perVariable: PerVariable[] = [];
+  const table: Record<string, unknown>[] = [];
+  for (const [observationVariableDbId, rows] of Map.groupBy(
+    measurements,
+    (row) => row.observationVariableDbId,
+  )) {
+    const byStudy = Map.groupBy(rows, (row) => row.studyDbId);
+    const { numericCount, ...pooled } = statistics(rows);
+    perVariable.push({
+      observationVariableDbId,
+      observationVariableName: rows[0]?.observationVariableName ?? observationVariableDbId,
+      studyCount: byStudy.size,
+      studyDbIds: [...byStudy.keys()].sort(),
+      ...pooled,
+      ...(numericCount > 0 && numericCount < pooled.n && { numericCount }),
+    });
+    for (const [studyDbId, group] of byStudy) {
+      const stats = statistics(group);
+      table.push({
+        observationVariableDbId,
+        studyDbId,
+        observationVariableName: consistent(group, 'observationVariableName'),
+        studyName: consistent(group, 'studyName'),
+        locationDbId: consistent(group, 'locationDbId'),
+        locationName: consistent(group, 'locationName'),
+        ...stats,
+        mean: stats.mean ?? null,
+        median: stats.median ?? null,
+        sd: stats.sd ?? null,
+        seasons: JSON.stringify(stats.seasons),
+      });
     }
-
-    out.push(pv);
   }
+  perVariable.sort((a, b) => a.observationVariableDbId.localeCompare(b.observationVariableDbId));
+  return { perVariable, table, blanks: obs.length - measurements.length };
+}
 
-  out.sort((a, b) => a.observationVariableDbId.localeCompare(b.observationVariableDbId));
-  return out;
+function consistent(
+  rows: NormObs[],
+  key: 'observationVariableName' | 'studyName' | 'locationDbId' | 'locationName',
+) {
+  let label: string | null = null;
+  for (const row of rows) {
+    const next = row[key];
+    if (!next) continue;
+    if (label !== null && label !== next) return null;
+    label = next;
+  }
+  return label;
+}
+
+function statistics(rows: NormObs[]): Pick<
+  PerVariable,
+  'n' | 'seasons' | 'mean' | 'median' | 'sd' | 'min' | 'max'
+> & {
+  numericCount: number;
+} {
+  const values = rows.map((row) => row.value);
+  const nums = values.map(Number).filter(Number.isFinite);
+  const seasons = [...new Set(rows.map((row) => row.season).filter((s) => s !== undefined))].sort();
+  const stats = { n: rows.length, numericCount: nums.length, seasons };
+  if (!nums.length) {
+    values.sort();
+    return { ...stats, min: values[0], max: values.at(-1) };
+  }
+  nums.sort((a, b) => a - b);
+  return {
+    ...stats,
+    mean: mean(nums),
+    median: median(nums),
+    min: String(nums[0]),
+    max: String(nums.at(-1)),
+    ...(nums.length > 1 && { sd: sampleStdDev(nums) }),
+  };
 }
 
 function mean(nums: number[]): number {
   return nums.reduce((a, b) => a + b, 0) / nums.length;
 }
 
-function median(nums: number[]): number {
-  const s = [...nums].sort((a, b) => a - b);
+function median(s: number[]): number {
   const mid = Math.floor(s.length / 2);
   const hi = s[mid];
   if (hi === undefined) throw new Error('median of empty array');

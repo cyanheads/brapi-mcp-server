@@ -15,6 +15,7 @@ import { type BrapiClient, getBrapiClient } from '@/services/brapi-client/index.
 import { type BrapiDialect, resolveDialect } from '@/services/brapi-dialect/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
+import type { CapabilityProfile } from '@/services/capability-registry/types.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import {
   AliasInput,
@@ -24,6 +25,7 @@ import {
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { code, literal } from '../shared/markdown-literals.js';
+import { lookupRecord, recordRoutes } from '../shared/record-lookup.js';
 
 const MAX_IMAGES_PER_CALL = 5;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
@@ -33,14 +35,14 @@ const ImageMetadataSchema = z
     imageDbId: z.string().describe('Server-side identifier for the image.'),
     imageName: z.string().optional().describe('Display name.'),
     imageFileName: z.string().optional().describe('Original uploaded filename.'),
-    imageHeight: z.coerce
+    imageHeight: z
       .number()
       .optional()
-      .describe('Pixel height. Coerced from string when the upstream emits a numeric string.'),
-    imageWidth: z.coerce
+      .describe('Pixel height, including numeric strings converted to numbers.'),
+    imageWidth: z
       .number()
       .optional()
-      .describe('Pixel width. Coerced from string when the upstream emits a numeric string.'),
+      .describe('Pixel width, including numeric strings converted to numbers.'),
     mimeType: z.string().optional().describe('MIME type (e.g. "image/jpeg").'),
     imageURL: z.string().optional().describe('URL where the bytes live.'),
     observationUnitDbId: z
@@ -110,7 +112,7 @@ export const brapiGetImage = tool('brapi_get_image', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_get_image.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_get_image.',
       thrownBy: 'service',
     },
     {
@@ -118,7 +120,7 @@ export const brapiGetImage = tool('brapi_get_image', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -144,7 +146,7 @@ export const brapiGetImage = tool('brapi_get_image', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_get_image.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_get_image.',
       thrownBy: 'service',
     },
     {
@@ -152,15 +154,32 @@ export const brapiGetImage = tool('brapi_get_image', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_get_image.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_get_image.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_get_image.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery: 'Ask the operator to set the base URL for this alias, then retry brapi_get_image.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_get_image.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -176,7 +195,7 @@ export const brapiGetImage = tool('brapi_get_image', {
     {
       reason: 'images_unsupported',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The BrAPI server does not advertise /images',
+      when: 'No detail, list or search route is advertised for images.',
       recovery:
         'Run brapi_server_info to inspect the advertised endpoints, or call brapi_connect with a different alias for a server that exposes /images.',
     },
@@ -204,10 +223,11 @@ export const brapiGetImage = tool('brapi_get_image', {
     const capabilityLookup: { auth?: typeof connection.resolvedAuth } = {};
     if (connection.resolvedAuth) capabilityLookup.auth = connection.resolvedAuth;
     const profile = await capabilities.profile(connection.baseUrl, ctx, capabilityLookup);
-    if (!profile.supported.images) {
+    const routes = recordRoutes(profile, 'images');
+    if (!(routes.detail || routes.list || routes.search)) {
       throw ctx.fail(
         'images_unsupported',
-        `BrAPI server at ${connection.baseUrl} does not advertise '/images'. Cannot fetch image bytes.`,
+        `BrAPI server at ${connection.baseUrl} advertises no image metadata route.`,
         { baseUrl: connection.baseUrl },
       );
     }
@@ -226,7 +246,7 @@ export const brapiGetImage = tool('brapi_get_image', {
     const loaded = await Promise.all(
       distinctIds
         .slice(0, MAX_IMAGES_PER_CALL)
-        .map((id) => fetchOne(id, hasImageContent, connection, dialect, client, ctx)),
+        .map((id) => fetchOne(id, hasImageContent, connection, dialect, client, ctx, profile)),
     );
 
     const images: z.infer<typeof ImagePayloadSchema>[] = [];
@@ -291,9 +311,12 @@ export const brapiGetImage = tool('brapi_get_image', {
       lines.push(literal`- metadata.imageDbId: \`${meta.imageDbId}\``);
       if (meta.mimeType) lines.push(literal`- metadata.mimeType: ${meta.mimeType}`);
       if (meta.imageFileName) lines.push(literal`- imageFileName: ${meta.imageFileName}`);
-      if (meta.imageWidth && meta.imageHeight) {
+      if (meta.imageWidth !== undefined && meta.imageHeight !== undefined) {
         lines.push(literal`- dimensions: ${meta.imageWidth}×${meta.imageHeight}`);
-      }
+      } else if (meta.imageWidth !== undefined)
+        lines.push(literal`- imageWidth: ${meta.imageWidth}`);
+      else if (meta.imageHeight !== undefined)
+        lines.push(literal`- imageHeight: ${meta.imageHeight}`);
       if (meta.observationUnitName)
         lines.push(literal`- observationUnitName: ${meta.observationUnitName}`);
       if (meta.observationUnitDbId)
@@ -334,22 +357,32 @@ async function fetchOne(
   dialect: BrapiDialect,
   client: BrapiClient,
   ctx: Parameters<typeof client.get>[2],
+  profile: CapabilityProfile,
 ): Promise<FetchResult> {
   try {
     const id = encodeURIComponent(imageDbId);
-    const metaEnv = await client.get<Record<string, unknown>>(
-      connection.baseUrl,
-      `/images/${id}`,
+    const rawMetadata = await lookupRecord({
+      client,
+      connection,
       ctx,
-      buildRequestOptions(connection),
-    );
-    const rawMetadata = metaEnv.result;
-    if (!rawMetadata || typeof rawMetadata !== 'object' || !rawMetadata.imageDbId) {
+      profile,
+      noun: 'images',
+      id: imageDbId,
+    });
+    if (!rawMetadata) {
       return { kind: 'error', imageDbId, error: 'Image metadata missing or malformed.' };
     }
-    const metadata = dialect.normalizeRow
-      ? dialect.normalizeRow('images', rawMetadata)
-      : rawMetadata;
+    const row = { ...(dialect.normalizeRow?.('images', rawMetadata) ?? rawMetadata) };
+    for (const key of Object.keys(ImageMetadataSchema.shape))
+      if (row[key] === null) delete row[key];
+    for (const key of ['imageHeight', 'imageWidth']) {
+      const value = row[key];
+      if (typeof value === 'string' && value.trim()) row[key] = Number(value);
+    }
+    const parsed = ImageMetadataSchema.safeParse(row);
+    if (!parsed.success)
+      return { kind: 'error', imageDbId, error: 'Image metadata missing or malformed.' };
+    const metadata = parsed.data;
 
     const fetched = await fetchBytes({
       client,
@@ -398,7 +431,7 @@ async function fetchOne(
         mimeType,
         sizeBytes: fetched.bytes.byteLength,
         source: fetched.source,
-        metadata: metadata as z.infer<typeof ImageMetadataSchema>,
+        metadata,
       },
     };
   } catch (err) {

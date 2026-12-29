@@ -11,6 +11,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
+  configurationError,
   forbidden,
   JsonRpcErrorCode,
   McpError,
@@ -19,17 +20,17 @@ import {
   timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import {
   callDeadlineAt,
   callDeadlineExceeded,
   isPrivateAddressBlocked,
   PRIVATE_ADDRESS_BLOCKED_REASON,
-  type ResolvedAuth,
   UPSTREAM_TIMEOUT_HINT,
 } from '@/services/brapi-client/index.js';
-import type { AuthMode, ConnectAuth, RegisteredServer } from './types.js';
+import { sendBody } from '@/services/brapi-client/send-body.js';
+import { digest } from './connection-cache-key.js';
+import type { AuthMode, ConnectAuth, ConnectionLogin, RegisteredServer } from './types.js';
 
 export const DEFAULT_ALIAS = 'default';
 
@@ -106,16 +107,17 @@ export class ServerRegistry {
   async resolve(ctx: Context, input: RegisterInput): Promise<RegisteredServer> {
     const alias = input.alias?.trim() || DEFAULT_ALIAS;
     validateAlias(alias);
-    validateBaseUrl(input.baseUrl);
+    const problem = baseUrlProblem(input.baseUrl);
+    if (problem) throw validationError(`Invalid baseUrl: ${problem}.`);
 
     const auth: ConnectAuth = input.auth ?? { mode: 'none' };
     const registered: RegisteredServer = {
       alias,
-      baseUrl: normalizeBaseUrl(input.baseUrl),
+      baseUrl: trimTrailingSlashes(input.baseUrl.trim()),
       authMode: auth.mode,
       registeredAt: new Date().toISOString(),
     };
-    const resolvedAuth = await this.resolveAuth(auth, registered.baseUrl, ctx);
+    const resolvedAuth = await this.resolveAuth(auth, registered, ctx);
     if (resolvedAuth) registered.resolvedAuth = resolvedAuth;
     return registered;
   }
@@ -163,15 +165,6 @@ export class ServerRegistry {
   }
 
   /**
-   * True when session isolation is on but this request carries no session ID
-   * to scope on, so its connections land in the tenant-wide namespace that
-   * every other session-less caller in the tenant reads and overwrites.
-   */
-  isolationFallsBackToShared(ctx: Context): boolean {
-    return this.serverConfig.sessionIsolation === true && !ctx.sessionId;
-  }
-
-  /**
    * Resolve the state-key prefix for the current ctx. Under
    * `BRAPI_SESSION_ISOLATION=true` (default) and a present `ctx.sessionId`
    * (HTTP stateful/auto), folds the session ID in so concurrent sessions in
@@ -193,23 +186,38 @@ export class ServerRegistry {
 
   private async resolveAuth(
     auth: ConnectAuth,
-    baseUrl: string,
+    { alias, baseUrl }: RegisteredServer,
     ctx: Context,
-  ): Promise<ResolvedAuth | undefined> {
+  ): Promise<ConnectionLogin | undefined> {
     switch (auth.mode) {
       case 'none':
         return;
       case 'bearer':
-        return { headerName: 'Authorization', headerValue: `Bearer ${auth.token}` };
+        return configuredLogin(alias, 'Authorization', `Bearer ${auth.token}`);
       case 'api_key':
-        return {
-          headerName: auth.headerName ?? this.serverConfig.defaultApiKeyHeader,
-          headerValue: auth.apiKey,
-        };
+        return configuredLogin(
+          alias,
+          auth.headerName ?? this.serverConfig.defaultApiKeyHeader,
+          auth.apiKey,
+        );
       case 'sgn':
-        return await this.exchangeSgnToken(auth, baseUrl, ctx);
+        return await this.exchangeToken(
+          `${baseUrl}/token`,
+          { username: auth.username, password: auth.password, grant_type: 'password' },
+          { label: 'SGN', loginId: digest('sgn', auth.username) },
+          ctx,
+        );
       case 'oauth2':
-        return await this.exchangeOAuth2Token(auth, baseUrl, ctx);
+        return await this.exchangeToken(
+          auth.tokenUrl ?? `${baseUrl}/token`,
+          {
+            client_id: auth.clientId,
+            client_secret: auth.clientSecret,
+            grant_type: 'client_credentials',
+          },
+          { label: 'OAuth2', loginId: digest('oauth2', auth.tokenUrl ?? '', auth.clientId) },
+          ctx,
+        );
       default: {
         const _exhaustive: never = auth;
         throw validationError('Unknown auth mode', { received: _exhaustive });
@@ -217,72 +225,39 @@ export class ServerRegistry {
     }
   }
 
-  private async exchangeSgnToken(
-    auth: Extract<ConnectAuth, { mode: 'sgn' }>,
-    baseUrl: string,
+  /**
+   * Trade a login for an access token. A token response can repeat the login, so
+   * no error says anything about it beyond what is missing. SGN always takes its
+   * token as `Bearer`; OAuth2 names the scheme in `token_type`.
+   */
+  private async exchangeToken(
+    tokenUrl: string,
+    body: Record<string, string>,
+    { label, loginId }: { label: 'SGN' | 'OAuth2'; loginId: string },
     ctx: Context,
-  ): Promise<ResolvedAuth> {
-    const tokenUrl = joinUrl(baseUrl, '/token');
-    const payload = await this.fetchToken(
-      tokenUrl,
-      {
-        username: auth.username,
-        password: auth.password,
-        grant_type: 'password',
-      },
-      ctx,
-    );
-    if (!payload.access_token) {
-      throw forbidden('SGN token exchange returned no access_token', {
-        tokenUrl: displayTokenUrl(tokenUrl),
-        payloadKeys: Object.keys(payload),
-        reason: 'auth_no_access_token',
-      });
-    }
-    const resolved: ResolvedAuth = {
+  ): Promise<ConnectionLogin> {
+    const payload = await this.fetchToken(tokenUrl, body, ctx);
+    const token = typeof payload.access_token === 'string' ? payload.access_token : '';
+    const scheme =
+      (label === 'OAuth2' && typeof payload.token_type === 'string' && payload.token_type.trim()) ||
+      'Bearer';
+    const login: ConnectionLogin = {
       headerName: 'Authorization',
-      headerValue: `Bearer ${payload.access_token}`,
+      headerValue: `${scheme} ${token}`,
+      loginId,
     };
+    if (!token || !isSendable(login)) {
+      throw forbidden(
+        token
+          ? `${label} token exchange returned an access_token that an HTTP header cannot carry`
+          : `${label} token exchange returned no access_token`,
+        { tokenUrl: displayTokenUrl(tokenUrl), reason: 'auth_no_access_token' },
+      );
+    }
     if (payload.expires_in && Number.isFinite(payload.expires_in)) {
-      resolved.expiresAt = new Date(Date.now() + payload.expires_in * 1000).toISOString();
+      login.expiresAt = new Date(Date.now() + payload.expires_in * 1000).toISOString();
     }
-    return resolved;
-  }
-
-  private async exchangeOAuth2Token(
-    auth: Extract<ConnectAuth, { mode: 'oauth2' }>,
-    baseUrl: string,
-    ctx: Context,
-  ): Promise<ResolvedAuth> {
-    const tokenUrl = auth.tokenUrl ?? joinUrl(baseUrl, '/token');
-    const payload = await this.fetchToken(
-      tokenUrl,
-      {
-        client_id: auth.clientId,
-        client_secret: auth.clientSecret,
-        grant_type: 'client_credentials',
-      },
-      ctx,
-    );
-    if (!payload.access_token) {
-      throw forbidden('OAuth2 token exchange returned no access_token', {
-        tokenUrl: displayTokenUrl(tokenUrl),
-        payloadKeys: Object.keys(payload),
-        reason: 'auth_no_access_token',
-      });
-    }
-    const tokenType =
-      typeof payload.token_type === 'string' && payload.token_type.trim()
-        ? payload.token_type.trim()
-        : 'Bearer';
-    const resolved: ResolvedAuth = {
-      headerName: 'Authorization',
-      headerValue: `${tokenType} ${payload.access_token}`,
-    };
-    if (payload.expires_in && Number.isFinite(payload.expires_in)) {
-      resolved.expiresAt = new Date(Date.now() + payload.expires_in * 1000).toISOString();
-    }
-    return resolved;
+    return login;
   }
 
   /**
@@ -336,13 +311,19 @@ export type TokenFetcher = (
   options: { timeoutMs: number; rejectPrivateIPs: boolean },
 ) => Promise<TokenResponse>;
 
+/** The fields read from a token response, each checked where it is used. */
 interface TokenResponse {
-  access_token?: string;
+  access_token?: unknown;
   expires_in?: number;
-  token_type?: string;
+  token_type?: unknown;
   [key: string]: unknown;
 }
 
+/**
+ * Posts the login to the token URL. It goes on only to the same host, or that
+ * host's HTTPS address (`sendBody`), and the token must come from that answer:
+ * one read by a later `GET` is refused.
+ */
 const defaultTokenFetcher: TokenFetcher = async (url, body, ctx, options) => {
   const shown = displayTokenUrl(url);
   const form = new URLSearchParams();
@@ -351,16 +332,24 @@ const defaultTokenFetcher: TokenFetcher = async (url, body, ctx, options) => {
   }
   let response: Response;
   try {
-    response = await fetchWithTimeout(url, options.timeoutMs, ctx, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
+    response = await sendBody(
+      url,
+      options.timeoutMs,
+      ctx,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
+        signal: ctx.signal,
+        rejectPrivateIPs: options.rejectPrivateIPs,
+        // A rejection can repeat the login, so none of its body is captured or logged.
+        errorBodyLimit: 0,
       },
-      body: form.toString(),
-      signal: ctx.signal,
-      rejectPrivateIPs: options.rejectPrivateIPs,
-    });
+      'refuse',
+    );
   } catch (err) {
     // A stall or a cancellation is not a rejected exchange; the registry reports those.
     if (ctx.signal.aborted || (isTimeout(err) && err.data?.errorSource !== 'FetchHttpError')) {
@@ -376,33 +365,65 @@ const defaultTokenFetcher: TokenFetcher = async (url, body, ctx, options) => {
         { cause: err },
       );
     }
+    // An unparseable token URL is not chained: the runtime's error holds the URL.
+    const cause = err instanceof McpError ? err : undefined;
+    const status = cause?.data?.status;
+    if (typeof status === 'number' && status >= 300 && status < 400) {
+      throw tokenRedirected(shown, status, cause);
+    }
     throw forbidden(
       `Token exchange failed at ${shown}. Verify credentials and that the server exposes /token.`,
       {
         tokenUrl: shown,
         reason: 'auth_token_exchange_failed',
       },
-      { cause: err },
+      { cause },
     );
+  }
+  if (response.redirected) {
+    await response.body?.cancel();
+    throw tokenRedirected(shown, 303);
   }
   const text = await response.text();
   if (!text) {
     throw serviceUnavailable('Token exchange returned an empty body', { tokenUrl: shown });
   }
+  let payload: unknown;
   try {
-    return JSON.parse(text) as TokenResponse;
-  } catch (err) {
-    throw serviceUnavailable(
-      'Token exchange returned non-JSON response',
-      { tokenUrl: shown, bodyPreview: text.slice(0, 200) },
-      { cause: err },
-    );
+    payload = JSON.parse(text);
+  } catch {
+    // Not chained: a JSON parse error quotes the text it stopped at.
+    throw serviceUnavailable('Token exchange returned non-JSON response', { tokenUrl: shown });
   }
+  return typeof payload === 'object' && payload !== null ? (payload as TokenResponse) : {};
 };
 
 /**
+ * A token URL whose redirect the login may not follow. A 307 or 308 that stays on
+ * the host is followed a few times before it gets here; the other statuses ask
+ * for a request that no longer carries the login.
+ */
+function tokenRedirected(shown: string, status: number, cause?: McpError): McpError {
+  const where =
+    status === 307 || status === 308
+      ? 'redirects to another host or never settles'
+      : 'redirects in a way that drops the login';
+  return forbidden(
+    `Token exchange failed at ${shown}: the token URL ${where} (HTTP ${status}), and a login goes only to the host configured for it.`,
+    {
+      tokenUrl: shown,
+      reason: 'auth_token_exchange_failed',
+      recovery: {
+        hint: "Ask the operator to configure the final address, as this alias's base URL or its OAuth token URL, then retry.",
+      },
+    },
+    { cause },
+  );
+}
+
+/**
  * A token URL as errors and logs name it: origin and path only. A configured
- * or caller-supplied token URL is never checked for userinfo or a query
+ * token URL is never checked for userinfo or a query
  * string, either of which can carry a secret.
  */
 function displayTokenUrl(tokenUrl: string): string {
@@ -427,36 +448,59 @@ function validateAlias(alias: string): void {
   }
 }
 
-/** Throw a `ValidationError` unless `baseUrl` is an absolute http(s) URL without userinfo. */
-export function validateBaseUrl(baseUrl: string): void {
-  let parsed: URL;
+/**
+ * The rule a BrAPI base URL breaks, worded for the message that refuses it, or
+ * `undefined` for a usable one. A stored base URL is shown and logged, and a
+ * refused one can hold a login anywhere, its scheme included, so the wording
+ * never repeats any of it.
+ */
+export function baseUrlProblem(baseUrl: string): string | undefined {
+  if (!URL.canParse(baseUrl)) return 'it is not an absolute URL';
+  const url = new URL(baseUrl);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return 'its scheme must be http or https';
+  }
+  if (url.username || url.password) {
+    return 'credentials in the URL (user:password@host) are not supported, only a login configured on the server';
+  }
+  // Call paths are appended to the base URL. `href` keeps a bare `?` or `#`.
+  if (url.href.includes('?')) return 'it has a query string, and BrAPI paths are appended to it';
+  if (url.href.includes('#')) return 'it has a fragment, and BrAPI paths are appended to it';
+  return;
+}
+
+/** `value` without the slashes at its end, in time linear in its length. */
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
+}
+
+/** A login the operator configured as a header value, refused when no header can carry it. */
+function configuredLogin(alias: string, headerName: string, headerValue: string): ConnectionLogin {
+  const login: ConnectionLogin = { headerName, headerValue };
+  if (isSendable(login)) return login;
+  throw configurationError(
+    `The login configured on the server for alias '${alias}' cannot be sent in an HTTP header. No request was made.`,
+    {
+      reason: 'alias_login_invalid',
+      alias,
+      retryable: false,
+      recovery: {
+        hint: `Ask the operator to correct the key, token or header name configured for alias '${alias}', then retry.`,
+      },
+    },
+  );
+}
+
+/** Checked before a request goes out, because a runtime can quote a header it refuses. */
+function isSendable({ headerName, headerValue }: ConnectionLogin): boolean {
   try {
-    parsed = new URL(baseUrl);
+    new Headers([[headerName, headerValue]]);
+    return true;
   } catch {
-    throw validationError(`Invalid baseUrl '${baseUrl}' — not a valid URL.`, { baseUrl });
+    return false;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw validationError(`Invalid baseUrl protocol '${parsed.protocol}'. Use http or https.`, {
-      baseUrl,
-    });
-  }
-  // Userinfo is never sent upstream as auth, but a stored baseUrl is echoed and
-  // logged, so it is refused rather than kept. The URL is not echoed back.
-  if (parsed.username || parsed.password) {
-    throw validationError(
-      'Invalid baseUrl: credentials in the URL (user:password@host) are not supported. Pass them in `auth`, or configure them server-side for the alias.',
-    );
-  }
-}
-
-function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, '');
-}
-
-function joinUrl(baseUrl: string, path: string): string {
-  const trimmedBase = baseUrl.replace(/\/+$/, '');
-  const prefixedPath = path.startsWith('/') ? path : `/${path}`;
-  return `${trimmedBase}${prefixedPath}`;
 }
 
 function isRegisteredServer(value: unknown): value is RegisteredServer {

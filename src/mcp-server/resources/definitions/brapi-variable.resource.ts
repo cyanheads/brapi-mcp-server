@@ -5,29 +5,27 @@
  * envelope). Fills the resource gap alongside `brapi://study/{id}` and
  * `brapi://germplasm/{id}`.
  *
- * Fetches the canonical `/variables/{observationVariableDbId}` payload directly
- * (trait, scale, method, ontology) and returns it verbatim — mirroring how
- * `brapi_get_germplasm` reads `/germplasm/{id}`. A 404 (or an empty record)
- * surfaces as the typed `variable_not_found` error.
+ * Uses the detail route or selects the exact variable from list or search results.
  *
  * @module mcp-server/resources/definitions/brapi-variable.resource
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { requireRegisteredConnection } from '@/mcp-server/tools/shared/find-helpers.js';
 import {
-  buildRequestOptions,
-  isUpstreamNotFound,
-  requireRegisteredConnection,
-} from '@/mcp-server/tools/shared/find-helpers.js';
+  lookupRecord,
+  RECORD_LOOKUP_INCONCLUSIVE,
+} from '@/mcp-server/tools/shared/record-lookup.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 
 export const brapiVariableResource = resource('brapi://variable/{observationVariableDbId}', {
   name: 'brapi-variable',
   title: 'BrAPI observation variable record',
   description:
-    'Single observation-variable resource on the default BrAPI connection — the canonical /variables/{id} record (trait, scale, method, ontology), addressable by URI. The single-record equivalent of brapi_find_variables.',
+    'Read one observation variable by exact DbId on the default connection, including its trait, scale, method and ontology when available. The single-record equivalent of brapi_find_variables.',
   mimeType: 'application/json',
   errors: [
     {
@@ -52,7 +50,7 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the default alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -64,6 +62,7 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    RECORD_LOOKUP_INCONCLUSIVE,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -78,7 +77,7 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for the default alias, then read this resource again.',
+        'Ask the operator to configure credentials for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
@@ -86,15 +85,33 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for the default alias that do, then read this resource again.',
+        'Ask the operator to check permissions for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials',
+      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the default base URL to an absolute http(s) URL, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for the default alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for the default alias, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -124,34 +141,20 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
   async handler(params, ctx) {
     const client = getBrapiClient();
     const connection = await requireRegisteredConnection(ctx, undefined);
-    const id = encodeURIComponent(params.observationVariableDbId);
-
-    let env: Awaited<ReturnType<typeof client.get<Record<string, unknown>>>>;
-    try {
-      env = await client.get<Record<string, unknown>>(
-        connection.baseUrl,
-        `/variables/${id}`,
-        ctx,
-        buildRequestOptions(connection, undefined, { singleton: true }),
-      );
-    } catch (err) {
-      if (isUpstreamNotFound(err)) {
-        throw ctx.fail(
-          'variable_not_found',
-          `Observation variable '${params.observationVariableDbId}' not found on ${connection.baseUrl}.`,
-          { observationVariableDbId: params.observationVariableDbId, baseUrl: connection.baseUrl },
-          { cause: err },
-        );
-      }
-      throw err;
-    }
-
-    const variable = env.result;
-    if (
-      !variable ||
-      typeof variable !== 'object' ||
-      !(variable as Record<string, unknown>).observationVariableDbId
-    ) {
+    const profile = await getCapabilityRegistry().profile(
+      connection.baseUrl,
+      ctx,
+      connection.resolvedAuth ? { auth: connection.resolvedAuth } : {},
+    );
+    const variable = await lookupRecord({
+      client,
+      connection,
+      ctx,
+      profile,
+      noun: 'variables',
+      id: params.observationVariableDbId,
+    });
+    if (!variable) {
       throw ctx.fail(
         'variable_not_found',
         `Observation variable '${params.observationVariableDbId}' not found on ${connection.baseUrl}.`,

@@ -1,16 +1,11 @@
 /**
  * @fileoverview Types for BrAPI dialects — per-server adapters that translate
  * spec-shape filters / payloads into whatever the upstream actually honors.
- * BrAPI v2.1 normalized filter names to plural forms, but real implementations
- * lag the spec by years. CassavaBase, BMS, GERMINATE, T3 each have their own
+ * BrAPI v2.1 distinguishes scalar list keys from search arrays.
+ * CassavaBase, BMS, GERMINATE, T3 each have their own
  * quirks. The dialect interface is the single seam through which we adapt
  * outbound traffic to those servers without bleeding the special cases into
  * tool definitions.
- *
- * Start with one capability — `adaptGetFilters` — and add optional methods
- * (`adaptSearchBody`, `normalizeRow`, etc.) as new quirk classes surface. Any
- * method beyond the required core is optional so new dialects don't have to
- * implement quirks they don't have.
  *
  * @module services/brapi-dialect/types
  */
@@ -57,11 +52,12 @@ export interface BrapiDialect {
    * are passed as a read-only record; implementations must return a fresh
    * object rather than mutating the input.
    *
-   * The default `spec` dialect returns the input untouched. Server-specific
-   * dialects translate, drop, or downcast filters so the upstream receives
+   * Dialects translate, drop, or downcast filters so the upstream receives
    * names and shapes it actually honors.
    */
   adaptGetFilters(endpoint: string, filters: Readonly<Record<string, unknown>>): DialectAdaptation;
+  /** Translate the same merged inputs to a POST /search request. */
+  adaptSearchBody?(endpoint: string, filters: Readonly<Record<string, unknown>>): DialectAdaptation;
   /**
    * POST `/search/{noun}` routes the dialect knows are dead — advertised in
    * `/calls` but in practice unresponsive, broken, or returning malformed
@@ -123,4 +119,14 @@ export interface BrapiDialect {
    * `adaptGetFilters` (for example coordinate-axis recovery).
    */
   readonly notes?: readonly string[];
+  /**
+   * Observation time bounds are compared as calendar days, read only as a pair,
+   * and a date-time fails the request. `brapi_find_observations` sends widened
+   * days and checks each row against the exact bounds. Set on the SGN family.
+   */
+  readonly observationDayBounds?: true;
+  /** SGN serves wildcard germplasm lookups and exact-only study and location names. */
+  readonly sgnNameSearch?: true;
+  /** Verify ignored image filters locally and recover lists whose second page is empty. */
+  readonly verifyImageList?: true;
 }

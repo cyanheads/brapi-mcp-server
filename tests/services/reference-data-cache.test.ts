@@ -17,7 +17,11 @@ import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { BrapiClient, type BrapiEnvelope, type Fetcher } from '@/services/brapi-client/index.js';
-import { breedbaseDialect, cassavabaseDialect } from '@/services/brapi-dialect/index.js';
+import {
+  breedbaseDialect,
+  cassavabaseDialect,
+  specDialect,
+} from '@/services/brapi-dialect/index.js';
 import type { BrapiDialect } from '@/services/brapi-dialect/types.js';
 import type { CallDescriptor, CapabilityProfile } from '@/services/capability-registry/types.js';
 import { ReferenceDataCache } from '@/services/reference-data-cache/reference-data-cache.js';
@@ -68,6 +72,46 @@ describe('ReferenceDataCache', () => {
   beforeEach(() => {
     client = makeClient();
     cache = makeCache(client);
+  });
+
+  describe('two logins on one server', () => {
+    const login = (token: string) => ({
+      auth: { headerName: 'Authorization', headerValue: `Bearer ${token}` },
+    });
+    const visibleToAdmin = () =>
+      client.get.mockImplementation(async (_url, _path, _ctx, options) =>
+        envelope({
+          data:
+            options.auth?.headerValue === 'Bearer SYNTHADMIN'
+              ? [{ programDbId: 'p1', programName: 'Private program' }]
+              : [],
+        }),
+      );
+
+    it.each([
+      ['SYNTHADMIN', 'SYNTHGUEST'],
+      ['SYNTHGUEST', 'SYNTHADMIN'],
+    ])('a record read by %s is cached for that login only, then %s', async (first, second) => {
+      visibleToAdmin();
+      const ctx = createMockContext({ tenantId: 't1' });
+      for (const token of [first, second, first]) {
+        const found = await cache.getPrograms(BASE_URL, ['p1'], ctx, login(token));
+        expect(found.has('p1'), token).toBe(token === 'SYNTHADMIN');
+      }
+      const { items } = await ctx.state.list('brapi/ref/');
+      expect(items).toHaveLength(1);
+      expect(items[0]?.key).not.toContain('SYNTH');
+    });
+
+    it('a login that exchanges its token keeps its cached records under a new token', async () => {
+      visibleToAdmin();
+      const ctx = createMockContext({ tenantId: 't1' });
+      const options = (token: string) => ({ auth: { ...login(token).auth, loginId: 'digest' } });
+      await cache.getPrograms(BASE_URL, ['p1'], ctx, options('SYNTHADMIN'));
+      const found = await cache.getPrograms(BASE_URL, ['p1'], ctx, options('SYNTHLATER'));
+      expect(found.get('p1')?.programName).toBe('Private program');
+      expect(client.get).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('getPrograms', () => {
@@ -297,6 +341,19 @@ describe('ReferenceDataCache foreign-key routes (#125)', () => {
   const json = (body: unknown) =>
     new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
   const requested = () => fetcher.mock.calls.map((c) => new URL(String(c[0])));
+  it('requests every distinct ID on scalar list routes', async () => {
+    fetcher.mockImplementation(async (url: string) =>
+      json(envelope({ data: [{ trialDbId: new URL(url).searchParams.get('trialDbId') }] })),
+    );
+    const result = await cache.getTrials(
+      BASE_URL,
+      ['a', 'b', 'a'],
+      createMockContext({ tenantId: 'test-tenant' }),
+      { dialect: specDialect },
+    );
+    expect(requested().map((u) => u.searchParams.get('trialDbId'))).toEqual(['a', 'b']);
+    expect([...result.keys()]).toEqual(['a', 'b']);
+  });
   const lastSegment = (url: unknown) => decodeURIComponent(String(url).split('/').pop() ?? '');
   const notFound404 = () =>
     new McpError(JsonRpcErrorCode.NotFound, 'Fetch failed. Status: 404', { status: 404 });

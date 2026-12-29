@@ -41,7 +41,11 @@ async function connect(fetcher: MockFetcher, calls = ['locations'], serverName =
       return jsonResponse(
         envelope({
           serverName,
-          calls: calls.map((service) => ({ service, methods: ['GET'], versions: ['2.1'] })),
+          calls: calls.map((service) => ({
+            service,
+            methods: [service.startsWith('search/') ? 'POST' : 'GET'],
+            versions: ['2.1'],
+          })),
         }),
       );
     }
@@ -99,6 +103,98 @@ const formatText = (result: Parameters<NonNullable<typeof brapiFindLocations.for
 
 describe('brapi_find_locations tool', () => {
   let fetcher: MockFetcher;
+
+  it('recovers missing SGN names once, retaining exact rows, countries and bbox', async () => {
+    const ctx = await connect(fetcher, ['locations'], 'Breedbase');
+    const exact = locRow({ locationName: 'East' });
+    fetcher.mockImplementation(async (url) => {
+      const params = new URL(url).searchParams;
+      const data = params.has('locationNames')
+        ? [exact]
+        : [
+            exact,
+            locRow({ locationDbId: '2', locationName: 'East wing' }),
+            locRow({ locationDbId: '3', locationName: 'Namulonge-NaCRRI' }),
+            locRow({ locationDbId: '4', locationName: 'Namulonge west', latitude: 12 }),
+          ];
+      return jsonResponse(envelope({ data }, { totalCount: data.length }));
+    });
+    const { structured, text } = await callContract(ctx, {
+      locationNames: ['East', 'námulonge', 'ghost'],
+      countryCodes: ['USA'],
+      bbox: { minLon: -80, minLat: 35, maxLon: -78, maxLat: 36 },
+    });
+    expect(structured).toMatchObject({
+      totalCount: 2,
+      results: [{ locationDbId: 'loc-1' }, { locationDbId: '3' }],
+    });
+    expect(text).toContain('Namulonge-NaCRRI');
+    expect(text).toContain('matched locally');
+    expect(text).toContain('unresolved');
+    expect(fetcher.mock.calls).toHaveLength(2);
+    expect(new URL(fetcher.mock.calls[1]![0]).searchParams.get('countryCodes')).toBe('USA');
+  });
+
+  it('keeps exact SGN names on the plural route without a second call', async () => {
+    const ctx = await connect(fetcher, ['locations'], 'Breedbase');
+    serveLocations(fetcher, [locRow({ locationName: 'Namulonge-NaCRRI' })]);
+    const { structured, text } = await callContract(ctx, { locationNames: ['Namulonge-NaCRRI'] });
+    expect(structured).toMatchObject({ totalCount: 1, results: [{ locationDbId: 'loc-1' }] });
+    expect(text).toContain('Namulonge-NaCRRI');
+    expect(fetcher.mock.calls).toHaveLength(1);
+    expect(new URL(fetcher.mock.calls[0]![0]).searchParams.get('locationNames')).toBe(
+      'Namulonge-NaCRRI',
+    );
+  });
+
+  it('checks country codes locally on GET-only spec routes', async () => {
+    const ctx = await connect(fetcher);
+    serveLocations(fetcher, [
+      locRow(),
+      locRow({ locationDbId: 'other', countryCode: 'UKR' }),
+      locRow({ locationDbId: 'none', countryCode: null }),
+    ]);
+    const { structured, text } = await callContract(ctx, { countryCodes: ['USA'] });
+    expect(structured).toMatchObject({ results: [{ locationDbId: 'loc-1' }], totalCount: 1 });
+    expect(text).toContain('locally');
+    expect(text).toContain('Excluded 1 location(s) whose countryCode and countryName');
+    expect(new URL(fetcher.mock.calls[0]![0]).searchParams.has('countryCodes')).toBe(false);
+  });
+
+  it.each([
+    ['an English name', { countryNames: ['United States'] }, ['a2', 'a3', 'num', 'name', 'odd']],
+    ['an alpha-3 code', { countryCodes: ['USA'] }, ['a2', 'a3', 'num', 'name', 'odd']],
+    ['an alpha-2 code', { countryCodes: ['us'] }, ['a2', 'a3', 'num', 'name', 'odd']],
+    ['a code outside ISO 3166-1', { countryCodes: ['XKX'] }, ['user']],
+    ['a number that calling codes share', { countryNames: ['Zambia'] }, ['zmb']],
+    ['a number as spelled', { countryCodes: ['260'] }, ['zmb']],
+  ])('compares countries, not spellings, on GET-only spec routes: %s', async (_l, input, ids) => {
+    const ctx = await connect(fetcher);
+    serveLocations(fetcher, [
+      locRow({ locationDbId: 'a2', countryCode: 'US' }),
+      locRow({ locationDbId: 'a3', countryCode: 'USA' }),
+      locRow({ locationDbId: 'num', countryCode: '840' }),
+      locRow({ locationDbId: 'name', countryCode: null, countryName: 'United States' }),
+      locRow({ locationDbId: 'odd', countryCode: '1', countryName: 'United States' }),
+      locRow({ locationDbId: 'ken', countryCode: 'KEN', countryName: 'Kenya' }),
+      // 260 is Zambia's calling code and the ISO numeric code of another country.
+      locRow({ locationDbId: 'zmb', countryCode: '260', countryName: 'Zambia' }),
+      locRow({ locationDbId: 'user', countryCode: 'XKX' }),
+      locRow({ locationDbId: 'none', countryCode: null }),
+    ]);
+    const { structured, text } = await callContract(ctx, input);
+    expect((structured.results as { locationDbId: string }[]).map((r) => r.locationDbId)).toEqual(
+      ids,
+    );
+    expect(structured.totalCount).toBe(ids.length);
+    const warnings = (structured.warnings as string[]).join('\n');
+    expect(warnings).toContain(
+      `Excluded ${ids[0] === 'user' ? 1 : 2} location(s) whose countryCode and countryName`,
+    );
+    expect(warnings).not.toContain('may not honor');
+    expect(warnings).not.toContain('Could not verify the country filter');
+    for (const id of ids) expect(text).toContain(`id=\`${id}\``);
+  });
 
   beforeEach(() => {
     fetcher = initTestServices();
@@ -182,11 +278,7 @@ describe('brapi_find_locations tool', () => {
     'preserves a numeric extraFilters country restriction: %j',
     async (countryCodes) => {
       const ctx = await connect(fetcher);
-      fetcher.mockImplementation(async (url: string) => {
-        const filtered = new URL(String(url)).searchParams.getAll('countryCodes').includes('508');
-        const rows = filtered ? [locRow({ countryCode: '508' })] : [locRow()];
-        return jsonResponse(envelope({ data: rows }, { totalCount: rows.length }));
-      });
+      serveLocations(fetcher, [locRow({ countryCode: '508' }), locRow({ locationDbId: 'other' })]);
       const { result, structured } = await callContract(ctx, {
         countryNames: ['Atlantis'],
         extraFilters: { countryCodes },
@@ -272,7 +364,7 @@ describe('brapi_find_locations tool', () => {
   );
 
   it('warns when a requested country appears but unrelated countries are also returned', async () => {
-    const ctx = await connect(fetcher);
+    const ctx = await connect(fetcher, ['locations', 'search/locations']);
     fetcher.mockResolvedValue(
       jsonResponse(
         envelope(
@@ -294,6 +386,26 @@ describe('brapi_find_locations tool', () => {
 
     expect(warningsOf(ctx).join('\n')).toContain('carried other values');
     expect(warningsOf(ctx).join('\n')).toContain('USA');
+  });
+
+  it('reads another spelling of a requested country as the filter being honored', async () => {
+    const ctx = await connect(fetcher, ['locations', 'search/locations']);
+    fetcher.mockResolvedValue(
+      jsonResponse(
+        envelope(
+          {
+            data: [
+              locRow({ locationDbId: 'a2', countryCode: 'US' }),
+              locRow({ locationDbId: 'num', countryCode: '840' }),
+            ],
+          },
+          { totalCount: 2 },
+        ),
+      ),
+    );
+    const { structured } = await callContract(ctx, { countryNames: ['United States'] });
+    expect(structured.totalCount).toBe(2);
+    expect((structured.warnings as string[]).join('\n')).not.toContain('may not honor');
   });
 
   it('tolerates null values on optional fields and skips coords in format() (Cassavabase shape)', async () => {
@@ -455,12 +567,21 @@ describe('brapi_find_locations tool', () => {
   });
 
   it('checks the country filter sent after an extraFilters fallback and reports absent codes', async () => {
-    const ctx = await connect(fetcher);
-    serveLocations(fetcher, [
-      locRow({ locationDbId: 'match', countryCode: 'UGA' }),
-      locRow({ locationDbId: 'unknown', countryCode: null }),
-      locRow({ locationDbId: 'unexpected', countryCode: 'ZMB' }),
-    ]);
+    const ctx = await connect(fetcher, ['locations', 'search/locations']);
+    fetcher.mockResolvedValueOnce(
+      jsonResponse(
+        envelope(
+          {
+            data: [
+              locRow({ locationDbId: 'match', countryCode: 'UGA' }),
+              locRow({ locationDbId: 'unknown', countryCode: null }),
+              locRow({ locationDbId: 'unexpected', countryCode: 'ZMB' }),
+            ],
+          },
+          { totalCount: 3 },
+        ),
+      ),
+    );
 
     const { structured, text } = await callContract(ctx, {
       countryNames: ['Atlantis'],
@@ -664,13 +785,14 @@ describe('brapi_find_locations tool', () => {
       ['Atlantis'],
     ],
   ])('%s', async (_label, input, codes, fragments) => {
-    const ctx = await connect(fetcher);
+    const ctx = await connect(fetcher, ['locations', 'search/locations']);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
     await brapiFindLocations.handler(brapiFindLocations.input.parse(input), ctx);
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('countryCodes').sort()).toEqual(codes);
+    expect(url.pathname).toMatch(/search\/locations$/);
+    expect(JSON.parse(String(fetcher.mock.calls[0]![3].body)).countryCodes.sort()).toEqual(codes);
     const warnings = warningsOf(ctx).join('\n');
     for (const fragment of fragments) expect(warnings).toContain(fragment);
   });
@@ -930,13 +1052,16 @@ describe('brapi_find_locations country names on SGN servers', () => {
     ['brapi-test', 'BrAPI Community Test Server'],
     ['bms', 'BMS'],
   ])('the %s dialect still sends alpha-3 only', async (_dialect, serverName) => {
-    const ctx = await connect(fetcher, ['locations'], serverName);
+    const ctx = await connect(fetcher, ['locations', 'search/locations'], serverName);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
     const { structured } = await callContract(ctx, { countryNames: ['Uganda'] });
 
     const params = new URL(String(fetcher.mock.calls[0]![0])).searchParams;
-    expect([...params.getAll('countryCodes'), ...params.getAll('countryCode')]).toEqual(['UGA']);
+    if (_dialect === 'spec')
+      expect(JSON.parse(String(fetcher.mock.calls[0]![3].body)).countryCodes).toEqual(['UGA']);
+    else
+      expect([...params.getAll('countryCodes'), ...params.getAll('countryCode')]).toEqual(['UGA']);
     expect(warningsOf(structured)).toContain('ISO 3166-1 alpha-3: "Uganda" → UGA.');
   });
 

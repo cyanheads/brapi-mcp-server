@@ -2,7 +2,7 @@
  * @fileoverview Submission scale evidence with and without a usable study filter.
  * @module tests/tools/brapi-submit-scales.test
  */
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { brapiSubmitObservations as submit } from '@/mcp-server/tools/definitions/brapi-submit-observations.tool.js';
@@ -76,7 +76,7 @@ async function server(
 }
 
 it.each([true, false])(
-  'uses the scoped GET alone when the server honors studyDbId (advertised: %s)',
+  'retains complete scoped membership and only fetches a missing scale when advertised (%s)',
   async (advertised) => {
     const { ctx, reads } = await server(
       advertised ? ['variables', 'search/variables'] : ['search/variables'],
@@ -84,7 +84,9 @@ it.each([true, false])(
       'Breedbase',
     );
     const output = await submit.handler(preview(['v', '100000'], ['other', '0']), ctx);
-    expect(reads).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(advertised ? 2 : 1);
+    if (advertised)
+      expect(reads.mock.calls[1]?.[0].searchParams.get('observationVariableDbId')).toBe('other');
     expect(reads.mock.calls[0]?.[0].searchParams.get('studyDbId')).toBe('s');
     expect(output.result).toMatchObject({
       knownVariableCount: 1,
@@ -103,6 +105,122 @@ function rendered(output: Parameters<NonNullable<typeof submit.format>>[0]) {
     .map((block) => (block.type === 'text' ? block.text : ''))
     .join('\n');
 }
+
+it('keeps a verified row beside a malformed study entry', async () => {
+  const { ctx, reads } = await server(
+    ['variables'],
+    (url) => (url.searchParams.has('studyDbId') ? list([numerical, null]) : list([])),
+    'Test',
+  );
+  const output = await submit.handler(preview(['v', '100000']), ctx);
+  expect(output.result).toMatchObject({ flagged: 1, knownVariableCount: 1 });
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(rendered(output)).toContain('incomplete');
+});
+
+it.each(['incomplete', 'failed', 'sparse'])(
+  'checks unresolved scales after a %s study read before preview and consent',
+  async (mode) => {
+    const { ctx, reads } = await server(
+      ['variables', 'search/variables'],
+      (_url, init) => {
+        if (init.method === 'GET') {
+          if (mode === 'failed') throw serviceUnavailable('HTTP 503', { status: 503 });
+          const data = [
+            { ...numerical, observationVariableDbId: 'known' },
+            ...(mode === 'sparse' ? [{ observationVariableDbId: 'v', scale: {} }] : []),
+          ];
+          return jsonResponse(envelope({ data }, { totalCount: 2 }));
+        }
+        return list([numerical, { observationVariableDbId: 'known', scale: { dataType: 'Date' } }]);
+      },
+      'Test',
+    );
+    const input = preview(
+      ['v', '100000'],
+      ['v', '99999'],
+      ['known', mode === 'failed' ? '2024-04-05' : '12'],
+    );
+    const output = await submit.handler(input, ctx);
+    expect(output.result).toMatchObject({
+      flagged: 1,
+      knownVariableCount: mode === 'failed' ? 0 : mode === 'sparse' ? 2 : 1,
+      perRowWarnings: [{ rowIndex: 0 }],
+    });
+    expect(rendered(output)).toContain('maximum of 99999');
+    const asked = await expectInputRequired(() => submit.handler({ ...input, mode: 'apply' }, ctx));
+    expect(JSON.stringify(asked.inputRequests)).toContain('1 flagged');
+    expect(reads).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(String(reads.mock.calls[1]?.[1].body)).observationVariableDbIds).toEqual(
+      mode === 'failed' ? ['v', 'known'] : ['v'],
+    );
+  },
+);
+
+it('leaves conflicting evidence unresolved and shares the first read deadline', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.stubEnv('BRAPI_COMPANION_TIMEOUT_MS', '2000');
+  const { ctx, reads } = await server(
+    ['variables'],
+    (url) => {
+      if (url.searchParams.has('studyDbId')) {
+        vi.setSystemTime(Date.now() + 1500);
+        return list([
+          numerical,
+          { ...numerical, scale: { dataType: 'Date' } },
+          { observationVariableDbId: 'x', scale: { dataType: 'Code' } },
+        ]);
+      }
+      return list([numerical]);
+    },
+    'Test',
+  );
+  const input = preview(['v', '100000'], ['x', 'bad']);
+  const output = await submit.handler(input, ctx);
+  expect(rendered(output)).toContain('Scale checks unavailable for 2 of 2');
+  expect(output.result).toMatchObject({ flagged: 0, knownVariableCount: 2 });
+  expect(
+    reads.mock.calls.map(([url, , ms]) => [url.searchParams.get('observationVariableDbId'), ms]),
+  ).toEqual([
+    [null, 2000],
+    ['x', 500],
+  ]);
+  const asked = await expectInputRequired(() => submit.handler({ ...input, mode: 'apply' }, ctx));
+  expect(JSON.stringify(asked.inputRequests)).toContain('Scale checks unavailable for 2 of 2');
+});
+
+it('starts no second lookup after the companion deadline', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.stubEnv('BRAPI_COMPANION_TIMEOUT_MS', '2000');
+  const { ctx, reads } = await server(
+    ['variables'],
+    () => {
+      vi.setSystemTime(Date.now() + 2000);
+      return jsonResponse(envelope({ data: [] }, { totalCount: 10 }));
+    },
+    'Test',
+  );
+  const output = await submit.handler(preview(['v', '100000']), ctx);
+  expect(rendered(output)).toContain('Scale checks unavailable for 1 of 1');
+  expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it.each([401, 403])('propagates HTTP %i during a study or fallback read', async (status) => {
+  for (const fallback of [false, true]) {
+    const { ctx } = await server(
+      ['variables'],
+      (url) => {
+        if (fallback && url.searchParams.has('studyDbId'))
+          return jsonResponse(envelope({ data: [] }, { totalCount: 10 }));
+        throw serviceUnavailable('denied', { status });
+      },
+      'Test',
+    );
+    await expect(submit.handler(preview(['v', '100000']), ctx)).rejects.toMatchObject({
+      code: status === 401 ? JsonRpcErrorCode.Unauthorized : JsonRpcErrorCode.Forbidden,
+    });
+  }
+});
 
 it('checks distinct IDs in one search without using matches as study evidence', async () => {
   const { ctx, reads } = await server(['variables', 'search/variables'], () =>

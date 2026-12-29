@@ -86,7 +86,7 @@ export function createSingularizingDialect(config: SingularizingDialectConfig): 
   ): DialectAdaptation => {
     const mapping = normalizedMappings[endpoint] ?? {};
     const droppedSet = config.droppedFilters?.[endpoint] ?? EMPTY_DROP_SET;
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     const warnings: string[] = [];
     const dropped: string[] = [];
     let requiresEscalation = false;
@@ -100,7 +100,7 @@ export function createSingularizingDialect(config: SingularizingDialectConfig): 
         );
         continue;
       }
-      const entry = mapping[key];
+      const entry = Object.hasOwn(mapping, key) ? mapping[key] : undefined;
       if (!entry) {
         out[key] = value;
         continue;

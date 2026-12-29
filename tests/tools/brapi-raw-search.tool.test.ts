@@ -45,6 +45,30 @@ describe('brapi_raw_search tool', () => {
     resetTestServices();
   });
 
+  it('warns on a contradicted filter without changing raw rows or treating controls as filters', async () => {
+    const ctx = await connect(fetcher);
+    const rows = [
+      { countryCode: 'FR' },
+      { countryCode: 'US', name: 'blue', pageSize: 9, sortBy: 'z' },
+    ];
+    fetcher.mockResolvedValueOnce(jsonResponse(envelope({ data: rows, extra: 12 })));
+    const definition = {
+      ...brapiRawSearch,
+      handler: (input, contractCtx) =>
+        brapiRawSearch.handler(input, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiRawSearch;
+    const out = await runToolContract(
+      definition,
+      { noun: 'trials', body: { countryCodes: ['fr'], name: '*', pageSize: 2, sortBy: 'name' } },
+      { context: { tenantId: 't1' } },
+    );
+    expect(out.structuredContent).toMatchObject({
+      result: { data: rows, extra: 12 },
+      warnings: [expect.stringMatching(/countryCode.*US.*unfiltered/)],
+    });
+    expect(JSON.stringify(out.content)).toMatch(/countryCode.*US.*unfiltered/);
+  });
+
   it('returns sync results when the server inlines the response', async () => {
     const ctx = await connect(fetcher);
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [{ studyDbId: 's-1' }] })));

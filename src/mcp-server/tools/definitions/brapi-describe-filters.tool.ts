@@ -17,7 +17,7 @@ const ENDPOINT_VALUES = listFilterEndpoints();
 
 const FilterDescriptorSchema = z
   .object({
-    name: z.string().describe('Filter parameter name (as accepted by the BrAPI endpoint).'),
+    name: z.string().describe('Filter key for extraFilters. See the description for wire names.'),
     type: z
       .enum(['string', 'integer', 'number', 'boolean', 'date', 'string[]', 'integer[]'])
       .describe('Expected value type.'),
@@ -28,7 +28,7 @@ const FilterDescriptorSchema = z
 
 export const brapiDescribeFilters = tool('brapi_describe_filters', {
   description:
-    'List the valid filter names for a BrAPI endpoint (studies, germplasm, observations, variables, images, variants, locations) — companion lookup for the `extraFilters` passthrough on any `find_*` tool. Entries reflect the BrAPI v2.1 spec; individual servers may implement subsets.',
+    'List finder filter keys and BrAPI v2.1 GET and POST search spellings for studies, germplasm, observations, variables, images, variants or locations. Standard image routes have no study filter. Servers may implement subsets or extensions.',
   annotations: { readOnlyHint: true, idempotentHint: true },
   errors: [
     {

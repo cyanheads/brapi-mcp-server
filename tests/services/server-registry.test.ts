@@ -8,13 +8,19 @@
 
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { inspect } from 'node:util';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import { CALL_DEADLINE_MS, UPSTREAM_TIMEOUT_HINT } from '@/services/brapi-client/index.js';
-import { ServerRegistry, type TokenFetcher } from '@/services/server-registry/server-registry.js';
+import {
+  ServerRegistry,
+  type TokenFetcher,
+  trimTrailingSlashes,
+} from '@/services/server-registry/server-registry.js';
 
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
@@ -253,6 +259,77 @@ describe('ServerRegistry', () => {
       });
     });
 
+    it.each([
+      ['no scheme', 'bob:SYNTHPASS@brapi.example.org/v2', /http or https/],
+      ['another scheme', 'synthpass://brapi.example.org/v2', /http or https/],
+      ['no host', 'http://bob:SYNTHPASS@ho st/v2', /not an absolute URL/],
+      ['credentials', 'https://bob:SYNTHPASS@brapi.example.org/v2', /credentials in the URL/],
+      ['a query string', `${BASE_URL}?api_key=SYNTHPASS`, /query string/],
+      ['an empty query string', `${BASE_URL}?`, /query string/],
+      ['a fragment', `${BASE_URL}#SYNTHPASS`, /fragment/],
+      ['an empty fragment', `${BASE_URL}#`, /fragment/],
+    ])(
+      'refuses a base URL with %s, naming the rule and not the URL',
+      async (_label, baseUrl, rule) => {
+        const err = await registry
+          .resolve(createMockContext({ tenantId: 't1' }), {
+            baseUrl,
+            auth: { mode: 'sgn', username: 'u', password: 'p' },
+          })
+          .then(() => expect.fail('Expected resolve to fail'), registrationError);
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.message).toMatch(rule);
+        expect(inspect(err).toLowerCase()).not.toContain('synthpass');
+        expect(tokenFetcher).not.toHaveBeenCalled();
+      },
+    );
+
+    it('normalizes a base URL in time linear in its length', () => {
+      const baseline = 5_000;
+      const measureCpuUs = (size: number) => {
+        const value = `${BASE_URL}${'/'.repeat(size)}x`;
+        const count = size === baseline ? 32 : 1;
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < count; i++) expect(trimTrailingSlashes(value)).toBe(value);
+        const cpu = process.threadCpuUsage(start);
+        return (cpu.user + cpu.system) / count;
+      };
+      measureCpuUs(baseline);
+      for (let size = baseline * 2; size <= baseline * 64; size *= 2) {
+        let leastUs = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 3; trial++) leastUs = Math.min(leastUs, measureCpuUs(size));
+        expect(leastUs).toBeLessThan(100_000);
+      }
+    }, 0);
+
+    it('stores a base URL without the whitespace around it', async () => {
+      const registered = await registry.register(createMockContext({ tenantId: 't1' }), {
+        baseUrl: ` ${BASE_URL}/ `,
+      });
+      expect(registered.baseUrl).toBe(BASE_URL);
+    });
+
+    it.each([
+      ['bearer', { mode: 'bearer', token: 'SYNTHPASS\nx' }],
+      ['api_key', { mode: 'api_key', apiKey: 'SYNTHPASS\u0000', headerName: 'X-Key' }],
+    ] as const)(
+      'refuses a %s login no header can carry, without quoting it',
+      async (_mode, auth) => {
+        const err = await registry
+          .resolve(createMockContext({ tenantId: 't1' }), { alias: 'lab', baseUrl: BASE_URL, auth })
+          .then(() => expect.fail('Expected resolve to fail'), registrationError);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ConfigurationError,
+          data: {
+            reason: 'alias_login_invalid',
+            alias: 'lab',
+            recovery: { hint: expect.stringContaining('operator') },
+          },
+        });
+        expect(inspect(err)).not.toContain('SYNTHPASS');
+      },
+    );
+
     it('rejects base URLs carrying userinfo without echoing it', async () => {
       const ctx = createMockContext({ tenantId: 't1' });
       const err = await registry
@@ -455,7 +532,13 @@ describe('ServerRegistry token exchange over a real socket', () => {
   });
 
   const realRegistry = (config: Partial<ServerConfig> = {}) =>
-    new ServerRegistry({ ...baseConfig, allowPrivateIps: true, ...config });
+    // Only a case about stalling sets a short timeout; the others wait for the answer.
+    new ServerRegistry({
+      ...baseConfig,
+      allowPrivateIps: true,
+      requestTimeoutMs: 10_000,
+      ...config,
+    });
   const AUTHS = [
     ['sgn', { mode: 'sgn', username: 'u', password: 'p' }],
     ['oauth2', { mode: 'oauth2', clientId: 'c', clientSecret: 's' }],
@@ -550,8 +633,8 @@ describe('ServerRegistry token exchange over a real socket', () => {
     };
     const SECRETS = ['user:pass', 'pass@', 'client_secret', 'leak'];
     const json = { 'Content-Type': 'application/json' };
-    const register = () =>
-      realRegistry({ requestTimeoutMs: 300 })
+    const register = (config: Partial<ServerConfig> = {}) =>
+      realRegistry(config)
         .register(createMockContext({ tenantId: 't1' }), {
           baseUrl: origin,
           auth: { mode: 'oauth2', clientId: 'c', clientSecret: 's', tokenUrl: secretTokenUrl() },
@@ -623,12 +706,192 @@ describe('ServerRegistry token exchange over a real socket', () => {
         }),
       );
 
-      const err = await register();
+      const err = await register(respond ? {} : { requestTimeoutMs: 300 });
 
       expect(err).toBeInstanceOf(McpError);
       expect(err.code).toBe(code);
       expect(tokenHits).toBe(1);
       expectNoSecrets(err);
+    });
+  });
+
+  describe('a token response is never quoted', () => {
+    const LOGINS = [
+      [
+        'sgn',
+        { mode: 'sgn', username: 'SYNTHUSER', password: 'SYNTHPASS' },
+        ['SYNTHUSER', 'SYNTHPASS'],
+      ],
+      [
+        'oauth2',
+        { mode: 'oauth2', clientId: 'SYNTHCLIENT', clientSecret: 'SYNTHSECRET' },
+        ['SYNTHCLIENT', 'SYNTHSECRET'],
+      ],
+    ] as const;
+    /** Everything the framework logger was handed, at any level. */
+    function captureLogs() {
+      const records: unknown[] = [];
+      for (const level of ['debug', 'info', 'notice', 'warning', 'error'] as const) {
+        vi.spyOn(logger, level).mockImplementation((...args: unknown[]) => {
+          records.push(args);
+        });
+      }
+      return () => inspect(records, { depth: 12, maxStringLength: null });
+    }
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(
+      LOGINS.flatMap(([mode, auth, secrets]) =>
+        (
+          [
+            ['an HTML page', 200, `<html>${secrets.join(' ')}</html>`],
+            ['text the JSON parser stops at', 200, `${secrets.join(' ')} rejected`],
+            ['JSON that is not an object', 200, JSON.stringify(secrets.join(' '))],
+            ['JSON null', 200, 'null'],
+            ['an object without a token', 200, JSON.stringify({ [secrets.join('-')]: 1 })],
+            ['a token that is not text', 200, JSON.stringify({ access_token: secrets })],
+            [
+              'a token no header can carry',
+              200,
+              JSON.stringify({ access_token: `${secrets[0]}\n${secrets[1]}` }),
+            ],
+            ['a rejection', 401, `bad login ${secrets.join(' ')}`],
+            ['a server error', 500, `failed for ${secrets.join(' ')}`],
+          ] as const
+        ).map(([label, status, body]) => ({ mode, auth, secrets, label, status, body })),
+      ),
+    )(
+      '$mode: $label (HTTP $status) reaches no message, data, cause or log',
+      async ({ auth, secrets, status, body }) => {
+        answer = (res) => res.writeHead(status, { 'Content-Type': 'text/plain' }).end(body);
+        const logs = captureLogs();
+        const ctx = createMockContext({ tenantId: 't1' });
+        const err = await realRegistry()
+          .register(ctx, { baseUrl: origin, auth })
+          .then(() => expect.fail('Expected registration to fail'), registrationError);
+
+        expect(tokenHits).toBe(1);
+        const surface = `${inspect(err, { depth: 12, maxStringLength: null })}${logs()}`;
+        for (const secret of secrets) expect(surface).not.toContain(secret);
+        expect((await ctx.state.list('brapi/conn/')).items).toEqual([]);
+      },
+    );
+  });
+
+  describe('redirects', () => {
+    const SECRETS = ['SYNTHPASS', 'SYNTHSECRET'];
+    const LOGINS = [
+      ['sgn', { mode: 'sgn', username: 'u', password: 'SYNTHPASS' }],
+      ['oauth2', { mode: 'oauth2', clientId: 'c', clientSecret: 'SYNTHSECRET' }],
+    ] as const;
+    let away: Server;
+    let awayOrigin: string;
+    let awayHits: number;
+
+    beforeEach(async () => {
+      awayHits = 0;
+      away = createServer((_req, res) => {
+        awayHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"access_token":"away"}');
+      });
+      await new Promise<void>((resolve) => away.listen(0, '127.0.0.1', resolve));
+      awayOrigin = `http://127.0.0.1:${(away.address() as AddressInfo).port}`;
+      vi.stubGlobal('fetch', realFetch);
+    });
+    afterEach(async () => {
+      away.closeAllConnections();
+      await new Promise<void>((resolve) => away.close(() => resolve()));
+    });
+
+    const expectRefused = (err: McpError) => {
+      expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
+      expect(err.data).toMatchObject({
+        reason: 'auth_token_exchange_failed',
+        tokenUrl: `${origin}/token`,
+        recovery: { hint: expect.stringMatching(/operator.*final address/) },
+      });
+      const surface = inspect(err, { depth: 12, maxStringLength: null });
+      for (const secret of [...SECRETS, awayOrigin, 'ticket']) {
+        expect(surface).not.toContain(secret);
+      }
+    };
+
+    it.each(
+      LOGINS.flatMap(([mode, auth]) =>
+        [301, 302, 303, 307, 308].map((status) => ({ mode, auth, status })),
+      ),
+    )(
+      'a $mode token request answered $status toward another host stops there',
+      async ({ auth, status }) => {
+        answer = (res) =>
+          res.writeHead(status, { Location: `${awayOrigin}/token?ticket=abc` }).end();
+        const err = await realRegistry()
+          .register(createMockContext({ tenantId: 't1' }), { baseUrl: origin, auth })
+          .then(() => expect.fail('Expected registration to fail'), registrationError);
+        expectRefused(err);
+        if (status >= 307) expect(err.message).toMatch(/redirects to another host/);
+        expect(tokenHits).toBe(1);
+        expect(awayHits).toBe(0);
+      },
+    );
+
+    it.each(LOGINS.flatMap(([mode, auth]) => [307, 308].map((status) => ({ mode, auth, status }))))(
+      'a $mode token request answered $status on its own host logs in',
+      async ({ auth, status }) => {
+        answer = (res) => {
+          if (tokenHits === 1)
+            return void res.writeHead(status, { Location: '/brapi/v2/token' }).end();
+          res.writeHead(200).end('{"access_token":"home"}');
+        };
+        const registered = await realRegistry().register(createMockContext({ tenantId: 't1' }), {
+          baseUrl: origin,
+          auth,
+        });
+        expect(registered.resolvedAuth?.headerValue).toBe('Bearer home');
+        expect(tokenHits).toBe(2);
+      },
+    );
+
+    describe('under the private-address guard', () => {
+      const script = (...responses: Response[]) => {
+        const network = vi.fn(async (_url: string | URL, _init?: RequestInit) => responses.shift());
+        vi.stubGlobal('fetch', network);
+        return network;
+      };
+      const redirect = (status: number, location: string) =>
+        new Response(null, { status, headers: { Location: location } });
+      const connect = (auth: (typeof LOGINS)[number][1]) =>
+        realRegistry({ allowPrivateIps: false }).register(createMockContext({ tenantId: 't1' }), {
+          baseUrl: 'http://8.8.8.8/brapi/v2',
+          auth,
+        });
+
+      it.each(LOGINS)('a %s login follows its host to HTTPS', async (_mode, auth) => {
+        const network = script(
+          redirect(308, 'https://8.8.8.8/brapi/v2/token'),
+          new Response('{"access_token":"secure"}'),
+        );
+        expect((await connect(auth)).resolvedAuth?.headerValue).toBe('Bearer secure');
+        expect(network.mock.calls.map((c) => String(c[0]))).toEqual([
+          'http://8.8.8.8/brapi/v2/token',
+          'https://8.8.8.8/brapi/v2/token',
+        ]);
+      });
+
+      it.each(LOGINS)(
+        'a %s login never comes from a page read by a later GET',
+        async (_m, auth) => {
+          script(
+            redirect(303, 'https://9.9.9.9/token'),
+            new Response('{"access_token":"someone-else"}'),
+          );
+          await expect(connect(auth)).rejects.toMatchObject({
+            data: { reason: 'auth_token_exchange_failed' },
+          });
+        },
+      );
     });
   });
 

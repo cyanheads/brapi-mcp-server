@@ -254,9 +254,9 @@ describe('brapi_find_germplasm tool', () => {
       ctx,
     );
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('germplasmNames')).toEqual(['TME419']);
-    expect(url.searchParams.getAll('germplasmPUIs')).toEqual(['doi:xyz']);
-    expect(url.searchParams.getAll('accessionNumbers')).toEqual(['TMe-419']);
+    expect(url.searchParams.getAll('germplasmName')).toEqual(['TME419']);
+    expect(url.searchParams.getAll('germplasmPUI')).toEqual(['doi:xyz']);
+    expect(url.searchParams.getAll('accessionNumber')).toEqual(['TMe-419']);
     expect(url.searchParams.get('genus')).toBe('Manihot');
   });
 
@@ -435,6 +435,104 @@ describe('brapi_find_germplasm free-text scan scope', () => {
   }
 
   const isUg = (i: number) => i >= 111 && i <= 210;
+
+  it.each(['%', '- _—', '---'])(
+    'keeps %s literal or empty without a wildcard-only request',
+    async (query) => {
+      const ctx = await connect(fetcher, 'CassavaBase');
+      serveGermplasm(fetcher, [{ germplasmDbId: '1', germplasmName: 'other' }], {
+        reportedTotal: 90000,
+      });
+      const { structured } = await call(ctx, { text: query });
+      expect(structured).toMatchObject({ results: [], hasMore: true });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps a first-page PUI hit and accession hits after a failed sibling candidate', async () => {
+    const ctx = await connect(fetcher, 'Breedbase');
+    fetcher.mockImplementation(async (url) => {
+      const p = new URL(url).searchParams;
+      if (p.has('synonym')) return jsonResponse({}, 400);
+      const data =
+        p.get('page') === '1'
+          ? [{ germplasmDbId: '2', accessionNumber: 'Alpha-1' }]
+          : [{ germplasmDbId: '1', germplasmPUI: 'urn:alpha1' }];
+      return jsonResponse(envelope({ data }, { totalCount: 85000 }));
+    });
+    const { structured, text } = await call(ctx, { text: 'alpha1', names: ['fixed'] });
+    expect(structured).toMatchObject({
+      hasMore: true,
+      results: [{ germplasmDbId: '1' }, { germplasmDbId: '2' }],
+    });
+    expect(text).toContain('Candidate search');
+    expect(
+      fetcher.mock.calls.every(
+        ([url]) => new URL(url).searchParams.get('germplasmName') === 'fixed',
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps name and synonym constraints and never spends a second walk budget', async () => {
+    const ctx = await connect(fetcher, 'CassavaBase');
+    fetcher.mockImplementation(async (url) => {
+      const p = new URL(url).searchParams;
+      const data = [{ germplasmDbId: String(p.get('page')), germplasmName: 'Alpha1' }];
+      return jsonResponse(envelope({ data }, { totalCount: 90000 }));
+    });
+    const { structured } = await call(ctx, {
+      text: 'alpha1',
+      names: ['fixed'],
+      synonyms: ['stay'],
+    });
+    expect(structured).toMatchObject({ hasMore: true, returnedCount: 50 });
+    expect(fetcher).toHaveBeenCalledTimes(50);
+    for (const [url] of fetcher.mock.calls) {
+      const p = new URL(url).searchParams;
+      expect(p.get('germplasmName')).toBe('fixed');
+      expect(p.get('synonym')).toBe('stay');
+    }
+  });
+
+  it('supplements a bounded SGN scan through both name fields, verifies locally and deduplicates', async () => {
+    const ctx = await connect(fetcher, 'Breedbase');
+    const hit = { germplasmDbId: '2', germplasmName: 'NASPOT 8' };
+    fetcher.mockImplementation(async (url) => {
+      const p = new URL(url).searchParams;
+      const data = p.has('germplasmName')
+        ? [hit, { germplasmDbId: '3', germplasmName: 'NASPOT5_58' }]
+        : p.has('synonym')
+          ? [hit, { germplasmDbId: '4', synonyms: [{ synonym: 'NASPOT_8' }] }]
+          : [{ germplasmDbId: '1', germplasmName: 'other' }];
+      return jsonResponse(
+        envelope({ data }, { totalCount: data.length === 1 ? 842000 : data.length }),
+      );
+    });
+    const { structured, text } = await call(ctx, { text: 'NÁSPOT8', genus: 'Ipomoea' });
+    expect(structured).toMatchObject({
+      totalCount: 842000,
+      hasMore: true,
+      results: [{ germplasmDbId: '2' }, { germplasmDbId: '4' }],
+    });
+    expect(text).toContain('NASPOT 8');
+    expect(text).toContain('partial');
+    expect(structured.refinementHint).not.toContain('`text`');
+    const params = fetcher.mock.calls.map(([url]) => new URL(url).searchParams);
+    expect(params.map((p) => p.get('genus'))).toEqual(['Ipomoea', 'Ipomoea', 'Ipomoea']);
+    expect(params.some((p) => p.get('germplasmName') === '%naspot%8%')).toBe(true);
+    expect(params.some((p) => p.get('synonym') === '%naspot%8%')).toBe(true);
+  });
+
+  it('requires separators between digits in local scans across dialects', async () => {
+    const ctx = await connect(fetcher);
+    serve([
+      { germplasmDbId: '1', accessionNumber: '117941' },
+      { germplasmDbId: '2', defaultDisplayName: 'B94_14' },
+    ]);
+    const { structured, text } = await call(ctx, { text: '94-1' });
+    expect(structured.results).toEqual([{ germplasmDbId: '2', defaultDisplayName: 'B94_14' }]);
+    expect(text).toContain('B94_14');
+  });
 
   it('scans configured first-page depth independently of a five-row preview above the ceiling', async () => {
     const ctx = await connect(fetcher);

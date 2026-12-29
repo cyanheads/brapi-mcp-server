@@ -26,6 +26,7 @@ import {
   resetCapabilityRegistry,
 } from '@/services/capability-registry/index.js';
 import { initServerRegistry, resetServerRegistry } from '@/services/server-registry/index.js';
+import { runWireContract } from './_tool-test-helpers.js';
 
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
 
@@ -238,16 +239,47 @@ describe('brapi_connect tool', () => {
     expect(result.dialect.notes).toEqual([]);
   });
 
+  it('rejects every caller login before any request and never echoes a secret', async () => {
+    for (const auth of [
+      { mode: 'none' },
+      { mode: 'bearer', token: 'caller-secret' },
+      { mode: 'sgn', username: 'user', password: 'caller-secret' },
+      { mode: 'api_key', apiKey: 'caller-secret' },
+      { mode: 'oauth2', clientId: 'client', clientSecret: 'caller-secret' },
+    ]) {
+      const result = await runWireContract(brapiConnect, { baseUrl: BASE_URL, auth });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(JSON.stringify(result.content)).toContain('auth');
+      expect(JSON.stringify(result)).not.toContain('caller-secret');
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('uses the configured default for exact empty strings only', async () => {
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
+    fetcher.mockImplementation(async () =>
+      jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
+    );
+    const result = await runToolContract(brapiConnect, { alias: '', baseUrl: '' });
+    expect(result.structuredContent).toMatchObject({ alias: 'default', baseUrl: BASE_URL });
+    expect(JSON.stringify(result.content)).toContain(BASE_URL);
+    for (const key of ['alias', 'baseUrl']) {
+      expect((await runToolContract(brapiConnect, { [key]: '  ' })).isError).toBe(true);
+    }
+  });
+
   it('attaches the bearer header on the upstream /serverinfo call', async () => {
     fetcher.mockImplementation(async () =>
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
 
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    const input = brapiConnect.input.parse({
-      baseUrl: BASE_URL,
-      auth: { mode: 'bearer', token: 'tok-123' },
-    });
+    vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', 'tok-123');
+    const input = brapiConnect.input.parse({ baseUrl: BASE_URL });
     await brapiConnect.handler(input, ctx);
 
     const serverInfoCall = fetcher.mock.calls.find((c) => String(c[0]).endsWith('/serverinfo'));
@@ -281,7 +313,6 @@ describe('brapi_connect tool', () => {
       brapiConnect.handler(
         {
           baseUrl: 'ftp://example.com' as unknown as string,
-          auth: { mode: 'none' },
           alias: 'default',
         },
         ctx,
@@ -336,29 +367,28 @@ describe('brapi_connect tool', () => {
     expect(headers['X-API-Key']).toBe('k123');
   });
 
-  it('agent input overrides env vars', async () => {
-    vi.stubEnv('BRAPI_CASSAVA_BASE_URL', 'https://env.example/brapi/v2');
-    vi.stubEnv('BRAPI_CASSAVA_USERNAME', 'envuser');
-    vi.stubEnv('BRAPI_CASSAVA_PASSWORD', 'envpass');
+  it('keeps two configured logins on one server separate', async () => {
     fetcher.mockImplementation(async () =>
       jsonResponse(envelope({ calls: [{ service: 'studies', methods: ['GET'] }] })),
     );
-
     const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
-    const result = await brapiConnect.handler(
-      brapiConnect.input.parse({
-        alias: 'cassava',
-        baseUrl: BASE_URL,
-        auth: { mode: 'bearer', token: 'agent-tok' },
-      }),
-      ctx,
-    );
-
-    expect(result.baseUrl).toBe(BASE_URL);
-    expect(result.auth.mode).toBe('bearer');
-    const serverInfoCall = fetcher.mock.calls.find((c) => String(c[0]).endsWith('/serverinfo'));
-    const headers = (serverInfoCall![3] as { headers: Record<string, string> }).headers;
-    expect(headers.Authorization).toBe('Bearer agent-tok');
+    for (const alias of ['one', 'two']) {
+      vi.stubEnv(`BRAPI_${alias.toUpperCase()}_BASE_URL`, BASE_URL);
+      vi.stubEnv(`BRAPI_${alias.toUpperCase()}_BEARER_TOKEN`, `token-${alias}`);
+      const result = await brapiConnect.handler(
+        brapiConnect.input.parse({ alias, baseUrl: '' }),
+        ctx,
+      );
+      expect(result.auth.mode).toBe('bearer');
+      expect(JSON.stringify([result, brapiConnect.format!(result)])).not.toContain(
+        `token-${alias}`,
+      );
+    }
+    for (const alias of ['one', 'two']) {
+      expect(await ctx.state.get(`brapi/conn/${alias}`)).toMatchObject({
+        resolvedAuth: { headerValue: `Bearer token-${alias}` },
+      });
+    }
   });
 
   it('throws ValidationError when no baseUrl is set anywhere', async () => {
@@ -369,7 +399,24 @@ describe('brapi_connect tool', () => {
     await expect(brapiConnect.handler(brapiConnect.input.parse({}), ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       message: expect.stringMatching(/No baseUrl provided/),
+      data: { reason: 'base_url_required', recovery: { hint: expect.stringContaining('baseUrl') } },
     });
+  });
+
+  it('renders base_url_required with actionable recovery before any request', async () => {
+    const result = await runToolContract(brapiConnect, { alias: 'unknown' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'base_url_required',
+          recovery: { hint: expect.stringContaining('configured or built-in alias') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('base_url_required');
+    expect(JSON.stringify(result.content)).toContain('baseUrl');
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it('format() produces a readable markdown summary covering every surface', () => {
@@ -419,8 +466,9 @@ describe('brapi_connect tool', () => {
   });
 
   it('advertises only the anonymous-read builtins and the shared-namespace caveat', () => {
-    expect(brapiConnect.description).toContain('`bti-cassava`');
-    expect(brapiConnect.description).not.toMatch(/t3-/);
+    expect(brapiConnect.input.shape.alias.description).toContain('`bti-cassava`');
+    expect(brapiConnect.input.shape.alias.description).not.toMatch(/t3-/);
+    expect(brapiConnect.input.shape).not.toHaveProperty('auth');
     expect(brapiConnect.description).toMatch(/re-registering an alias re-points/i);
   });
 });
@@ -498,15 +546,9 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
     expect(hits).toEqual(['/serverinfo']);
     expect(await cachedProfileKeys(ctx)).toEqual([]);
 
-    // A later connect with working credentials succeeds and orients normally.
-    const result = await brapiConnect.handler(
-      brapiConnect.input.parse({
-        baseUrl,
-        alias: 'walled',
-        auth: { mode: 'bearer', token: 'good' },
-      }),
-      ctx,
-    );
+    vi.stubEnv('BRAPI_WALLED_BASE_URL', baseUrl);
+    vi.stubEnv('BRAPI_WALLED_BEARER_TOKEN', 'good');
+    const result = await brapiConnect.handler(brapiConnect.input.parse({ alias: 'walled' }), ctx);
     expect(result.auth.mode).toBe('bearer');
     expect(result.capabilities.supported).toEqual(['studies']);
     expect(result.content.crops).toEqual(['Wheat']);
@@ -656,6 +698,11 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
   ] as const)(
     'with %s, refuses a base URL on a private address with its declared hint, caching and registering nothing',
     async (_label, auth) => {
+      if (auth) {
+        vi.stubEnv('BRAPI_PRIV_BASE_URL', baseUrl);
+        vi.stubEnv('BRAPI_PRIV_USERNAME', auth.username);
+        vi.stubEnv('BRAPI_PRIV_PASSWORD', auth.password);
+      }
       routes['/serverinfo'] = ok({ calls: [{ service: 'studies', methods: ['GET'] }] });
       routes['/token'] = ok({ access_token: 't' });
       const guarded: ServerConfig = { ...socketConfig, allowPrivateIps: false };
@@ -671,7 +718,7 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
 
       const result = await runToolContract(
         definition,
-        { baseUrl, alias: 'priv', ...(auth && { auth }) },
+        { baseUrl, alias: 'priv' },
         { context: { tenantId: 't1' } },
       );
 
@@ -719,14 +766,10 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
       routes['/commoncropnames'] = ok({ data: ['Wheat'] });
       const ctx = createMockContext({ tenantId: 't1', errors: brapiConnect.errors });
 
-      await brapiConnect.handler(
-        brapiConnect.input.parse({
-          baseUrl,
-          alias: 'walled',
-          auth: { mode: 'bearer', token: 'good' },
-        }),
-        ctx,
-      );
+      vi.stubEnv('BRAPI_WALLED_BASE_URL', baseUrl);
+      vi.stubEnv('BRAPI_WALLED_BEARER_TOKEN', 'good');
+      await brapiConnect.handler(brapiConnect.input.parse({ baseUrl, alias: 'walled' }), ctx);
+      vi.stubEnv('BRAPI_WALLED_BEARER_TOKEN', '');
       const before = await ctx.state.get('brapi/conn/walled');
       const profilesBefore = await cachedProfileKeys(ctx);
       expect(before).toMatchObject({ authMode: 'bearer' });
@@ -758,16 +801,11 @@ describe('brapi_connect against an auth-walled server (real socket)', () => {
       await brapiConnect.handler(brapiConnect.input.parse({ baseUrl, alias: 'sgn' }), ctx);
       const before = await ctx.state.get('brapi/conn/sgn');
       expect(before).toMatchObject({ authMode: 'none' });
-
+      vi.stubEnv('BRAPI_SGN_BASE_URL', baseUrl);
+      vi.stubEnv('BRAPI_SGN_USERNAME', 'u');
+      vi.stubEnv('BRAPI_SGN_PASSWORD', 'p');
       await expect(
-        brapiConnect.handler(
-          brapiConnect.input.parse({
-            baseUrl,
-            alias: 'sgn',
-            auth: { mode: 'sgn', username: 'u', password: 'p' },
-          }),
-          ctx,
-        ),
+        brapiConnect.handler(brapiConnect.input.parse({ baseUrl, alias: 'sgn' }), ctx),
       ).rejects.toMatchObject({ data: { reason: 'auth_token_exchange_failed' } });
       expect(await ctx.state.get('brapi/conn/sgn')).toEqual(before);
     });
@@ -951,7 +989,7 @@ describe('brapi_connect env credential pairing', () => {
   });
 });
 
-describe('brapi_connect session gate for caller-supplied credentials', () => {
+describe('brapi_connect session isolation for configured credentials', () => {
   const isolatedConfig: ServerConfig = { ...baseConfig, sessionIsolation: true };
   let fetcher: ReturnType<typeof vi.fn>;
   let globalFetch: ReturnType<typeof unmockedGlobalFetch>;
@@ -984,64 +1022,26 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
     vi.unstubAllGlobals();
   });
 
-  const bearerInput = () =>
-    brapiConnect.input.parse({
-      baseUrl: BASE_URL,
-      alias: 'mine',
-      auth: { mode: 'bearer', token: 'caller-tok' },
-    });
+  function bearerInput() {
+    vi.stubEnv('BRAPI_MINE_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_MINE_BEARER_TOKEN', 'configured-tok');
+    return brapiConnect.input.parse({ alias: 'mine' });
+  }
 
-  it('refuses caller credentials on session-less HTTP with no per-user auth', async () => {
-    const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
-
-    const error = await Promise.resolve(brapiConnect.handler(bearerInput(), ctx)).catch(
-      (e: unknown) => e,
-    );
-    expect(error).toMatchObject({
-      code: JsonRpcErrorCode.Forbidden,
-      data: { reason: 'auth_session_required', retryable: false },
-    });
-    expect(fetcher).not.toHaveBeenCalled();
-    // Nothing registered, so no other session-less caller can ride the token.
-    expect(await ctx.state.get('brapi/conn/mine')).toBeNull();
-  });
-
-  it('fills the session recovery hint on the wire', async () => {
-    const result = await runToolContract(
+  it('rejects caller credentials on shared HTTP before token exchange', async () => {
+    const result = await runWireContract(
       brapiConnect,
-      { baseUrl: BASE_URL, alias: 'mine', auth: { mode: 'bearer', token: 'caller-tok' } },
+      { baseUrl: BASE_URL, alias: 'mine', auth: { mode: 'sgn', username: 'u', password: 'p' } },
       { context: { tenantId: 'default' } },
     );
-
-    expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
-      error: {
-        code: JsonRpcErrorCode.Forbidden,
-        data: {
-          reason: 'auth_session_required',
-          recovery: { hint: expect.stringMatching(/session/i) },
-        },
-      },
+      error: { code: -32602, data: { reason: 'invalid_arguments' } },
     });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it('refuses SGN credentials before the /token exchange', async () => {
-    const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
-    await expect(
-      brapiConnect.handler(
-        brapiConnect.input.parse({
-          baseUrl: BASE_URL,
-          auth: { mode: 'sgn', username: 'u', password: 'p' },
-        }),
-        ctx,
-      ),
-    ).rejects.toMatchObject({ data: { reason: 'auth_session_required' } });
     expect(globalFetch).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it('allows the same call when the request carries a session', async () => {
+  it('scopes the login to its session when one is present', async () => {
     const ctx = createMockContext({
       tenantId: 'default',
       sessionId: 'sess-1',
@@ -1054,25 +1054,26 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
 
   it('keeps the previous keyless registration after refusing caller credentials', async () => {
     const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
-    await brapiConnect.handler(
-      brapiConnect.input.parse({ baseUrl: BASE_URL, alias: 'mine', auth: { mode: 'none' } }),
-      ctx,
-    );
+    await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL, alias: 'mine' }), ctx);
     const before = await ctx.state.get('brapi/conn/mine');
     expect(before).toMatchObject({ authMode: 'none' });
 
-    await expect(brapiConnect.handler(bearerInput(), ctx)).rejects.toMatchObject({
-      data: { reason: 'auth_session_required' },
+    const definition = {
+      ...brapiConnect,
+      handler: (input, wireCtx) => brapiConnect.handler(input, { ...wireCtx, state: ctx.state }),
+    } satisfies typeof brapiConnect;
+    const result = await runWireContract(definition, {
+      alias: 'mine',
+      baseUrl: BASE_URL,
+      auth: { mode: 'none' },
     });
+    expect(result.isError).toBe(true);
     expect(await ctx.state.get('brapi/conn/mine')).toEqual(before);
   });
 
   it('allows keyless connections without a session', async () => {
     const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
-    const result = await brapiConnect.handler(
-      brapiConnect.input.parse({ baseUrl: BASE_URL, auth: { mode: 'none' } }),
-      ctx,
-    );
+    const result = await brapiConnect.handler(brapiConnect.input.parse({ baseUrl: BASE_URL }), ctx);
     expect(result.auth.mode).toBe('none');
   });
 
@@ -1084,7 +1085,7 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
     expect(result.auth.mode).toBe('bearer');
   });
 
-  it('allows caller credentials over stdio', async () => {
+  it('allows configured credentials over stdio', async () => {
     setDeployment({ MCP_TRANSPORT_TYPE: 'stdio', MCP_AUTH_MODE: 'none' });
     const ctx = createMockContext({ tenantId: 'default', errors: brapiConnect.errors });
     await expect(brapiConnect.handler(bearerInput(), ctx)).resolves.toMatchObject({
@@ -1092,7 +1093,7 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
     });
   });
 
-  it('allows caller credentials on an auth-scoped deployment', async () => {
+  it('allows configured credentials on an auth-scoped deployment', async () => {
     setDeployment({
       MCP_TRANSPORT_TYPE: 'http',
       MCP_AUTH_MODE: 'jwt',
@@ -1104,7 +1105,7 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
     });
   });
 
-  it('allows caller credentials when session isolation is off', async () => {
+  it('allows configured credentials when session isolation is off', async () => {
     setDeployment(
       { MCP_TRANSPORT_TYPE: 'http', MCP_AUTH_MODE: 'none' },
       { ...baseConfig, sessionIsolation: false },
@@ -1113,5 +1114,129 @@ describe('brapi_connect session gate for caller-supplied credentials', () => {
     await expect(brapiConnect.handler(bearerInput(), ctx)).resolves.toMatchObject({
       auth: { mode: 'bearer' },
     });
+  });
+});
+
+describe('two logins on one server', () => {
+  const ADMIN = 'Bearer SYNTHADMIN';
+  let fetcher: ReturnType<typeof vi.fn<Fetcher>>;
+  let tokens: number;
+
+  beforeEach(() => {
+    tokens = 0;
+    fetcher = vi.fn<Fetcher>(async (url, _timeoutMs, _ctx, init) => {
+      const path = new URL(String(url)).pathname;
+      const admin = new Headers(init?.headers).get('authorization') === ADMIN;
+      if (path.endsWith('/serverinfo')) {
+        const methods = admin ? ['GET', 'POST'] : ['GET'];
+        return jsonResponse(
+          envelope({
+            serverName: admin ? 'Admin view' : 'Guest view',
+            calls: [{ service: 'observations', methods, versions: ['2.1'] }],
+          }),
+        );
+      }
+      return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ access_token: `SYNTHTOKEN${++tokens}` })),
+    );
+    initBrapiClient(baseConfig, fetcher);
+    initCapabilityRegistry(baseConfig);
+    initBrapiDialectRegistry();
+    initServerRegistry(baseConfig);
+    for (const key of BLANKED_ENV) vi.stubEnv(key, '');
+    for (const alias of ['ADM', 'GST', 'SGN']) vi.stubEnv(`BRAPI_${alias}_BASE_URL`, BASE_URL);
+    vi.stubEnv('BRAPI_ADM_BEARER_TOKEN', 'SYNTHADMIN');
+    vi.stubEnv('BRAPI_GST_BEARER_TOKEN', 'SYNTHGUEST');
+    vi.stubEnv('BRAPI_SGN_USERNAME', 'SYNTHUSER');
+    vi.stubEnv('BRAPI_SGN_PASSWORD', 'SYNTHPASS');
+  });
+
+  afterEach(() => {
+    resetBrapiClient();
+    resetCapabilityRegistry();
+    resetBrapiDialectRegistry();
+    resetServerRegistry();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const context = (sessionId?: string) =>
+    createMockContext({
+      tenantId: 't1',
+      errors: brapiConnect.errors,
+      ...(sessionId && { sessionId }),
+    });
+  const connect = (alias: string, ctx: ReturnType<typeof context>) =>
+    brapiConnect.handler(brapiConnect.input.parse({ alias }), ctx);
+  const info = (alias: string, ctx: ReturnType<typeof context>, forceRefresh = false) => {
+    const { fail, recoveryFor } = createMockContext({ errors: brapiServerInfo.errors });
+    return brapiServerInfo.handler(brapiServerInfo.input.parse({ alias, forceRefresh }), {
+      ...ctx,
+      fail,
+      recoveryFor,
+    });
+  };
+  const discoveries = () =>
+    fetcher.mock.calls.filter(([url]) => String(url).endsWith('/serverinfo')).length;
+
+  it.each([
+    ['adm', 'gst'],
+    ['gst', 'adm'],
+  ])('connecting %s and then %s leaves each its own view of the server', async (first, second) => {
+    const names = { adm: 'Admin view', gst: 'Guest view' } as Record<string, string>;
+    const ctx = context();
+    await connect(first, ctx);
+    await connect(second, ctx);
+    const before = discoveries();
+    expect((await info(first, ctx)).server.name).toBe(names[first]);
+    expect((await info(second, ctx)).server.name).toBe(names[second]);
+    expect(discoveries()).toBe(before);
+  });
+
+  it('forceRefresh fetches the profile of its own login again and keeps the other one', async () => {
+    const ctx = context();
+    await connect('adm', ctx);
+    await connect('gst', ctx);
+    const before = discoveries();
+    expect((await info('adm', ctx, true)).server.name).toBe('Admin view');
+    expect(discoveries()).toBe(before + 1);
+    expect((await info('gst', ctx)).server.name).toBe('Guest view');
+    expect(discoveries()).toBe(before + 1);
+  });
+
+  it('shares one profile between sessions on one alias, though each gets its own token', async () => {
+    const one = context('sess-1');
+    const two = { ...context('sess-2'), state: one.state };
+    await connect('sgn', one);
+    await info('sgn', two);
+    expect(tokens).toBe(2);
+    expect(discoveries()).toBe(1);
+  });
+
+  it('keeps the login out of every key it stores', async () => {
+    const ctx = context();
+    for (const alias of ['adm', 'gst', 'sgn']) await connect(alias, ctx);
+    const { items } = await ctx.state.list('brapi/');
+    const keys = items.map((item) => item.key);
+    expect(keys.filter((key) => key.startsWith('brapi/capability/'))).toHaveLength(3);
+    expect(keys.join('\n')).not.toContain('SYNTH');
+  });
+
+  it('refuses an alias with two logins on the wire before any request', async () => {
+    vi.stubEnv('BRAPI_ADM_API_KEY', 'SYNTHKEY');
+    const result = await runToolContract(brapiConnect, { alias: 'adm' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ConfigurationError,
+        data: { reason: 'alias_login_invalid', recovery: { hint: expect.any(String) } },
+      },
+    });
+    const surface = JSON.stringify(result);
+    expect(surface).toContain('must keep one');
+    expect(surface).not.toContain('SYNTH');
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });

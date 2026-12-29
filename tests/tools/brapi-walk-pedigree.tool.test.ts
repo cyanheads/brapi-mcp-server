@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiDataframeQuery } from '@/mcp-server/tools/definitions/brapi-dataframe-query.tool.js';
 import { brapiWalkPedigree } from '@/mcp-server/tools/definitions/brapi-walk-pedigree.tool.js';
 import { getCanvasBridge, initCanvasBridge } from '@/services/canvas-bridge/index.js';
@@ -123,6 +123,78 @@ describe('brapi_walk_pedigree tool', () => {
 
   afterEach(() => {
     resetTestServices();
+  });
+
+  it.each(['mermaid', 'dot'] as const)(
+    'preserves selfing on inverse discovery and in %s',
+    async (diagram) => {
+      const ctx = await connect(fetcher, [PROGENY]);
+      const fixture = {
+        progeny: {
+          P: {
+            progeny: ['MALE', 'FEMALE'].map((parentType) => ({ germplasmDbId: 'C', parentType })),
+          },
+        },
+        pedigree: { C: { parents: [{ germplasmDbId: 'P', parentType: 'MALE' }] } },
+      };
+      serveFixture(fetcher, fixture);
+      const down = await walk(ctx, { germplasmDbIds: ['P'], direction: 'descendants' });
+      expect(down.edges).toEqual([
+        { from: 'C', to: 'P', relationship: 'child', parentType: 'SELF' },
+      ]);
+      for (const roots of [
+        ['P', 'C'],
+        ['C', 'P'],
+      ]) {
+        const both = await walk(ctx, { germplasmDbIds: roots, direction: 'both', diagram });
+        expect(both.edges).toEqual([
+          { from: 'P', to: 'C', relationship: 'parent', parentType: 'SELF' },
+        ]);
+        expect(both.diagram).toContain(diagram === 'mermaid' ? '|"SELF"|' : 'label="SELF"');
+        expect(textOf(both)).toContain('parent (SELF)');
+      }
+    },
+  );
+
+  it('stages a selfed pair once beyond the first generation', async () => {
+    const ctx = await connect(fetcher);
+    serveFixture(fetcher, {
+      pedigree: {
+        C: { parents: [{ germplasmDbId: 'P' }] },
+        P: {
+          parents: ['FEMALE', 'MALE'].map((parentType) => ({ germplasmDbId: 'A', parentType })),
+        },
+      },
+    });
+    const register = vi.spyOn(getCanvasBridge(), 'registerDataframe');
+    const result = await walk(ctx, { germplasmDbIds: ['C'], direction: 'ancestors', loadLimit: 1 });
+    expect(result.edgesDataframe?.rowCount).toBe(2);
+    expect(
+      register.mock.calls.find(([, args]) => args.source === 'walk_pedigree_edges')?.[1].rows,
+    ).toEqual([
+      { from: 'P', to: 'C', relationship: 'parent', isCycle: false },
+      { from: 'A', to: 'P', relationship: 'parent', parentType: 'SELF', isCycle: false },
+    ]);
+  });
+
+  it('keeps separate parents with identical names, even for repeated and absent roles', async () => {
+    const ctx = await connect(fetcher);
+    serveFixture(fetcher, {
+      pedigree: {
+        R: {
+          parents: [
+            { germplasmDbId: 'P', germplasmName: 'same', parentType: 'MALE' },
+            { germplasmDbId: 'P', parentType: 'MALE' },
+            { germplasmDbId: 'Q', germplasmName: 'same', parentType: 'FEMALE' },
+            { germplasmDbId: 'Q' },
+          ],
+        },
+      },
+    });
+    expect((await walk(ctx, { germplasmDbIds: ['R'] })).edges).toEqual([
+      { from: 'P', to: 'R', relationship: 'parent', parentType: 'MALE' },
+      { from: 'Q', to: 'R', relationship: 'parent', parentType: 'FEMALE' },
+    ]);
   });
 
   it('defers excess distinct roots and reports the effective depth', async () => {
@@ -831,8 +903,7 @@ describe('brapi_walk_pedigree tool', () => {
       directions: { A: 'root', D: 'root', X: 'both' },
     },
     {
-      // One edge, carrying the first-listed parentType.
-      name: 'a parent is listed twice',
+      name: 'a parent is listed in both roles',
       roots: ['R'],
       direction: 'ancestors',
       fixture: {
@@ -845,7 +916,7 @@ describe('brapi_walk_pedigree tool', () => {
           },
         },
       },
-      edges: [{ from: 'P', to: 'R', relationship: 'parent', parentType: 'FEMALE' }],
+      edges: [{ from: 'P', to: 'R', relationship: 'parent', parentType: 'SELF' }],
       directions: { R: 'root', P: 'ancestor' },
     },
   ])(

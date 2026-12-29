@@ -20,7 +20,10 @@ import {
   getBrapiClient,
 } from '@/services/brapi-client/index.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
-import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
+import {
+  DISCOVERY_NOT_FOUND_ERROR,
+  SERVICE_UNSUPPORTED_ERROR,
+} from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
 import {
@@ -83,7 +86,7 @@ const EdgeSchema = z
       .string()
       .optional()
       .describe(
-        "The parent's role in the cross (e.g. MALE, FEMALE, SELF), when the upstream response supplies it.",
+        "The parent's role in the cross. SELF includes pairs reported as both FEMALE and MALE.",
       ),
     isCycle: z
       .boolean()
@@ -232,7 +235,7 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_walk_pedigree.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_walk_pedigree.',
       thrownBy: 'service',
     },
     {
@@ -240,7 +243,7 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -252,6 +255,7 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
       thrownBy: 'service',
     },
     DISCOVERY_NOT_FOUND_ERROR,
+    SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -266,7 +270,7 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_walk_pedigree.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_walk_pedigree.',
       thrownBy: 'service',
     },
     {
@@ -274,15 +278,33 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_walk_pedigree.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_walk_pedigree.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_walk_pedigree.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_walk_pedigree.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_walk_pedigree.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -469,10 +491,7 @@ export const brapiWalkPedigree = tool('brapi_walk_pedigree', {
           if (!relatives) continue;
           if (relatives.length === 0) confirmed[side].add(result.id);
           let omittedCount = 0;
-          const seenRelatives = new Set<string>();
           for (const relative of relatives) {
-            if (seenRelatives.has(relative.germplasmDbId)) continue;
-            seenRelatives.add(relative.germplasmDbId);
             const parentId = side === 'ancestor' ? relative.germplasmDbId : result.id;
             const childId = side === 'ancestor' ? result.id : relative.germplasmDbId;
             if (atCap(state) && !state.edges.has(pairKey(parentId, childId))) {
@@ -837,10 +856,12 @@ function link(
   let isCycle: boolean;
   if (existing) {
     isCycle = existing.isCycle === true;
-    if (side === 'ancestor' && existing.relationship === 'child') {
-      const parentType = entry.parentType ?? existing.parentType;
-      state.edges.set(key, toEdge(side, parentId, childId, parentType, isCycle));
-    }
+    const preferParent = side === 'ancestor' && existing.relationship === 'child';
+    const role = preferParent
+      ? mergeRole(entry.parentType, existing.parentType)
+      : mergeRole(existing.parentType, entry.parentType);
+    if (preferParent) state.edges.set(key, toEdge(side, parentId, childId, role, isCycle));
+    else if (role) existing.parentType = role;
   } else {
     isCycle =
       parentId === childId ||
@@ -1022,20 +1043,31 @@ function readProgeny(result: Record<string, unknown> | null): Relative[] {
   return readRelatives(Array.isArray(result?.progeny) ? result.progeny : result?.data);
 }
 
+function mergeRole(first: string | undefined, next: string | undefined) {
+  if (
+    next === 'SELF' ||
+    (first === 'FEMALE' && next === 'MALE') ||
+    (first === 'MALE' && next === 'FEMALE')
+  )
+    return 'SELF';
+  return first || next;
+}
+
 function readRelatives(raw: unknown): Relative[] {
   if (!Array.isArray(raw)) return [];
-  const relatives: Relative[] = [];
+  const relatives = new Map<string, Relative>();
   for (const entry of raw) {
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as Record<string, unknown>;
     const dbId = record.germplasmDbId;
     if (typeof dbId !== 'string' || dbId.length === 0) continue;
-    const item: Relative = { germplasmDbId: dbId };
-    if (typeof record.germplasmName === 'string') item.germplasmName = record.germplasmName;
-    if (typeof record.parentType === 'string') item.parentType = record.parentType;
-    relatives.push(item);
+    const item = relatives.get(dbId) ?? { germplasmDbId: dbId };
+    if (typeof record.germplasmName === 'string') item.germplasmName ??= record.germplasmName;
+    if (typeof record.parentType === 'string')
+      item.parentType = mergeRole(item.parentType, record.parentType) ?? record.parentType;
+    relatives.set(dbId, item);
   }
-  return relatives;
+  return [...relatives.values()];
 }
 
 /**

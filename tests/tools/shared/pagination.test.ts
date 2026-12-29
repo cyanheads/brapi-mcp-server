@@ -297,6 +297,43 @@ it('keeps the inline cut while completing a last page with its served row count'
   expect(JSON.stringify(out.content)).not.toContain('page size changed');
 });
 
+it.each([
+  ['trials', 'trialDbId', false],
+  ['programs', 'programDbId', false],
+  ['people', 'personDbId', true],
+  ['observationunits', 'observationUnitDbId', false],
+  ['events', 'eventDbId', true],
+  ['observationlevels', 'levelName', false],
+  ['extension', 'rowNumber', false],
+] as const)('verifies short last pages for raw %s', async (noun, key, overlap) => {
+  for (const method of ['get', 'search']) {
+    serve((_, page) => {
+      const ids = page === 0 ? [1, 2, 3] : [overlap ? 2 : 4];
+      const data = ids.map((id) => ({ [key]: String(id), source: page }));
+      return jsonResponse(
+        envelope(
+          { data },
+          { currentPage: page, pageSize: data.length, totalCount: 4, totalPages: 2 },
+        ),
+      );
+    });
+    const args = { alias: 'test', loadLimit: 3 };
+    const out =
+      method === 'get'
+        ? await runToolContract(brapiRawGet, { ...args, path: `/${noun}` })
+        : await runToolContract(brapiRawSearch, { ...args, noun, body: {} });
+    expect(out.structuredContent).toMatchObject({ dataframe: { rowCount: 4 } });
+    if (overlap) {
+      expect(out.structuredContent).toHaveProperty('dataframe.truncated', true);
+      expect(JSON.stringify(out.content)).toContain('page size changed');
+    } else {
+      expect(out.structuredContent).not.toHaveProperty('dataframe.truncated');
+      expect(JSON.stringify(out.content)).not.toContain('page size changed');
+    }
+    resetTestServices();
+  }
+});
+
 it.each([get, search])('checks every raw identity and retained bound on $kind', async (route) => {
   for (const [ids, metadata, status] of [
     [['g', 'h'], { pageSize: 2 }, 'complete'],

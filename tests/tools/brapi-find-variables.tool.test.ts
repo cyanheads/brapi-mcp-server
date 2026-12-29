@@ -768,11 +768,11 @@ describe('brapi_find_variables inline budget (#66)', () => {
 
   it('budgets the ranked rows: free-text matches lead results[], every row is staged', async () => {
     const ctx = await connect(fetcher);
-    // ~5 KB per row; the two dry-matter rows sit last upstream.
+    // ~5 KB per row. Six matches exceed the inline budget even without context.
     const description = 'x'.repeat(4_800);
     const rows = Array.from({ length: 8 }, (_, i) => {
       const n = i + 1;
-      const dryMatter = n > 6;
+      const dryMatter = n > 2;
       return varRow({
         observationVariableDbId: `var-${n}`,
         observationVariableName: dryMatter ? `Dry matter ${n}` : `Plant height ${n}`,
@@ -789,7 +789,7 @@ describe('brapi_find_variables inline budget (#66)', () => {
     expect(Buffer.byteLength(JSON.stringify(structured.results), 'utf8')).toBeLessThanOrEqual(
       24_000,
     );
-    expect(ids(structured)).toEqual(['var-7', 'var-8', 'var-1', 'var-2']);
+    expect(ids(structured)).toEqual(['var-3', 'var-4', 'var-5', 'var-6']);
     expect(structured).toMatchObject({
       returnedCount: 4,
       totalCount: 8,
@@ -1136,8 +1136,8 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
     expect(structured.results).toEqual([
       { ...rows[2], textMatchRank: 1 },
       { ...rows[1], textMatchRank: 2 },
-      rows[0],
     ]);
+    expect(structured.dataframe).toMatchObject({ rowCount: 3 });
     expect(structured.ontologyCandidates).toEqual([
       { observationVariableDbId: 'dup', name: 'dry matter content', source: 'nameMatch' },
       {
@@ -1166,8 +1166,8 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
     expect(results.slice(0, 15).map((row) => row.textMatchRank)).toEqual(
       Array.from({ length: 15 }, (_, i) => i + 1),
     );
-    expect(results.slice(15).some((row) => 'textMatchRank' in row)).toBe(false);
-    expect(ids(structured).slice(15, 18)).toEqual(['v00', 'v01', 'v02']);
+    expect(ids(structured)).toEqual(matchIds);
+    expect(structured).not.toHaveProperty('truncated');
     const candidates = structured.ontologyCandidates as { observationVariableDbId: string }[];
     expect(candidates.map((c) => c.observationVariableDbId)).toEqual(matchIds.slice(0, 10));
     expect(structured).toMatchObject({ hasMore: true, dataframe: { rowCount: 60 } });
@@ -1219,8 +1219,8 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
     expect(results.slice(0, 10).map((row) => row.observationVariableDbId)).toEqual(
       candidates.map((c) => c.observationVariableDbId),
     );
-    expect(results.at(-1)).toMatchObject({ observationVariableDbId: '1' });
-    expect(results.at(-1)).not.toHaveProperty('textMatchRank');
+    expect(results.at(-1)).toMatchObject({ textMatchRank: 13 });
+    expect(structured.dataframe).toMatchObject({ rowCount: 14 });
   });
 
   it('leaves rows, order and the staged table unchanged without text', async () => {
@@ -1269,9 +1269,9 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
 
       expect(result.isError).toBeFalsy();
       expect(structured.results).toEqual(
-        query ? [{ ...matched, textMatchRank: 1 }, unmatched] : [unmatched, matched],
+        query ? [{ ...matched, textMatchRank: 1 }] : [unmatched, matched],
       );
-      expect(text).toContain('upstream-1');
+      expect(text.includes('upstream-1')).toBe(!query);
       expect(text).toContain('upstream-2');
       expect(text.match(/textMatchRank=\d+/g) ?? []).toEqual(query ? ['textMatchRank=1'] : []);
       if (query) expect(structured.textMatchCount).toBe(1);
@@ -1307,6 +1307,30 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
       (structured.results as Record<string, unknown>[]).some((r) => 'textMatchRank' in r),
     ).toBe(false);
     expect(text).toContain('Free-text matches: 0 of the fetched rows.');
+  });
+
+  it.each([
+    ['dry matter content', 2],
+    ['zzzz999999', 0],
+  ] as const)('distinguishes text matches from staged context for %s', async (query, n) => {
+    const ctx = await connect(fetcher);
+    serve(rows60.slice(0, 8));
+    const { structured, text } = await callContract(ctx, { text: query, loadLimit: n ? 10 : 5 });
+    expect(structured).toMatchObject({
+      textMatchCount: n,
+      totalCount: 8,
+      returnedCount: n || 5,
+      dataframe: { rowCount: 8 },
+    });
+    expect(structured.notice).toContain('brapi_dataframe_query');
+    expect(structured.refinementHint).toContain('8 fetched rows');
+    expect(text).toContain(`${n} of 8 fetched`);
+    expect(text).not.toContain('8 matched rows');
+    if (n) {
+      expect(ids(structured)).toEqual(['v03', 'v07']);
+      expect(structured).not.toHaveProperty('truncated');
+      expect(text).not.toContain('abiotic stress trait');
+    }
   });
 
   it('counts and ranks only fetched rows when the walk stops early', async () => {
@@ -1352,9 +1376,11 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
         studyDbIds: ['S2'],
         textMatchRank: 2,
       }),
-      expect.objectContaining({ observationVariableDbId: 'v00', studyDbIds: ['S1'] }),
-      expect.objectContaining({ observationVariableDbId: 'v08', studyDbIds: ['S2'] }),
     ]);
+    expect(structured.dataframe).toMatchObject({
+      rowCount: 4,
+      columns: expect.arrayContaining(['studyDbIds', 'textMatchRank']),
+    });
     expect(text).toContain('## Ontology candidates (top 2 of 2 text matches)');
   });
 
@@ -1428,7 +1454,7 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
     ).toEqual([
       ['v-dup', 1],
       ['v-dup', 2],
-      ['v-other', undefined],
     ]);
+    expect(structured.dataframe).toMatchObject({ rowCount: 3 });
   });
 });

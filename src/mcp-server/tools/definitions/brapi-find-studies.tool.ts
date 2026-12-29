@@ -29,6 +29,7 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
@@ -36,7 +37,6 @@ import {
   fkMatchCheck,
   InlineTrimEnrichment,
   LoadLimitInput,
-  loadInitialFindPage,
   maybeSpill,
   mergeFilters,
   NonBlankString,
@@ -50,7 +50,9 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
+import { loadNamedRows } from '../shared/load-named-rows.js';
 import { literal } from '../shared/markdown-literals.js';
 
 const StudyRowSchema = z
@@ -112,7 +114,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Common crop name → count of rows for that crop.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -165,7 +168,12 @@ const InputSchema = z.object({
     ),
   programs: z.array(NonBlankString).optional().describe('Filter by programDbIds.'),
   trials: z.array(NonBlankString).optional().describe('Filter by trialDbIds.'),
-  studyNames: z.array(NonBlankString).optional().describe('Filter by study display name.'),
+  studyNames: z
+    .array(NonBlankString)
+    .optional()
+    .describe(
+      'Filter by study display name. SGN tries exact names first, then checks unresolved names as substrings in a bounded scan within the other filters. Ignores case, accents, spaces, dashes and underscores, retaining separators between digits.',
+    ),
   variables: z
     .array(NonBlankString)
     .optional()
@@ -218,7 +226,7 @@ export const brapiFindStudies = tool('brapi_find_studies', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_studies.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_studies.',
       thrownBy: 'service',
     },
     {
@@ -226,7 +234,7 @@ export const brapiFindStudies = tool('brapi_find_studies', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -252,7 +260,7 @@ export const brapiFindStudies = tool('brapi_find_studies', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_studies.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_studies.',
       thrownBy: 'service',
     },
     {
@@ -260,15 +268,33 @@ export const brapiFindStudies = tool('brapi_find_studies', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_studies.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_studies.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_studies.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_studies.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_studies.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -367,7 +393,11 @@ export const brapiFindStudies = tool('brapi_find_studies', {
     const moreRows = renderMoreRowsLine(result);
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
-    const rendered = renderDistributions(result.distributions, result.dataframe);
+    const rendered = renderDistributions(
+      result.distributions,
+      result.dataframe,
+      result.distributionOmitted,
+    );
     lines.push(rendered || '_No values to summarize._');
     lines.push('');
     lines.push(renderStudiesRows(result));
@@ -453,14 +483,17 @@ export async function findStudies(
 
   const loadLimit = input.loadLimit ?? config.loadLimit;
   const normalizeRow = dialectRowMapper<Record<string, unknown>>(dialect, 'studies');
-  const firstPage = await loadInitialFindPage<Record<string, unknown>>(
+  const firstPage = await loadNamedRows({
     client,
     connection,
     route,
     loadLimit,
     ctx,
-    normalizeRow ? { normalizeRow } : {},
-  );
+    normalizeRow,
+    warnings,
+    dialect,
+    resource: 'study',
+  });
 
   const spill = await maybeSpill({
     firstPage,
@@ -488,6 +521,7 @@ export async function findStudies(
       : {}),
   });
   const { fullRows, dataframe, rowsScanned, scanComplete, results, hasMore } = spill;
+  firstPage.reportNames?.(fullRows);
 
   // Study rows can't speak to `variables` — SGN rows carry no variable field,
   // and the test server's lists declared variables, not the recorded
@@ -496,7 +530,15 @@ export async function findStudies(
   // single total to compare against.
   if (
     input.variables?.length &&
-    !(await probeScopeNarrowed(client, connection, route, VARIABLE_KEYS, firstPage.totalCount, ctx))
+    (firstPage.reportNames ||
+      !(await probeScopeNarrowed(
+        client,
+        connection,
+        route,
+        VARIABLE_KEYS,
+        firstPage.totalCount,
+        ctx,
+      )))
   ) {
     warnings.push("Could not verify whether 'variables' narrowed the study results.");
   }
@@ -528,9 +570,12 @@ export async function findStudies(
       clientLocations ? undefined : input.locations,
       fullRows,
       'locationDbId',
+      { requireEveryRowMatch: true },
     ),
-    fkMatchCheck('programs', input.programs, fullRows, 'programDbId'),
-    fkMatchCheck('trials', input.trials, fullRows, 'trialDbId'),
+    fkMatchCheck('programs', input.programs, fullRows, 'programDbId', {
+      requireEveryRowMatch: true,
+    }),
+    fkMatchCheck('trials', input.trials, fullRows, 'trialDbId', { requireEveryRowMatch: true }),
     ...buildExtraFilterChecks(input.extraFilters, fullRows, warnings),
   ]);
 
@@ -591,7 +636,7 @@ export async function findStudies(
     alias: connection.alias,
     results: results as z.infer<typeof StudyRowSchema>[],
     hasMore,
-    distributions,
+    ...summarizeDistributions(distributions),
   };
   if (dataframe) result.dataframe = dataframe;
   return result;

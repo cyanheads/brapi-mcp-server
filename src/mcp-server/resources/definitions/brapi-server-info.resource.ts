@@ -31,7 +31,7 @@ export const brapiServerInfoResource = resource('brapi://server/info', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the default alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for the default alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -57,7 +57,7 @@ export const brapiServerInfoResource = resource('brapi://server/info', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for the default alias, then read this resource again.',
+        'Ask the operator to configure credentials for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
@@ -65,15 +65,33 @@ export const brapiServerInfoResource = resource('brapi://server/info', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for the default alias that do, then read this resource again.',
+        'Ask the operator to check permissions for the default alias, then read this resource again.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials',
+      when: 'The default base URL configured on the server is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the default base URL to an absolute http(s) URL, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for the default alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for the default alias, then read this resource again.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,
       thrownBy: 'service',
     },

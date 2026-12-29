@@ -492,6 +492,10 @@ describe('CapabilityRegistry', () => {
       const ctx = createMockContext({ tenantId: 'test-tenant' });
       await expect(registry.ensure(BASE_URL, call, ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'service_unsupported',
+          recovery: { hint: expect.stringContaining('brapi_server_info') },
+        },
       });
     });
 
@@ -520,6 +524,25 @@ describe('CapabilityRegistry', () => {
       await registry.profile(BASE_URL, ctx);
 
       expect(client.get).toHaveBeenCalledTimes(4);
+    });
+
+    it('drops the profile of the login it is given and no other', async () => {
+      studiesOnly();
+      const ctx = createMockContext({ tenantId: 'test-tenant' });
+      const auth = (headerValue: string) => ({ auth: { headerName: 'X-Key', headerValue } });
+      for (const options of [{}, auth('one'), auth('two')]) {
+        await registry.profile(BASE_URL, ctx, options);
+      }
+      const keys = async () => (await ctx.state.list('brapi/capability/')).items.map((i) => i.key);
+      const before = await keys();
+      expect(new Set(before).size).toBe(3);
+
+      await registry.invalidate(BASE_URL, ctx, auth('one'));
+      expect(await keys()).toHaveLength(2);
+      const calls = client.get.mock.calls.length;
+      await registry.profile(BASE_URL, ctx, auth('two'));
+      await registry.profile(BASE_URL, ctx);
+      expect(client.get).toHaveBeenCalledTimes(calls);
     });
   });
 });
@@ -733,10 +756,14 @@ describe('CapabilityRegistry auth rejections over a real socket', () => {
     expect(profile.supported.studies).toBeDefined();
     expect(profile.crops).toEqual(['Barley']);
 
-    // Cached now: a later lookup does not touch the network.
+    // Cached now for that login: its later lookup does not touch the network.
     const before = hits.length;
-    await registry.profile(origin, ctx);
+    await registry.profile(origin, ctx, { auth });
     expect(hits.length).toBe(before);
+    // An anonymous lookup still gets the server's own answer to it.
+    await expect(registry.profile(origin, ctx)).rejects.toMatchObject({
+      data: { reason: 'upstream_unauthorized' },
+    });
   });
 
   it('fails retryable inside the call deadline when the host never answers, caching nothing', async () => {

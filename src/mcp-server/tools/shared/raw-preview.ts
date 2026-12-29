@@ -27,6 +27,76 @@ export function rawPageBounds(pagination?: BrapiPagination) {
   };
 }
 
+const NON_EQUALITY_FILTERS = new Set([
+  'page',
+  'pagesize',
+  'pagetoken',
+  'sortby',
+  'sortorder',
+  'start',
+  'end',
+  'authorization',
+]);
+
+/** These /pedigree controls return relatives beside the germplasm that the filters select. */
+const PEDIGREE_EXPANSIONS = new Set(['pedigreedepth', 'progenydepth', 'includefulltree']);
+
+function comparableValues(value: unknown): string[] {
+  const values = Array.isArray(value) ? value : [value];
+  if (
+    !values.every(
+      (v) => (typeof v === 'string' && v.trim()) || typeof v === 'number' || typeof v === 'boolean',
+    )
+  )
+    return [];
+  return values.map(String);
+}
+
+/** A missing field proves nothing. For a list field, one matching element satisfies the filter. */
+function rawFilterWarnings(
+  filters: Record<string, unknown>,
+  rows: readonly Record<string, unknown>[],
+): string[] {
+  const warnings: string[] = [];
+  const entries = Object.entries(filters);
+  if (
+    entries.some(
+      ([key, value]) =>
+        PEDIGREE_EXPANSIONS.has(key.toLowerCase()) &&
+        !['', '0', 'false'].includes(String(value ?? '').toLowerCase()),
+    )
+  )
+    return warnings;
+  for (const [key, value] of entries) {
+    const lower = key.toLowerCase();
+    if (
+      NON_EQUALITY_FILTERS.has(lower) ||
+      lower.endsWith('rangestart') ||
+      lower.endsWith('rangeend') ||
+      lower.endsWith('token') ||
+      lower.endsWith('password') ||
+      lower.endsWith('key') ||
+      lower.endsWith('secret')
+    )
+      continue;
+    const expected = comparableValues(value);
+    if (!expected.length || expected.some((v) => v.includes('%') || v.includes('*'))) continue;
+    const allowed = new Set(expected.map((v) => v.toLowerCase()));
+    const singular = key.endsWith('s') ? key.slice(0, -1) : key;
+    for (const row of rows) {
+      const field = Object.hasOwn(row, key) ? key : singular;
+      if (!Object.hasOwn(row, field)) continue;
+      const observed = comparableValues(row[field]);
+      if (!observed.length || observed.some((v) => allowed.has(v.toLowerCase()))) continue;
+      warnings.push(
+        `Filter '${key}' conflicts with a returned row (${field} = ${JSON.stringify(row[field])}). The list may be unfiltered.`,
+      );
+      break;
+    }
+  }
+  return warnings;
+}
+
 /** Keep envelope siblings while bounding raw list rows and retaining omitted data. */
 export async function previewRawResult(
   raw: unknown,
@@ -45,10 +115,19 @@ export async function previewRawResult(
     input.firstPageServedSize,
   );
   const more = bounds.advance(0, rows.length, input.loadLimit) === 'more';
-  if (!selection.bound && (explicitPage || !more)) return { result: raw };
+  const inline = !selection.bound && (explicitPage || !more);
+  const warnings: string[] = [];
+  let fetched = rows;
 
-  let dataframe: DataframeHandle;
-  if (explicitPage || !more) {
+  let dataframe: DataframeHandle | undefined;
+  if (!explicitPage && more) {
+    const spill = await spillToCanvas({ ...input, firstPage: rows });
+    const warning = noteSpillStop(input.ctx, input.source, spill, input.totalCount);
+    if (warning) warnings.push(warning);
+    fetched = spill.fullRows;
+    if (!spill.dataframe) throw new Error('Raw spill returned no dataframe for nonempty rows.');
+    dataframe = toDataframeHandle(spill.dataframe);
+  } else if (!inline) {
     dataframe = toDataframeHandle(
       await input.bridge.registerDataframe(input.ctx, {
         source: input.source,
@@ -57,14 +136,10 @@ export async function previewRawResult(
         rows,
       }),
     );
-  } else {
-    const spill = await spillToCanvas({ ...input, firstPage: rows });
-    const warning = noteSpillStop(input.ctx, input.source, spill, input.totalCount);
-    if (warning) input.ctx.enrich({ warnings: [warning] });
-    // Nonempty raw object rows always survive this unfiltered walk.
-    if (!spill.dataframe) throw new Error('Raw spill returned no dataframe for nonempty rows.');
-    dataframe = toDataframeHandle(spill.dataframe);
   }
+  warnings.push(...rawFilterWarnings(input.filters, fetched));
+  if (warnings.length) input.ctx.enrich({ warnings });
+  if (!dataframe) return { result: raw };
   const result = nested
     ? { ...(raw as Record<string, unknown>), data: selection.rows }
     : selection.rows;

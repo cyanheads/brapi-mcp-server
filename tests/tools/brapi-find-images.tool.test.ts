@@ -7,8 +7,9 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, timeout, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiFindImages } from '@/mcp-server/tools/definitions/brapi-find-images.tool.js';
 import {
@@ -46,7 +47,11 @@ async function connect(fetcher: MockFetcher, calls = ['images'], serverName = 'T
       return jsonResponse(
         envelope({
           serverName,
-          calls: calls.map((service) => ({ service, methods: ['GET'], versions: ['2.1'] })),
+          calls: calls.map((service) => ({
+            service,
+            methods: [service.startsWith('search/') ? 'POST' : 'GET'],
+            versions: ['2.1'],
+          })),
         }),
       );
     }
@@ -70,8 +75,19 @@ describe('brapi_find_images tool', () => {
     resetTestServices();
   });
 
+  it.each([['images'], ['images', 'search/images']])(
+    'rejects a wholly dropped study scope on %s',
+    async (...calls) => {
+      const ctx = await connect(fetcher, calls);
+      await expect(
+        brapiFindImages.handler(brapiFindImages.input.parse({ studies: ['s1'] }), ctx),
+      ).rejects.toMatchObject({ data: { reason: 'all_filters_dropped' } });
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
   it('returns rows with distributions across MIME, study, ontology, unit', async () => {
-    const ctx = await connect(fetcher);
+    const ctx = await connect(fetcher, ['images', 'search/images']);
     const rows = [
       imgRow(),
       imgRow({ imageDbId: 'img-2', mimeType: 'image/png' }),
@@ -83,7 +99,12 @@ describe('brapi_find_images tool', () => {
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: rows }, { totalCount: rows.length })));
 
     const result = await brapiFindImages.handler(
-      brapiFindImages.input.parse({ studies: ['s-1'], mimeTypes: ['image/jpeg', 'image/png'] }),
+      brapiFindImages.input.parse({
+        studies: ['s-1'],
+        imageFileNames: ['plot-001.jpg'],
+        mimeTypes: ['image/jpeg', 'image/png'],
+        extraFilters: { imageDbId: 'img-1' },
+      }),
       ctx,
     );
 
@@ -95,8 +116,15 @@ describe('brapi_find_images tool', () => {
     });
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('studyDbIds')).toEqual(['s-1']);
-    expect(url.searchParams.getAll('mimeTypes')).toEqual(['image/jpeg', 'image/png']);
+    expect(url.pathname).toMatch(/search\/images$/);
+    const body = JSON.parse(String(fetcher.mock.calls[0]![3].body));
+    expect(body).not.toHaveProperty('studyDbIds');
+    expect(body).toMatchObject({
+      imageDbIds: ['img-1'],
+      imageFileNames: ['plot-001.jpg'],
+      mimeTypes: ['image/jpeg', 'image/png'],
+    });
+    expect(getEnrichment(ctx).warnings).toContainEqual(expect.stringContaining('studyDbIds'));
   });
 
   it('throws ValidationError when /images is not advertised', async () => {
@@ -179,7 +207,7 @@ describe('brapi_find_images tool', () => {
     expect(parsed.results[0]?.imageFileSize).toBe(12345);
   });
 
-  it('downcasts plural filters to singular when connected to a CassavaBase server', async () => {
+  it('checks study scope locally and keeps the SGN MIME filter on the wire', async () => {
     const ctx = await connect(fetcher, ['images'], 'CassavaBase');
     fetcher.mockResolvedValue(jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
 
@@ -192,7 +220,10 @@ describe('brapi_find_images tool', () => {
     );
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('studyDbId')).toEqual(['s-1']);
+    expect(url.searchParams.has('studyDbId')).toBe(false);
+    expect(getEnrichment(ctx).appliedFilters).toMatchObject({
+      clientSide: { studyDbIds: ['s-1'] },
+    });
     expect(url.searchParams.getAll('mimeType')).toEqual(['image/jpeg']);
     expect(url.searchParams.has('studyDbIds')).toBe(false);
     expect(url.searchParams.has('mimeTypes')).toBe(false);
@@ -255,6 +286,246 @@ describe('brapi_find_images inline budget (#66)', () => {
 
   const images = (n: number, extra: Record<string, unknown> = {}) =>
     Array.from({ length: n }, (_, i) => imgRow({ imageDbId: `img-${i + 1}`, ...extra }));
+
+  it('reports skipped image combinations even when every requested page succeeded', async () => {
+    const ctx = await connect(fetcher, ['images'], 'CassavaBase');
+    fetcher.mockImplementation(async (url) => {
+      const id = new URL(String(url)).searchParams.get('imageDbId');
+      return jsonResponse(envelope({ data: [imgRow({ imageDbId: id })] }, { totalCount: 1 }));
+    });
+    const ids = Array.from({ length: 53 }, (_, i) => String(i + 1));
+    const { structured, text } = await call(ctx, { images: ids, loadLimit: 2 });
+    expect(fetcher).toHaveBeenCalledTimes(50);
+    expect(structured).toMatchObject({
+      hasMore: true,
+      dataframe: { rowCount: 50, truncated: true },
+      warnings: expect.arrayContaining([expect.stringContaining('Skipped 3')]),
+    });
+    expect(text).toContain('Skipped 3');
+  });
+
+  it('recovers a missing second SGN page and verifies study, observation, term and file together', async () => {
+    const ctx = await connect(fetcher, ['images', 'observationunits'], 'CassavaBase');
+    const requests: URL[] = [];
+    const rows = images(13).map((r, i) => ({
+      ...r,
+      studyDbId: null,
+      observationUnitDbId: `u${i}`,
+      observationDbIds: [i],
+      imageName: i < 9 ? 'irrelevant' : 'display.jpg',
+    }));
+    fetcher.mockImplementation(async (url) => {
+      const u = new URL(String(url));
+      requests.push(u);
+      if (u.pathname.endsWith('/observationunits')) {
+        const data = [
+          { observationUnitDbId: 'u10', studyDbId: 's' },
+          { observationUnitDbId: 'u11', studyDbId: 'other' },
+          { observationUnitDbId: 'u12', studyDbId: 's' },
+        ];
+        return jsonResponse(envelope({ data }, { totalCount: 3 }));
+      }
+      const size = Number(u.searchParams.get('pageSize'));
+      const page = Number(u.searchParams.get('page'));
+      return jsonResponse(
+        envelope(
+          { data: page ? [] : rows.slice(0, size) },
+          { currentPage: page, pageSize: size, totalCount: 13, totalPages: Math.ceil(13 / size) },
+        ),
+      );
+    });
+    const { result, structured, text } = await call(ctx, {
+      loadLimit: 1,
+      studies: ['s'],
+      observations: ['10', '11', '12'],
+      imageFileNames: ['display.jpg'],
+      descriptiveOntologyTerms: ['CO_334:plot'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(structured).toMatchObject({
+      totalCount: 2,
+      upstreamTotalCount: 13,
+      returnedCount: 1,
+      results: [{ imageDbId: 'img-11', observationDbIds: ['10'] }],
+      dataframe: { rowCount: 2 },
+      appliedFilters: { clientSide: { studyDbIds: ['s'] } },
+    });
+    expect(
+      requests
+        .filter((u) => u.pathname.endsWith('/images'))
+        .map((u) => u.searchParams.get('pageSize')),
+    ).toEqual(['10', '10', '13']);
+    expect(
+      requests.some(
+        (u) => u.pathname.endsWith('/observationunits') && u.searchParams.get('studyDbId') === 's',
+      ),
+    ).toBe(true);
+    expect(text).toContain('img-11');
+    expect(text).not.toContain('img-12');
+  });
+
+  it.each(['ok', 'timeout', 'malformed', 'duplicate', 'clamp', 'conflict'])(
+    'keeps verified SGN prefixes on page recovery (%s)',
+    async (mode) => {
+      const ctx = await connect(fetcher, ['images'], 'Breedbase');
+      const rows = images(12);
+      fetcher.mockImplementation(async (url) => {
+        const params = new URL(String(url)).searchParams;
+        const page = Number(params.get('page'));
+        const size = Number(params.get('pageSize'));
+        const recovering = size === 12;
+        if (recovering && mode === 'timeout') throw timeout('No response');
+        if (recovering && mode === 'malformed') return jsonResponse({}, 503);
+        const data = page
+          ? mode === 'ok'
+            ? rows.slice(10)
+            : []
+          : recovering && mode === 'duplicate'
+            ? [...rows.slice(0, 11), rows[0]]
+            : rows.slice(0, mode === 'clamp' ? 10 : size);
+        return jsonResponse(
+          envelope(
+            { data },
+            {
+              totalCount: recovering && mode === 'conflict' ? 13 : 12,
+              currentPage: page,
+              pageSize: size,
+            },
+          ),
+        );
+      });
+      const { structured, text } = await call(ctx, { loadLimit: 2 });
+      if (mode === 'ok') {
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        expect(structured).toMatchObject({ dataframe: { rowCount: 12 } });
+        expect(structured).not.toHaveProperty('dataframe.truncated');
+      } else {
+        expect(structured).toMatchObject({ dataframe: { truncated: true }, hasMore: true });
+        expect(text).toMatch(/partial|stopped|incomplete/i);
+      }
+    },
+  );
+
+  /** Every way an added SGN read can fail, as the real fetch and envelope parser report it. */
+  const failedReads: [string, () => Promise<Response>][] = [
+    ...[400, 401, 403, 404, 413, 422, 429, 500].map((status): [string, () => Promise<Response>] => [
+      `HTTP ${status}`,
+      async () => {
+        throw await httpErrorFromResponse(new Response('refused', { status }));
+      },
+    ]),
+    [
+      'timeout',
+      async () => {
+        throw timeout('No response');
+      },
+    ],
+    [
+      'dropped connection',
+      async () => {
+        throw new TypeError('terminated');
+      },
+    ],
+    ['no envelope', async () => jsonResponse({ error: 'unavailable' })],
+    ['HTML', async () => new Response('<html>Checking your browser</html>')],
+    [
+      'ERROR status without a result',
+      async () =>
+        jsonResponse({
+          metadata: { status: [{ messageType: 'ERROR', message: 'You must login' }] },
+          result: null,
+        }),
+    ],
+  ];
+
+  it.each(failedReads)(
+    'keeps page zero when the full SGN list read fails (%s)',
+    async (_, fail) => {
+      const ctx = await connect(fetcher, ['images'], 'Breedbase');
+      const rows = images(12);
+      fetcher.mockImplementation(async (url) => {
+        const params = new URL(String(url)).searchParams;
+        if (params.get('pageSize') === '12') return fail();
+        return jsonResponse(
+          envelope({ data: params.get('page') ? [] : rows.slice(0, 10) }, { totalCount: 12 }),
+        );
+      });
+      const { result, structured, text } = await call(ctx, { loadLimit: 2 });
+      expect(result.isError).toBeFalsy();
+      expect(structured).toMatchObject({
+        totalCount: 12,
+        hasMore: true,
+        dataframe: { rowCount: 10, truncated: true },
+        warnings: expect.arrayContaining([
+          expect.stringContaining('Verified 10 distinct image IDs of 12 reported'),
+        ]),
+      });
+      expect(text).toContain('Verified 10 distinct image IDs of 12 reported');
+    },
+  );
+
+  it.each(failedReads)(
+    'returns only verified images when study units cannot be read (%s)',
+    async (_, fail) => {
+      const ctx = await connect(fetcher, ['images', 'observationunits'], 'Breedbase');
+      const [own, ...rest] = images(4, { studyDbId: null });
+      const rows = [{ ...own, studyDbId: 's' }, ...rest];
+      fetcher.mockImplementation(async (url) =>
+        pathnameOf(url).endsWith('/observationunits')
+          ? fail()
+          : jsonResponse(envelope({ data: rows }, { totalCount: rows.length })),
+      );
+      const { result, structured, text } = await call(ctx, { studies: ['s'] });
+      expect(result.isError).toBeFalsy();
+      expect(structured).toMatchObject({
+        totalCount: 1,
+        upstreamTotalCount: 4,
+        hasMore: true,
+        results: [{ imageDbId: 'img-1' }],
+        warnings: expect.arrayContaining([
+          expect.stringContaining('Study membership could not be checked'),
+          expect.stringContaining('could not be verified for 3 image(s)'),
+        ]),
+      });
+      expect(text).toContain('Study membership could not be checked');
+      expect(text).not.toContain('img-2');
+    },
+  );
+
+  it.each([
+    ['full list', '/images'],
+    ['study units', '/observationunits'],
+  ])('ends the call when the %s read is cancelled or refused', async (_, path) => {
+    for (const cause of ['cancel', 'private address']) {
+      const ctx = await connect(fetcher, ['images', 'observationunits'], 'Breedbase');
+      const controller = new AbortController();
+      const rows = images(12, { studyDbId: null });
+      fetcher.mockImplementation(async (url) => {
+        const u = new URL(String(url));
+        const size = Number(u.searchParams.get('pageSize'));
+        if (u.pathname.endsWith(path) && (path !== '/images' || size === 12)) {
+          if (cause === 'cancel') controller.abort();
+          throw cause === 'cancel'
+            ? new Error('aborted')
+            : validationError('Refused address', { reason: 'private_address_blocked' });
+        }
+        return jsonResponse(
+          envelope(
+            { data: u.searchParams.get('page') ? [] : rows.slice(0, size) },
+            { totalCount: 12 },
+          ),
+        );
+      });
+      const { result, structured } = await call(ctx, { studies: ['s'] }, controller.signal);
+      expect(result.isError).toBe(true);
+      expect(structured).toMatchObject({
+        error:
+          cause === 'cancel'
+            ? { code: JsonRpcErrorCode.RequestCancelled }
+            : { data: { reason: 'private_address_blocked' } },
+      });
+    }
+  });
 
   it('stages only verified MIME matches across pages when upstream ignores the filter', async () => {
     const ctx = await connect(fetcher);
@@ -334,7 +605,7 @@ describe('brapi_find_images inline budget (#66)', () => {
     // ~5 KB per row: four fit the 24,000-byte budget.
     serve(images(8, { description: 'd'.repeat(4_800) }));
 
-    const { result, structured, text } = await call(ctx, { studies: ['s-1'] });
+    const { result, structured, text } = await call(ctx, { observationUnits: ['ou-1'] });
 
     expect(result.isError).toBeFalsy();
     expect(fetcher.mock.calls.length).toBe(1);
@@ -357,7 +628,7 @@ describe('brapi_find_images inline budget (#66)', () => {
     const ctx = await connect(fetcher);
     serve([]);
 
-    const { result, structured } = await call(ctx, { studies: ['s-1'] });
+    const { result, structured } = await call(ctx, { observationUnits: ['ou-1'] });
 
     expect(result.isError).toBeFalsy();
     expect(structured).toMatchObject({ returnedCount: 0, hasMore: false, results: [] });
@@ -371,7 +642,7 @@ describe('brapi_find_images inline budget (#66)', () => {
     const ctx = await connect(fetcher);
     serve(images(25), 1);
 
-    const { structured, text } = await call(ctx, { studies: ['s-1'], loadLimit: 5 });
+    const { structured, text } = await call(ctx, { observationUnits: ['ou-1'], loadLimit: 5 });
 
     expect(structured).toMatchObject({
       returnedCount: 5,

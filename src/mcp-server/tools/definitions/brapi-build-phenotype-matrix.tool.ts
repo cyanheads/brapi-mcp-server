@@ -60,9 +60,7 @@ import { enrichPhenotypeDesign } from '../shared/phenotype-design.js';
 
 const OutputSchema = z.object({
   alias: z.string().describe('Connection alias the call used.'),
-  studies: z
-    .array(z.string())
-    .describe('Requested studyDbIds; coverage records collection outcomes.'),
+  studies: z.array(z.string()).describe('Distinct requested studyDbIds in first-seen order.'),
   coverage: ObservationCoverageSchema,
   shape: z
     .enum(['wide', 'long'])
@@ -92,7 +90,7 @@ const OutputSchema = z.object({
   variableLegend: z
     .record(z.string(), z.string())
     .describe(
-      'Wide-matrix column name (SQL-safe, derived from observationVariableDbId) → observationVariableName.',
+      'Variable display names keyed by SQL column in wide matrices or observationVariableDbId in long rows (including aggregate all). Missing names display the ID.',
     ),
   countLegend: z
     .record(z.string(), z.string())
@@ -105,7 +103,7 @@ const OutputSchema = z.object({
     .optional()
     .describe('Long design column → original observation unit relationship level name.'),
   dataframe: DataframeHandleSchema.optional().describe(
-    'The staged matrix. Long rows include germplasm, variable, study, and observation IDs, value, encounter replicateIndex, season, and available field design. Wide rows include germplasm ID and name, then value and count columns (see variableLegend and countLegend). Absent when no observations were found.',
+    'Long rows include germplasm, variable, study and location IDs and names, observation and unit IDs, raw value, replicateIndex, season and field design. Wide rows include germplasm ID and name, then value and count columns. Absent without observations.',
   ),
   warnings: z
     .array(z.string())
@@ -122,7 +120,7 @@ type Output = z.infer<typeof OutputSchema>;
 
 export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
   description:
-    'Pull observations across one or more studies and pivot them into a germplasm × trait matrix materialized as a canvas dataframe. Returns a dataframe handle (read it with brapi_dataframe_describe and brapi_dataframe_query) plus a summary of dimensions and aggregate method. Long-form output is suitable for downstream GROUP BY analysis by study, germplasm, or variable. A study whose pull fails is named in warnings and the rest still build the matrix; the call fails only when every study failed.',
+    'Build a germplasm × trait dataframe across distinct studies. Wide cells pool nonblank measurements. Long rows keep raw values, study, site and field design. Check coverage for incomplete studies. A study whose pull fails is named in warnings, and the call fails only when every study failed. Read with brapi_dataframe_describe and brapi_dataframe_query.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -147,7 +145,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_build_phenotype_matrix.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_build_phenotype_matrix.',
       thrownBy: 'service',
     },
     {
@@ -155,7 +153,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -181,7 +179,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_build_phenotype_matrix.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_build_phenotype_matrix.',
       thrownBy: 'service',
     },
     {
@@ -189,15 +187,33 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_build_phenotype_matrix.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_build_phenotype_matrix.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_build_phenotype_matrix.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_build_phenotype_matrix.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_build_phenotype_matrix.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -256,7 +272,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       .enum(['mean', 'median', 'first', 'all'])
       .default('mean')
       .describe(
-        'How to aggregate replicate observations (multiple readings of the same variable on the same germplasm). `mean` and `median` attempt numeric conversion and skip non-numeric values (e.g. categorical traits). `first` keeps the first value seen. `all` keeps every replicate as a separate row (produces long-form output even when shape is "wide"). Default: `mean`.',
+        'Wide mean and median use numeric measurements. First keeps the first nonblank value. All produces long rows, including blanks, even for shape wide.',
       ),
     loadLimit: LoadLimitInput.describe(
       `Cap on matching observations collected per study. Defaults to ${MAX_SPILLOVER_ROWS.toLocaleString('en-US')}. A study that stops at it is reported as truncated.`,
@@ -332,9 +348,10 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       loadLimit,
       ctx,
     };
+    const studies = [...new Set(input.studies)];
     const outcomes = await pullObservationsForStudies({
       ...studyContext,
-      studyDbIds: input.studies,
+      studyDbIds: studies,
       input,
       failFast: true,
     });
@@ -379,26 +396,17 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       );
     }
 
-    // Build variable column plan: distinct variables in encounter order →
-    // SQL-safe column names, plus a legend mapping safe column → display name.
-    const varOrder: string[] = [];
+    // Only wide matrices pivot IDs into SQL column names.
     const varDisplay = new Map<string, string>();
     for (const o of filteredObs) {
       if (!varDisplay.has(o.observationVariableDbId)) {
-        varDisplay.set(o.observationVariableDbId, o.observationVariableName);
-        varOrder.push(o.observationVariableDbId);
+        varDisplay.set(
+          o.observationVariableDbId,
+          o.observationVariableName ?? o.observationVariableDbId,
+        );
       }
     }
-    const wideKeys = ['germplasmDbId', 'germplasmName'];
-    const { columns: variableColumns, toOriginal: columnToVariable } = buildUniqueColumns(
-      varOrder,
-      wideKeys,
-    );
     const variableLegend: Record<string, string> = Object.create(null);
-    for (const col of variableColumns) {
-      const varId = columnToVariable[col];
-      if (varId !== undefined) variableLegend[col] = varDisplay.get(varId) ?? varId;
-    }
 
     // Determine effective shape — `all` replicates force long form
     const effectiveShape =
@@ -414,6 +422,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     let countLegend: Record<string, string> | undefined;
     let designLegend: Record<string, string> | undefined;
     if (effectiveShape === 'long') {
+      for (const [id, name] of varDisplay) variableLegend[id] = name;
       await enrichPhenotypeDesign(outcomes, studyContext, warnings);
       const levels = new Set<string>();
       for (const observation of filteredObs) {
@@ -423,6 +432,15 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       designLegend = columns.columns.length ? columns.toOriginal : undefined;
       matrixRows = buildLongRows(filteredObs, Object.entries(columns.toOriginal));
     } else {
+      const wideKeys = ['germplasmDbId', 'germplasmName'];
+      const { columns: variableColumns, toOriginal: columnToVariable } = buildUniqueColumns(
+        [...varDisplay.keys()],
+        wideKeys,
+      );
+      for (const col of variableColumns) {
+        const varId = columnToVariable[col];
+        if (varId !== undefined) variableLegend[col] = varDisplay.get(varId) ?? varId;
+      }
       const { columns: countColumns } = buildUniqueColumns(
         variableColumns.map((column) => `n_${column}`),
         [...wideKeys, ...variableColumns],
@@ -450,13 +468,13 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
 
     const result: Output = {
       alias: connection.alias,
-      studies: input.studies,
-      coverage: studyCoverage(input.studies, outcomes),
+      studies,
+      coverage: studyCoverage(studies, outcomes),
       shape: input.shape,
       aggregate: input.aggregate,
       observationCount: filteredObs.length,
       germplasmCount: germplasmSet.size,
-      variableCount: varOrder.length,
+      variableCount: varDisplay.size,
       variableLegend,
       ...(countLegend ? { countLegend } : {}),
       ...(designLegend ? { designLegend } : {}),
@@ -470,7 +488,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
         source: 'build_phenotype_matrix',
         baseUrl: connection.baseUrl,
         query: {
-          studies: input.studies,
+          studies,
           variables: input.variables,
           germplasm: input.germplasm,
           shape: input.shape,
@@ -598,7 +616,11 @@ function everyStudyFailed(failed: StudyObservationOutcome[]): McpError {
 const LONG_COLUMNS = [
   'germplasmDbId',
   'observationVariableDbId',
+  'observationVariableName',
   'studyDbId',
+  'studyName',
+  'locationDbId',
+  'locationName',
   'value',
   'replicateIndex',
   'observationUnitDbId',
@@ -625,7 +647,11 @@ function buildLongRows(
     const row: Record<string, unknown> = Object.assign(Object.create(null), {
       germplasmDbId: o.germplasmDbId,
       observationVariableDbId: o.observationVariableDbId,
+      observationVariableName: o.observationVariableName,
       studyDbId: o.studyDbId,
+      studyName: o.studyName ?? null,
+      locationDbId: o.locationDbId ?? null,
+      locationName: o.locationName ?? null,
       value: o.value,
       replicateIndex: idx,
       observationUnitDbId: o.observationUnitDbId ?? null,
@@ -664,6 +690,7 @@ function buildWideRows(
   const groups = new Map<string, Map<string, string[]>>();
   // Collect germplasm names (first observation per germplasm)
   const germplasmNames = new Map<string, string>();
+  let blanks = 0;
 
   for (const o of obs) {
     if (!germplasmNames.has(o.germplasmDbId)) {
@@ -674,11 +701,16 @@ function buildWideRows(
       byVar = new Map();
       groups.set(o.germplasmDbId, byVar);
     }
+    if (!o.value.trim()) {
+      blanks++;
+      continue;
+    }
     const vals = byVar.get(o.observationVariableDbId) ?? [];
     vals.push(o.value);
     byVar.set(o.observationVariableDbId, vals);
   }
 
+  if (blanks) warnings.push(`Excluded ${blanks} blank values from wide cell statistics.`);
   const nonNumericWarned = new Set<string>();
   const rows: Record<string, unknown>[] = [];
 

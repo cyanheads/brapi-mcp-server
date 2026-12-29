@@ -9,7 +9,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
@@ -226,16 +226,21 @@ describe('brapi_dataframe_export', () => {
       rows: [{ a: 1, b: 2 }],
       source: 'find_studies',
     });
-    await brapiDataframeExport.handler(
+    const result = await brapiDataframeExport.handler(
       brapiDataframeExport.input.parse({
         dataframe: handle.tableName,
         format: 'csv',
         columns: ['a'],
+        sql: '',
+        filename: '',
       }),
       ctx,
     );
     const droppedNames = dropSpy.mock.calls.map(([, name]) => name);
     expect(droppedNames.some((n) => n.startsWith('_brapi_export_'))).toBe(true);
+    expect(existsSync(result.path)).toBe(true);
+    expect(await bridge.drop(ctx, handle.tableName)).toBe(true);
+    expect(existsSync(result.path)).toBe(false);
   });
 
   it('paired-drop unlinks the export file when the source dataframe is dropped', async () => {
@@ -258,7 +263,44 @@ describe('brapi_dataframe_export', () => {
     expect(existsSync(result.path)).toBe(false);
   });
 
-  it('mtime sweep removes stale files past the configured TTL', async () => {
+  it.each(['edited', 'replaced', 'reassigned', 'legacy'] as const)(
+    'leaves a %s file in place after dropping the original source',
+    async (change) => {
+      const ctx = createMockContext({ tenantId: 't1', errors: brapiDataframeExport.errors });
+      const bridge = (await import('@/services/canvas-bridge/index.js')).getCanvasBridge();
+      const register = () =>
+        bridge.registerDataframe(ctx, {
+          baseUrl: 'https://example.org/brapi/v2',
+          query: {},
+          rows: [{ a: 1 }],
+          source: 'find_studies',
+        });
+      const { tableName } = await register();
+      const exportAs = (dataframe: string) =>
+        brapiDataframeExport.handler(
+          brapiDataframeExport.input.parse({ dataframe, format: 'csv', filename: 'same.csv' }),
+          ctx,
+        );
+      const { path } = await exportAs(tableName);
+      if (change === 'legacy') {
+        const { canvasId } = await bridge.getInstance(ctx);
+        await ctx.state.set(`brapi/canvas/exports/${canvasId}/${tableName}`, [path]);
+        await ctx.state.set(`brapi/canvas/exports/${tableName}`, [path]);
+      }
+      if (change === 'replaced') await rename(path, join(exportDir, 'original.csv'));
+      if (change === 'edited' || change === 'replaced') await writeFile(path, 'new data');
+      const second = change === 'reassigned' ? await register() : undefined;
+      if (second) await exportAs(second.tableName);
+      expect(await bridge.drop(ctx, tableName)).toBe(true);
+      expect(existsSync(path)).toBe(true);
+      if (second) {
+        expect(await bridge.drop(ctx, second.tableName)).toBe(true);
+        expect(existsSync(path)).toBe(false);
+      }
+    },
+  );
+
+  it('leaves unrelated files past the configured TTL', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiDataframeExport.errors });
     const stalePath = join(exportDir, 'stale.csv');
     await writeFile(stalePath, 'a,b\n1,2\n', 'utf8');
@@ -277,10 +319,10 @@ describe('brapi_dataframe_export', () => {
       ctx,
     );
 
-    expect(existsSync(stalePath)).toBe(false);
+    expect(existsSync(stalePath)).toBe(true);
   });
 
-  it('mtime sweep leaves recent files alone', async () => {
+  it('leaves recent files alone', async () => {
     const ctx = createMockContext({ tenantId: 't1', errors: brapiDataframeExport.errors });
     const recentPath = join(exportDir, 'recent.csv');
     await writeFile(recentPath, 'a,b\n1,2\n', 'utf8');

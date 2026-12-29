@@ -37,7 +37,7 @@ it.each(['standard', 'embedded', 'unit fallback', 'germplasm fallback'])(
       const observation = { ...row, observationDbId: `o${page}` };
       if (
         route.endsWith('fallback') &&
-        u.searchParams.has('studyDbIds') &&
+        u.searchParams.has('studyDbId') &&
         u.pathname.endsWith('/observations')
       )
         return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
@@ -127,7 +127,7 @@ it.each(['end', 'repeat', 'failed', 'known'])('bounds study discovery at %s', as
     }
     return jsonResponse(
       envelope(
-        { data: [{ ...row, studyDbId: u.searchParams.get('studyDbIds') }] },
+        { data: [{ ...row, studyDbId: u.searchParams.get('studyDbId') }] },
         { totalCount: 1 },
       ),
     );

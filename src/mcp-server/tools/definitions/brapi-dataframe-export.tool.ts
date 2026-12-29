@@ -18,14 +18,14 @@
  * @module mcp-server/tools/definitions/brapi-dataframe-export.tool
  */
 
-import { readdir, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
+import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ExportResult } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
+import { NonBlankString } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
+import { omitEmptyText } from '../shared/omit-empty-text.js';
 
 const ColumnNameSchema = z
   .string()
@@ -35,23 +35,18 @@ const ColumnNameSchema = z
   );
 
 const InputSchema = z.object({
-  dataframe: z
-    .string()
-    .min(1)
-    .describe(
-      'Dataframe to export. Use brapi_dataframe_describe to discover names. Source identity for the export — paired-drop cleanup keys off this name when brapi_dataframe_drop later removes it.',
-    ),
+  dataframe: NonBlankString.describe(
+    'Dataframe to export. Use brapi_dataframe_describe to discover names. Source identity for the export — paired-drop cleanup keys off this name when brapi_dataframe_drop later removes it.',
+  ),
   format: z
     .enum(['csv', 'parquet', 'json'])
     .describe(
       'Output format. CSV opens in Excel / Tad; Parquet preserves typed columns and is small on disk; JSON is line-delimited.',
     ),
   filename: z
-    .string()
-    .min(1)
-    .optional()
+    .preprocess(omitEmptyText, NonBlankString.optional())
     .describe(
-      'Optional filename inside BRAPI_EXPORT_DIR. Path separators ("/", "\\") and ".." segments are rejected. Re-using a name overwrites the existing file. Omit to get a timestamp-suffixed default that never collides.',
+      'Optional filename inside BRAPI_EXPORT_DIR. Path separators ("/", "\\") and ".." segments are rejected. Re-using a name overwrites the existing file. Omit to get a timestamp-suffixed default.',
     ),
   columns: z
     .array(ColumnNameSchema)
@@ -61,9 +56,7 @@ const InputSchema = z.object({
       'Optional thin projection — exports only these columns. Mutually exclusive with `sql`. For filtering or aggregation, run brapi_dataframe_query with registerAs first, then export that derived dataframe.',
     ),
   sql: z
-    .string()
-    .min(1)
-    .optional()
+    .preprocess(omitEmptyText, NonBlankString.optional())
     .describe(
       'Optional SELECT statement that defines what to export — same SQL gate as brapi_dataframe_query (SELECT only, single statement, plan-walk allowlist). Mutually exclusive with `columns`. The dataframe input still identifies the source for paired-drop cleanup.',
     ),
@@ -87,7 +80,7 @@ const OutputSchema = z.object({
   expiresAt: z
     .string()
     .describe(
-      'ISO 8601 staleness hint — when the source dataframe will TTL out and any paired sweep will reap this file. The file itself persists on disk independently.',
+      'Estimated source dataframe expiry (ISO 8601). Expiry does not remove the exported file.',
     ),
 });
 
@@ -144,8 +137,6 @@ export const brapiDataframeExport = tool('brapi_dataframe_export', {
       throw ctx.fail('dataframe_not_found', `Dataframe "${input.dataframe}" not found.`);
     }
 
-    await sweepStaleExports(config.exportDir, config.datasetTtlSeconds, ctx);
-
     const projection = input.columns ?? input.sql;
     const derivedName =
       projection !== undefined
@@ -170,11 +161,8 @@ export const brapiDataframeExport = tool('brapi_dataframe_export', {
         ctx,
         tableToExport,
         { format: input.format, path: filename },
-        { signal: ctx.signal },
+        input.dataframe,
       );
-      if (exportResult.path) {
-        await bridge.trackExport(ctx, input.dataframe, exportResult.path);
-      }
     } finally {
       if (derivedName !== undefined) {
         try {
@@ -231,36 +219,6 @@ function expiresAtFromConfig(ttlSeconds: number): string {
   return new Date(Date.now() + ttlSeconds * 1000).toISOString();
 }
 
-/**
- * Best-effort sweep of stale export files. Walks `BRAPI_EXPORT_DIR` and
- * unlinks any regular file with `mtime + ttlSeconds < now`. Errors are
- * swallowed (including a missing directory — DuckDB's `mkdir` will create
- * it on first export). Bounded work: typical export directories hold tens
- * of files at most.
- */
-async function sweepStaleExports(dir: string, ttlSeconds: number, ctx: Context): Promise<void> {
-  try {
-    const entries = await readdir(dir);
-    const cutoff = Date.now() - ttlSeconds * 1000;
-    await Promise.allSettled(
-      entries.map(async (name) => {
-        const path = join(dir, name);
-        try {
-          const info = await stat(path);
-          if (info.isFile() && info.mtimeMs < cutoff) await unlink(path);
-        } catch {
-          /* file vanished between stat and unlink — fine. */
-        }
-      }),
-    );
-  } catch (err) {
-    ctx.log.debug('Export-dir sweep skipped', {
-      dir,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-}
-
 function renderExport(result: z.infer<typeof OutputSchema>): string {
   const lines: string[] = [];
   lines.push(literal`# Exported \`${result.dataframe}\` → \`${result.filename}\``);
@@ -269,6 +227,6 @@ function renderExport(result: z.infer<typeof OutputSchema>): string {
   lines.push(literal`- rows: ${result.rowCount}`);
   lines.push(literal`- bytes: ${result.sizeBytes}`);
   lines.push(literal`- columns: ${result.columns.map((c) => `${c.name} (${c.type})`).join(', ')}`);
-  lines.push(literal`- expiresAt: ${result.expiresAt}`);
+  lines.push(literal`- source expiresAt: ${result.expiresAt}`);
   return lines.join('\n');
 }

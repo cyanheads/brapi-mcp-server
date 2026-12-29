@@ -6,7 +6,7 @@
  * @module tests/tools/brapi-get-germplasm.tool.test
  */
 
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiGetGermplasm } from '@/mcp-server/tools/definitions/brapi-get-germplasm.tool.js';
@@ -92,9 +92,9 @@ describe('brapi_get_germplasm tool', () => {
         );
       }
       if (path.endsWith('/studies')) {
-        // Filtered probe (germplasmDbIds=g1) → 7; unfiltered baseline → 42.
+        // Filtered probe (germplasmDbId=g1) → 7; unfiltered baseline → 42.
         // Distinct totals confirm the upstream honored the germplasm filter.
-        const isFiltered = u.searchParams.has('germplasmDbIds');
+        const isFiltered = u.searchParams.get('germplasmDbId') === 'g1';
         return jsonResponse(envelope({ data: [] }, { totalCount: isFiltered ? 7 : 42 }));
       }
       if (path.endsWith('/germplasm/g1/progeny')) {
@@ -129,7 +129,7 @@ describe('brapi_get_germplasm tool', () => {
         return jsonResponse(envelope({ germplasmDbId: 'g1' }));
       }
       if (u.pathname.endsWith('/studies')) {
-        const isFiltered = u.searchParams.has('germplasmDbIds');
+        const isFiltered = u.searchParams.get('germplasmDbId') === 'g1';
         return jsonResponse(envelope({ data: [] }, { totalCount: isFiltered ? 7 : 42 }));
       }
       throw new Error(`Unexpected path: ${u.pathname}`);
@@ -141,7 +141,12 @@ describe('brapi_get_germplasm tool', () => {
     );
 
     expect(result.studyCount).toBe(7);
-    expect(result.warnings).toEqual([]);
+    expect(result.warnings).toEqual([
+      expect.stringContaining('pedigree'),
+      expect.stringContaining('attributes'),
+    ]);
+    expect(result).toMatchObject({ parentsStatus: 'unavailable', attributesStatus: 'unavailable' });
+    expect(result).not.toHaveProperty('directParentCount');
   });
 
   // The BrAPI Community Test Server's /studies?germplasmDbIds= is silently
@@ -290,9 +295,103 @@ describe('brapi_get_germplasm tool', () => {
     expect(result.germplasm.germplasmDbId).toBe('g2');
     expect(result.parents).toEqual([]);
     expect(result.attributes).toEqual([]);
-    expect(result.directParentCount).toBe(0);
+    expect(result).not.toHaveProperty('directParentCount');
+    expect(result).toMatchObject({ parentsStatus: 'unavailable', attributesStatus: 'unavailable' });
+    const text = JSON.stringify(brapiGetGermplasm.format!(result));
+    expect(text).toContain('unavailable');
+    expect(text).not.toMatch(/directParentCount|No (parents|attributes) recorded|\(0\)/);
     expect(result.directDescendantCount).toBeUndefined();
     expect(result.warnings.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    [{ parents: [] }, { data: [] }, 'complete', 'complete'],
+    [{}, { data: [{ attributeName: 'Name' }] }, 'unavailable', 'partial'],
+    [{ parents: [], germplasmDbId: 'other' }, {}, 'unavailable', 'unavailable'],
+    [
+      { parents: [{ germplasmDbId: 'p' }, 42] },
+      { data: [{ germplasmDbId: 'other', attributeName: 'Wrong' }] },
+      'partial',
+      'unavailable',
+    ],
+  ] as const)(
+    'checks companion evidence independently (%j, %j)',
+    async (pedigree, attributes, parentsStatus, attributesStatus) => {
+      const ctx = await connect(fetcher, undefined, GERMPLASM_CALLS.slice(0, 3));
+      fetcher.mockImplementation(async (url) => {
+        if (url.endsWith('/pedigree')) return jsonResponse(envelope(pedigree));
+        if (url.endsWith('/attributes'))
+          return jsonResponse(
+            envelope(attributes, { totalCount: attributesStatus === 'partial' ? 2 : 0 }),
+          );
+        return jsonResponse(envelope({ germplasmDbId: 'g' }));
+      });
+      const result = await brapiGetGermplasm.handler({ alias: 'default', germplasmDbId: 'g' }, ctx);
+      expect(result).toMatchObject({ parentsStatus, attributesStatus });
+      const text = JSON.stringify(brapiGetGermplasm.format!(result));
+      if (parentsStatus === 'complete') {
+        expect(result.directParentCount).toBe(0);
+        expect(text).toContain('No parents recorded');
+        expect(text).toContain('No attributes recorded');
+      } else {
+        expect(result).not.toHaveProperty('directParentCount');
+        expect(text).not.toMatch(/Wrong|No (parents|attributes) recorded/);
+        expect(result.warnings).toHaveLength(2);
+      }
+      if (parentsStatus === 'partial') expect(result.parents).toEqual([{ germplasmDbId: 'p' }]);
+      if (attributesStatus === 'partial')
+        expect(result.attributes).toEqual([{ attributeName: 'Name' }]);
+    },
+  );
+
+  it('counts a single complete pedigree independently of its nested parent array', async () => {
+    const ctx = await connect(fetcher, undefined, [
+      ...GERMPLASM_CALLS.slice(0, 2),
+      { service: 'germplasm/{germplasmDbId}/attributes', methods: ['PUT'] },
+    ]);
+    fetcher.mockImplementation(async (url) =>
+      url.endsWith('/pedigree')
+        ? jsonResponse(
+            envelope(
+              { germplasmDbId: 'g', parents: [] },
+              { totalCount: 1, totalPages: 1, pageSize: 1, currentPage: 0 },
+            ),
+          )
+        : jsonResponse(envelope({ germplasmDbId: 'g' })),
+    );
+    const result = await brapiGetGermplasm.handler({ alias: 'default', germplasmDbId: 'g' }, ctx);
+    expect(result).toMatchObject({
+      parentsStatus: 'complete',
+      attributesStatus: 'unavailable',
+      directParentCount: 0,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(result.warnings).toEqual([expect.stringContaining('GET is not advertised')]);
+  });
+  it('retains valid attributes on timeout and propagates cancellation', async () => {
+    const ctx = await connect(fetcher, undefined, GERMPLASM_CALLS.slice(0, 3));
+    const controller = new AbortController();
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/pedigree')) throw timeout('timeout');
+      if (url.endsWith('/attributes'))
+        return jsonResponse(envelope({ data: [{ attributeName: 'Color' }] }));
+      return jsonResponse(envelope({ germplasmDbId: 'g' }));
+    });
+    const input = { alias: 'default', germplasmDbId: 'g' };
+    const result = await brapiGetGermplasm.handler(input, ctx);
+    expect(result).toMatchObject({
+      parentsStatus: 'unavailable',
+      attributesStatus: 'complete',
+      attributes: [{ attributeName: 'Color' }],
+    });
+    expect(result.warnings).toEqual([expect.stringContaining('timed out')]);
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/pedigree')) controller.abort();
+      return jsonResponse(envelope({ germplasmDbId: 'g' }));
+    });
+    await expect(
+      brapiGetGermplasm.handler(input, { ...ctx, signal: controller.signal }),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
   });
 
   it('surfaces NotFound when the germplasm payload is empty', async () => {

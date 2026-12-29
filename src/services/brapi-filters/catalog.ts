@@ -2,13 +2,13 @@
  * @fileoverview Static BrAPI v2.1 filter catalog. Covers the endpoints the
  * goal-shaped tools target plus the common escape-hatch nouns. Agents use
  * this via `brapi_describe_filters` to discover valid filter names before
- * constructing `extraFilters` on `find_*` tools. Catalog entries reflect the
- * BrAPI v2.1 spec — individual servers may implement subsets; filter failures
- * surface through the upstream 400 body, not a static check.
+ * constructing `extraFilters` on `find_*` tools. Catalog descriptions include
+ * BrAPI v2.1 GET and POST spellings.
  *
  * @module services/brapi-filters/catalog
  */
 
+import { specGetKey } from '../brapi-dialect/spec-dialect.js';
 import type { FilterCatalog, FilterDescriptor } from './types.js';
 
 const PAGINATION_FILTERS: FilterDescriptor[] = [
@@ -360,6 +360,12 @@ const IMAGES: FilterDescriptor[] = [
     example: 'img-1',
   },
   {
+    name: 'imageNames',
+    type: 'string[]',
+    description: 'Image display names, distinct from uploaded file names.',
+    example: 'plot-042',
+  },
+  {
     name: 'imageFileNames',
     type: 'string[]',
     description: 'Filter by uploaded file name.',
@@ -376,12 +382,6 @@ const IMAGES: FilterDescriptor[] = [
     type: 'string[]',
     description: 'Images attached to specific observations.',
     example: 'obs-1',
-  },
-  {
-    name: 'studyDbIds',
-    type: 'string[]',
-    description: 'Restrict to specific studies.',
-    example: 'study-1',
   },
   {
     name: 'mimeTypes',
@@ -419,7 +419,8 @@ const VARIANTS: FilterDescriptor[] = [
   {
     name: 'referenceName',
     type: 'string',
-    description: 'Reference display name — e.g. "chr01".',
+    description:
+      'Reference display name. Use the named referenceName input for local verification. Neither standard route defines this key.',
     example: 'chr1',
   },
   {
@@ -507,9 +508,27 @@ function withPagination(filters: FilterDescriptor[]): FilterDescriptor[] {
 }
 
 export function getFilterCatalog(endpoint: string): FilterCatalog | undefined {
-  const entry = CATALOG[endpoint];
+  const entry = Object.hasOwn(CATALOG, endpoint) ? CATALOG[endpoint] : undefined;
   if (!entry) return;
-  return { endpoint, ...entry };
+  const filters = entry.filters.map((filter) => {
+    const key = specGetKey(endpoint, filter.name);
+    if (filter.name === 'referenceName') return filter;
+    const get =
+      key ??
+      (filter.type.endsWith('[]') || ['familyCode', 'start', 'end'].includes(filter.name)
+        ? undefined
+        : filter.name);
+    const post =
+      filter.name === 'familyCode'
+        ? 'familyCodes'
+        : filter.name === 'commonCropName'
+          ? 'commonCropNames'
+          : filter.name;
+    const note = filter.name === 'observationLevels' ? ' (levelName objects)' : '';
+    const route = get ? `GET ${get}, POST search ${post}${note}.` : `POST search only (${post}).`;
+    return { ...filter, description: `${filter.description} ${route}` };
+  });
+  return { endpoint, ...entry, filters };
 }
 
 export function listFilterEndpoints(): string[] {

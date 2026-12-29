@@ -139,6 +139,83 @@ describe('brapi_export_genotype_matrix tool', () => {
     return { result, structured: result.structuredContent as Record<string, unknown>, text };
   }
 
+  it.each(['sync', 'async'])('keeps variant-set scope on %s search-only metadata', async (mode) => {
+    const ctx = await connect(fetcher, ['search/calls', 'search/variants']);
+    const bodies: unknown[] = [];
+    const pages: number[] = [];
+    fetcher.mockImplementation(async (url, _ms, _ctx, init) => {
+      if (pathnameOf(url).endsWith('/search/calls'))
+        return jsonResponse(envelope({ data: [call({ variantDbId: 'v2' })] }));
+      let page = Number(new URL(url).searchParams.get('page'));
+      if (pathnameOf(url).endsWith('/search/variants')) {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        if (mode === 'async') return jsonResponse(envelope({ searchResultsDbId: 'job' }), 202);
+        page = body.page;
+      } else if (!pathnameOf(url).endsWith('/search/variants/job'))
+        throw new Error('unexpected route');
+      pages.push(page);
+      return jsonResponse(
+        envelope(
+          { data: [{ variantDbId: `v${page}`, referenceName: 'chr5', start: 42 }] },
+          { pageSize: 1, currentPage: page, totalCount: 4 },
+        ),
+      );
+    });
+    const { structured, text } = await run(ctx, 'plink');
+    expect(pages).toEqual([0, 1, 2]);
+    expect(bodies).toEqual(
+      (mode === 'async' ? [0] : [0, 1, 2]).map((page) => ({
+        variantSetDbIds: ['vset-1'],
+        page,
+        pageSize: 1000,
+      })),
+    );
+    expect(structured.map).toContain('chr5\tv2\t0\t43');
+    expect(text).toContain('chr5');
+  });
+
+  it.each(['count', 'pages', 'unknown', 'repeat'])(
+    'resolves later variant metadata under %s bounds',
+    async (mode) => {
+      const ctx = await connect(fetcher);
+      const pages: number[] = [];
+      fetcher.mockImplementation(async (url) => {
+        if (pathnameOf(url).endsWith('/search/calls'))
+          return jsonResponse(envelope({ data: [call({ variantDbId: 'v4' })] }));
+        const params = new URL(url).searchParams;
+        expect(params.get('variantSetDbId')).toBe('vset-1');
+        const page = Number(params.get('page'));
+        pages.push(page);
+        const data = [0, 1].map((i) => ({
+          variantDbId: `v${(mode === 'repeat' ? 0 : page) * 2 + i}`,
+          referenceName: 'chr5',
+          start: 42,
+          referenceBases: 'T',
+          alternateBases: ['G'],
+        }));
+        return jsonResponse(
+          envelope(
+            { data },
+            {
+              currentPage: page,
+              pageSize: 2,
+              ...(mode === 'count' && { totalCount: 8 }),
+              ...(mode === 'pages' && { totalPages: 4 }),
+            },
+          ),
+        );
+      });
+      const { structured, text } = await run(ctx, 'vcf-lite');
+      expect(pages).toEqual(mode === 'repeat' ? [0, 1] : [0, 1, 2]);
+      if (mode === 'repeat') expect(text).toContain('repeated');
+      else {
+        expect(structured.vcf).toContain('chr5\t43');
+        expect(text).toContain('chr5');
+      }
+    },
+  );
+
   it.each(['vcf-lite', 'plink'] as const)(
     'keeps scalar dosages in the matrix and emits missing in %s',
     async (format) => {
@@ -2128,6 +2205,29 @@ describe('brapi_export_genotype_matrix variantDbIds (#129)', () => {
       expect(pointer).not.toContain('ended at');
       expect(text).toContain('export the variants in batches with variantDbIds');
     }
+  });
+
+  it('reports a known upstream count separately from a capped matrix', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockImplementation(
+      genotypingUpstream({
+        callsPage: () =>
+          jsonResponse(
+            envelope(
+              { data: [call(), call({ variantDbId: 'v2' })] },
+              { totalCount: 6, pageSize: 2 },
+            ),
+          ),
+      }),
+    );
+    const { structured, text } = await runExport(ctx, { format: 'matrix-json', maxCalls: 1 });
+    expect(structured).toMatchObject({
+      rowCount: 1,
+      columnCount: 1,
+      truncated: true,
+      upstreamTotalCount: 6,
+    });
+    expect(text).toContain('Upstream total calls:** 6');
   });
 
   it('points a deadline-stopped pull to variantDbIds', async () => {

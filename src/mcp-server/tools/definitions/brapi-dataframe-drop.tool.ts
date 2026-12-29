@@ -12,15 +12,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
+import { NonBlankString } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
 
 const InputSchema = z.object({
-  dataframe: z
-    .string()
-    .min(1)
-    .describe(
-      'Dataframe to drop. Use brapi_dataframe_describe to discover names. Returns dropped:false (no error) when the name is unknown.',
-    ),
+  dataframe: NonBlankString.describe(
+    'Dataframe to drop. Use brapi_dataframe_describe to discover names. Returns dropped:false (no error) when the name is unknown.',
+  ),
 });
 
 const OutputSchema = z.object({
@@ -32,7 +30,7 @@ const OutputSchema = z.object({
 
 export const brapiDataframeDrop = tool('brapi_dataframe_drop', {
   description:
-    'Drop a dataframe by name. Idempotent — returns dropped:false rather than failing when the name is unknown. Dataframes also expire via TTL automatically; explicit drop is only needed when the operator wants to free workspace memory immediately.',
+    'Drop a dataframe by name. Idempotent — returns dropped:false rather than failing when the name is unknown. Explicit drop also removes verified, unchanged exports of that dataframe. Automatic expiry leaves files in place.',
   annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
   input: InputSchema,
   output: OutputSchema,

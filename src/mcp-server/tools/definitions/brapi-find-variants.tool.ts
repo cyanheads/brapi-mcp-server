@@ -26,6 +26,7 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
@@ -44,6 +45,7 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
 
@@ -115,7 +117,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Variant set ID → count of variants in that set.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -179,7 +182,7 @@ export const brapiFindVariants = tool('brapi_find_variants', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_variants.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_variants.',
       thrownBy: 'service',
     },
     {
@@ -187,7 +190,7 @@ export const brapiFindVariants = tool('brapi_find_variants', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -213,7 +216,7 @@ export const brapiFindVariants = tool('brapi_find_variants', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_variants.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_variants.',
       thrownBy: 'service',
     },
     {
@@ -221,15 +224,33 @@ export const brapiFindVariants = tool('brapi_find_variants', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_variants.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_variants.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_variants.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_variants.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_variants.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -452,7 +473,7 @@ export const brapiFindVariants = tool('brapi_find_variants', {
       alias: connection.alias,
       results: results as z.infer<typeof VariantRowSchema>[],
       hasMore,
-      distributions,
+      ...summarizeDistributions(distributions),
     };
     if (dataframe) result.dataframe = dataframe;
     return result;
@@ -473,7 +494,8 @@ export const brapiFindVariants = tool('brapi_find_variants', {
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderVariantsRows(result));
@@ -501,11 +523,16 @@ function verifyVariantRegion(
   if (start !== undefined || end !== undefined) {
     const rowStart = variantPosition(row.start);
     const rowEnd = variantPosition(row.end);
-    if (rowStart !== undefined && rowEnd !== undefined && rowStart >= rowEnd) {
+    const point = rowStart !== undefined && rowStart === rowEnd;
+    if (
+      rowStart !== undefined &&
+      rowEnd !== undefined &&
+      (rowStart > rowEnd || (point && !isPointSubstitution(row)))
+    ) {
       return 'unverified';
     }
     if (
-      (start !== undefined && rowEnd !== undefined && rowEnd <= start) ||
+      (start !== undefined && rowEnd !== undefined && (point ? rowEnd < start : rowEnd <= start)) ||
       (end !== undefined && rowStart !== undefined && rowStart >= end)
     ) {
       return 'contradiction';
@@ -518,6 +545,26 @@ function verifyVariantRegion(
     }
   }
   return referenceName !== undefined && !hasReference ? 'unverified' : 'match';
+}
+
+/** Gigwa represents a single-base substitution with equal coordinates. */
+function isPointSubstitution(row: Record<string, unknown>): boolean {
+  const type = asString(row.variantType)?.trim().toUpperCase();
+  if (type) return type === 'SNP' || type === 'SNV';
+  const ref = asString(row.referenceBases)?.toUpperCase();
+  return (
+    ref?.length === 1 &&
+    'ACGT'.includes(ref) &&
+    Array.isArray(row.alternateBases) &&
+    row.alternateBases.length > 0 &&
+    row.alternateBases.every(
+      (base) =>
+        typeof base === 'string' &&
+        base.length === 1 &&
+        'ACGT'.includes(base.toUpperCase()) &&
+        base.toUpperCase() !== ref,
+    )
+  );
 }
 
 function variantPosition(value: unknown): number | undefined {

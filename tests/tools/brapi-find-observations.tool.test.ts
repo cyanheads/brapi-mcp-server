@@ -6,7 +6,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiFindObservations } from '@/mcp-server/tools/definitions/brapi-find-observations.tool.js';
@@ -94,9 +94,12 @@ describe('brapi_find_observations tool', () => {
     expect(result.distributions.observationLevel).toEqual({ plot: 2, plant: 1 });
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('studyDbIds')).toEqual(['s-1']);
-    expect(url.searchParams.getAll('observationVariableDbIds')).toEqual(['var-1']);
-    expect(url.searchParams.getAll('germplasmDbIds')).toEqual(['g-1', 'g-2']);
+    expect(url.searchParams.getAll('studyDbId')).toEqual(['s-1']);
+    expect(url.searchParams.getAll('observationVariableDbId')).toEqual(['var-1']);
+    expect(fetcher.mock.calls.map(([u]) => new URL(u).searchParams.get('germplasmDbId'))).toEqual([
+      'g-1',
+      'g-2',
+    ]);
   });
 
   it('handles sparse upstream rows without inventing values', async () => {
@@ -501,6 +504,321 @@ describe('brapi_find_observations inline budget (#66)', () => {
     expect(text).toContain('**Applied Filters:**\n- **studies:** s-1, s-2');
   });
 
+  it.each(['studies', 'germplasm'])(
+    'preserves partial %s results and names the failed anchor',
+    async (field) => {
+      const ctx = await connect(fetcher, ['observations', 'observationunits'], 'CassavaBase');
+      const key = field === 'studies' ? 'studyDbId' : 'germplasmDbId';
+      fetcher.mockImplementation(async (url) => {
+        const id = new URL(String(url)).searchParams.get(key);
+        if (id === 'bad') throw timeout('unavailable');
+        const data = [{ [key]: id, observations: [obsRow({ [key]: id, observationDbId: id })] }];
+        return jsonResponse(envelope({ data }, { totalCount: 1 }));
+      });
+      const { result, structured, text } = await call(ctx, { [field]: ['a', 'bad', 'b', 'a'] });
+      expect(result.isError).toBeFalsy();
+      expect(structured).toMatchObject({
+        results: [{ observationDbId: 'a' }, { observationDbId: 'b' }],
+        hasMore: true,
+        dataframe: { rowCount: 2, truncated: true },
+        warnings: expect.arrayContaining([expect.stringContaining('bad')]),
+      });
+      expect(text).toContain('bad');
+      expect(text).toContain('brapi_dataframe_query');
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect((await call(ctx, { [field]: ['bad'] })).result.isError).toBe(true);
+    },
+  );
+
+  it('bounds simultaneous embedded requests and names every undispatched study at the page ceiling', async () => {
+    const ctx = await connect(fetcher, ['observationunits'], 'CassavaBase');
+    let active = 0;
+    let peak = 0;
+    fetcher.mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
+    });
+    const studies = Array.from({ length: 55 }, (_, i) => `s-${i}`);
+    const { structured, text } = await call(ctx, { studies });
+    expect(peak).toBe(4);
+    expect(fetcher).toHaveBeenCalledTimes(50);
+    expect(structured).toMatchObject({ hasMore: true, results: [] });
+    for (const id of studies.slice(50)) expect(text).toContain(id);
+  });
+
+  it('rejects invalid dates before contacting the server and validates raw timestamp keys', async () => {
+    const ctx = await connect(fetcher);
+    for (const args of [
+      { timestampFrom: 'not-a-date' },
+      { timestampTo: '2025-02-29' },
+      { timestampFrom: '2023-04-31T14:00Z' },
+      { extraFilters: { observationTimeStampRangeEnd: '2024-10-20T25:00Z' } },
+    ]) {
+      const { result, text } = await call(ctx, { studies: ['s-1'], ...args });
+      expect(result.isError).toBe(true);
+      expect(text).toMatch(/ISO 8601/);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  /** One instant, 2020-03-31T11:00:00Z, in each accepted spelling. */
+  const sameInstant = [
+    '2020-03-31T11:00:00Z',
+    '2020-03-31T11:00:00',
+    '2020-03-31T11:00:00.000Z',
+    '2020-03-31T11:00Z',
+    '2020-03-31T11:00',
+    '2020-03-31T13:00:00+02:00',
+    '2020-03-31T13:00:00+0200',
+    '2020-03-31T13:00:00+02',
+    '2020-03-31T13:00+0200',
+    '2020-03-31T11:00:00+0000',
+    '2020-03-31T06:00:00-0500',
+    '2020-03-31 11:00:00',
+    '2020-03-31 13:00+02',
+    '2020-03-31t11:00:00z',
+    '2020-03-31 11:00z',
+    // SGN appends Z to a stamp that already names its zone.
+    '2020-03-31T06:00:00-0500Z',
+  ];
+
+  it.each(sameInstant)('reads %s alike as a bound and as a row timestamp', async (stamp) => {
+    const ctx = await connect(fetcher, ['observationunits'], 'CassavaBase');
+    const stamps = [stamp, '2020-03-31T10:59:59Z', '2020-03-31T11:00:01Z'];
+    fetcher.mockImplementation(async () =>
+      jsonResponse(
+        envelope(
+          {
+            data: [
+              {
+                studyDbId: 's-1',
+                observations: stamps.map((observationTimeStamp, i) =>
+                  obsRow({ observationDbId: String(i), observationTimeStamp }),
+                ),
+              },
+            ],
+          },
+          { totalCount: 1 },
+        ),
+      ),
+    );
+    const { structured, text } = await call(ctx, {
+      studies: ['s-1'],
+      timestampFrom: stamp,
+      timestampTo: stamp,
+    });
+    expect(structured).toMatchObject({ totalCount: 1, results: [{ observationDbId: '0' }] });
+    expect(text).not.toContain('unusable timestamps');
+  });
+
+  it.each([
+    '2020',
+    '2020-03',
+    '2020-3-31',
+    '20200331',
+    '2020-03-31T24:00:00Z',
+    '2020-02-30 11:00',
+    '2020-03-31T11',
+    '2020-03-31T11:00:00+2',
+    '2020-03-31T11:00:00+25:00',
+    '2020-03-31T11:00:00 UTC',
+  ])('rejects %s and names the accepted forms', async (stamp) => {
+    const ctx = await connect(fetcher);
+    for (const args of [
+      { timestampFrom: stamp },
+      { extraFilters: { observationTimeStampRangeEnd: stamp } },
+    ]) {
+      const { result, text } = await call(ctx, { studies: ['s-1'], ...args });
+      expect(result.isError).toBe(true);
+      expect(text).toContain('2024-02-29T10:30:00Z');
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('includes the whole UTC day and counts only otherwise eligible rows with unverifiable dates', async () => {
+    const ctx = await connect(fetcher, ['observationunits'], 'CassavaBase');
+    const measurements = [
+      '2024-02-29T00:00:00Z',
+      '2024-03-01T01:30:00+02:00',
+      '2024-03-01T00:00:00Z',
+      null,
+      '2024-02-30',
+      null,
+    ];
+    fetcher.mockImplementation(async () =>
+      jsonResponse(
+        envelope(
+          {
+            data: [
+              {
+                studyDbId: 's-1',
+                observations: measurements.map((observationTimeStamp, i) =>
+                  obsRow({
+                    observationDbId: String(i),
+                    observationTimeStamp,
+                    observationVariableDbId: i === 5 ? 'other' : 'v',
+                  }),
+                ),
+              },
+            ],
+          },
+          { totalCount: 1 },
+        ),
+      ),
+    );
+    const input = { studies: ['s-1'], variables: ['v'] };
+    const { structured, text } = await call(ctx, {
+      ...input,
+      timestampFrom: '2024-02-29',
+      timestampTo: '2024-02-29',
+    });
+    expect(structured).toMatchObject({
+      results: [{ observationDbId: '0' }, { observationDbId: '1' }],
+      warnings: expect.arrayContaining([expect.stringMatching(/2 observation.*timestamp/)]),
+    });
+    expect(text).toContain('2 observation');
+    const empty = await call(ctx, { ...input, timestampTo: '2023-01-01' });
+    expect(empty.structured.notice).toMatch(/dates.*seasons/i);
+    expect(empty.text).not.toContain('No observations matched');
+    const control = await call(ctx, input);
+    expect(control.structured.results).toHaveLength(5);
+    expect(control.text).not.toContain('unusable timestamp');
+  });
+
+  /** SGN compares calendar days, reads the bounds only as a pair, and fails on a date-time. */
+  it.each([
+    [
+      'both bounds',
+      { timestampFrom: '2024-02-29', timestampTo: '2024-02-29' },
+      ['2024-02-28', '2024-03-01'],
+      ['start', 'offset'],
+    ],
+    [
+      'a lower bound alone',
+      { timestampFrom: '2024-02-29T12:00:00Z' },
+      ['2024-02-28', '9999-12-31'],
+      ['offset', 'after'],
+    ],
+    [
+      'an upper bound alone',
+      { timestampTo: '2024-02-29T12:00:00Z' },
+      ['0001-01-01', '2024-03-01'],
+      ['before', 'start'],
+    ],
+    [
+      'bounds at the ends of the calendar',
+      { timestampFrom: '0001-01-01', timestampTo: '9999-12-31' },
+      ['0001-01-01', '9999-12-31'],
+      ['before', 'start', 'offset', 'after'],
+    ],
+  ])(
+    'sends SGN whole days for %s and checks the exact times itself',
+    async (_l, args, sent, ids) => {
+      const ctx = await connect(fetcher, ['observations'], 'CassavaBase');
+      const stamps = {
+        before: '2024-02-28T23:59:59Z',
+        start: '2024-02-29T00:00:00Z',
+        offset: '2024-03-01T01:30:00+0200Z',
+        after: '2024-03-01T00:00:00Z',
+        none: null,
+      };
+      fetcher.mockImplementation(async () =>
+        jsonResponse(
+          envelope(
+            {
+              data: Object.entries(stamps).map(([observationDbId, observationTimeStamp]) =>
+                obsRow({ observationDbId, observationTimeStamp }),
+              ),
+            },
+            { totalCount: 5 },
+          ),
+        ),
+      );
+      const { structured, text } = await call(ctx, { trials: ['t-1'], ...args });
+      const params = new URL(fetcher.mock.calls[0]![0]).searchParams;
+      expect([
+        params.get('observationTimeStampRangeStart'),
+        params.get('observationTimeStampRangeEnd'),
+      ]).toEqual(sent);
+      expect(
+        (structured.results as { observationDbId: string }[]).map((r) => r.observationDbId),
+      ).toEqual(ids);
+      expect(structured).toMatchObject({
+        totalCount: ids.length,
+        appliedFilters: {
+          upstreamRequests: [
+            {
+              trialDbId: 't-1',
+              observationTimeStampRangeStart: sent[0],
+              observationTimeStampRangeEnd: sent[1],
+            },
+          ],
+        },
+      });
+      const { clientSide } = structured.appliedFilters as { clientSide: Record<string, string> };
+      expect(Object.keys(clientSide)).toHaveLength(Object.keys(args).length);
+      for (const value of Object.values(clientSide))
+        expect(value).toMatch(/T\d\d:\d\d:\d\d\.\d{3}Z$/);
+      expect(text).toContain('Excluded 1 observation(s) with missing or unusable timestamps');
+      for (const id of ids) expect(text).toContain(`id=\`${id}\``);
+    },
+  );
+
+  it('checks SGN germplasm and times together on every page scanned', async () => {
+    const ctx = await connect(fetcher, ['observations'], 'CassavaBase');
+    const rows = Array.from({ length: 6 }, (_, i) =>
+      obsRow({
+        observationDbId: String(i),
+        germplasmDbId: i < 4 ? 'g-1' : 'other',
+        observationTimeStamp: `2024-02-29T${i % 2 ? '08' : '20'}:00:00Z`,
+      }),
+    );
+    fetcher.mockImplementation(async (url: string) => {
+      const params = new URL(url).searchParams;
+      const size = Number(params.get('pageSize'));
+      const page = Number(params.get('page') ?? 0);
+      return jsonResponse(
+        envelope({ data: rows.slice(page * size, (page + 1) * size) }, { totalCount: rows.length }),
+      );
+    });
+    const { structured, text } = await call(ctx, {
+      trials: ['t-1'],
+      germplasm: ['g-1'],
+      timestampTo: '2024-02-29T12:00:00Z',
+      loadLimit: 2,
+    });
+    expect(structured).toMatchObject({
+      totalCount: 2,
+      results: [{ observationDbId: '1' }, { observationDbId: '3' }],
+    });
+    expect(text).toContain('Germplasm and times checked client-side: 2 matched among 6 of 6');
+  });
+
+  it('sends the embedded units request whole days and every other dialect the exact instants', async () => {
+    const range = { timestampFrom: '2024-02-29', timestampTo: '2024-02-29' };
+    const sentBounds = () => {
+      const params = new URL(fetcher.mock.calls[0]![0]).searchParams;
+      return [
+        params.get('observationTimeStampRangeStart'),
+        params.get('observationTimeStampRangeEnd'),
+      ];
+    };
+    const sgn = await connect(fetcher, ['observationunits'], 'CassavaBase');
+    fetcher.mockImplementation(async () => jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
+    await call(sgn, { studies: ['s-1'], ...range });
+    expect(sentBounds()).toEqual(['2024-02-28', '2024-03-01']);
+
+    const spec = await connect(fetcher);
+    fetcher.mockImplementation(async () => jsonResponse(envelope({ data: [] }, { totalCount: 0 })));
+    const { structured } = await call(spec, { studies: ['s-1'], ...range });
+    expect(sentBounds()).toEqual(['2024-02-29T00:00:00.000Z', '2024-02-29T23:59:59.999Z']);
+    expect(structured.appliedFilters).toMatchObject({
+      observationTimeStampRangeStart: '2024-02-29T00:00:00.000Z',
+    });
+  });
+
   it('walks one scoped SGN unit list per germplasm, retaining matching distinct observations', async () => {
     const ctx = await connect(fetcher, ['observations', 'observationunits'], 'CassavaBase');
     const requested: string[][] = [];
@@ -540,8 +858,8 @@ describe('brapi_find_observations inline budget (#66)', () => {
     expect(result.isError).toBeFalsy();
     expect(requested).toEqual([
       ['/brapi/v2/observationunits', 'g-1', '0'],
-      ['/brapi/v2/observationunits', 'g-1', '1'],
       ['/brapi/v2/observationunits', 'g-2', '0'],
+      ['/brapi/v2/observationunits', 'g-1', '1'],
     ]);
     expect(structured).toMatchObject({
       totalCount: 3,

@@ -2,7 +2,8 @@
  * @fileoverview `resolveCountryName` — map a free-form English country name,
  * alias, or ISO alphabetic code to its ISO 3166-1 entry. Case-, diacritic-,
  * and punctuation-insensitive. Backs the `countryNames` input on
- * `brapi_find_locations`.
+ * `brapi_find_locations`. `resolveCountryCode` reads a stored country code,
+ * which can also be the ISO numeric form.
  *
  * @module services/iso-country/resolve-country
  */
@@ -55,4 +56,16 @@ export function resolveCountryName(name: string): IsoCountry | undefined {
   if (!norm) return;
   index ??= buildIndex();
   return index.get(norm);
+}
+
+/**
+ * Resolve a stored country code: ISO 3166-1 alpha-2, alpha-3, or three-digit
+ * numeric. A shorter number is left unresolved, since it can equally be an
+ * E.164 calling code.
+ */
+export function resolveCountryCode(code: string): IsoCountry | undefined {
+  const trimmed = code.trim();
+  return /^\d+$/.test(trimmed)
+    ? ISO_3166_1_COUNTRIES.find((country) => country.numeric === trimmed)
+    : resolveCountryName(trimmed);
 }

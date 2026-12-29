@@ -6,12 +6,14 @@
  * @module tests/tools/brapi-submit-observations.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { brapiSubmitObservations } from '@/mcp-server/tools/definitions/brapi-submit-observations.tool.js';
 import {
+  BASE_URL,
   connectTestServer,
   envelope,
   initTestServices,
@@ -19,10 +21,13 @@ import {
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  runWireContract,
   stalledResponse,
 } from './_tool-test-helpers.js';
 
 interface ConnectOptions {
+  /** Further aliases to register on the same base URL. */
+  aliases?: string[];
   ctxOptions?: Parameters<typeof createMockContext>[0];
   methods?: ('GET' | 'POST' | 'PUT')[];
   /** `serverInfo.serverName`, which selects the dialect. Defaults to the `spec` passthrough. */
@@ -57,6 +62,8 @@ async function connect(fetcher: MockFetcher, options: ConnectOptions = {}) {
     ...(options.ctxOptions ?? {}),
   });
   await connectTestServer(ctx);
+  for (const alias of options.aliases ?? [])
+    await connectTestServer(ctx, { alias, baseUrl: BASE_URL });
   fetcher.mockReset();
   return ctx;
 }
@@ -174,6 +181,176 @@ describe('brapi_submit_observations tool', () => {
 
   afterEach(() => {
     resetTestServices();
+  });
+
+  it('binds every wire row to the validated study without modifying consent rows', async () => {
+    const ctx = await connect(fetcher);
+    setupReadCalls(fetcher);
+    const input = applyInput();
+    input.force = true;
+    const before = structuredClone(input.observations);
+    await brapiSubmitObservations.handler(input, ctx);
+    const bodies = fetcher.mock.calls
+      .filter(([, , , init]) => init.method !== 'GET')
+      .map(([, , , init]) => JSON.parse(String(init.body)));
+    expect(input.observations).toEqual(before);
+    expect(bodies).toEqual([
+      [{ ...before[0], studyDbId: 'study-1' }],
+      { 'obs-existing': { ...before[1], studyDbId: 'study-1' } },
+    ]);
+  });
+
+  it.each([200, 401, 403])(
+    'refuses writes without exact study evidence (HTTP %i)',
+    async (status) => {
+      const ctx = await connect(fetcher);
+      fetcher.mockImplementation(async (url) => {
+        if (status !== 200)
+          throw new McpError(JsonRpcErrorCode.ServiceUnavailable, 'denied', { status });
+        return jsonResponse(
+          envelope(
+            pathnameOf(url).endsWith('/studies')
+              ? { data: [{ studyDbId: 'other' }] }
+              : { studyDbId: 'other' },
+          ),
+        );
+      });
+      await expect(
+        brapiSubmitObservations.handler({ ...applyInput(), force: true }, ctx),
+      ).rejects.toMatchObject({
+        data: {
+          reason:
+            status === 200
+              ? 'study_unverified'
+              : status === 401
+                ? 'upstream_unauthorized'
+                : 'upstream_forbidden',
+        },
+      });
+      expect(writeMethods(fetcher)).toEqual([]);
+    },
+  );
+
+  async function writeResult(post: number, put: number, empty = false, single?: 'POST' | 'PUT') {
+    const ctx = await connect(fetcher);
+    setupReadCalls(fetcher);
+    const serve = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, t, c, init) => {
+      if (init.method === 'GET') return serve(url, t, c, init);
+      const status = init.method === 'POST' ? post : put;
+      if (status !== 200)
+        throw new McpError(JsonRpcErrorCode.ServiceUnavailable, 'HTTP failure', {
+          status,
+          body: JSON.stringify({
+            metadata: { status: [{ message: 'Bad *filter*' }] },
+            other: 'private',
+          }),
+        });
+      return empty ? jsonResponse(envelope({ data: [] })) : serve(url, t, c, init);
+    });
+    const input = applyInput();
+    input.force = true;
+    if (single) input.observations = [input.observations[single === 'POST' ? 0 : 1]!];
+    else input.observations.push(input.observations[0]!);
+    const definition = {
+      ...brapiSubmitObservations,
+      handler: (args, contractCtx) =>
+        brapiSubmitObservations.handler(args, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiSubmitObservations;
+    return runWireContract(definition, input);
+  }
+
+  it.each([
+    [200, 400, 'PUT', 'upstream_bad_request', 'new-1'],
+    [403, 200, 'POST', 'upstream_forbidden', 'obs-existing'],
+    [503, 200, 'POST', 'create_outcome_unknown', 'obs-existing'],
+  ] as const)(
+    'preserves partial outcomes on POST %i / PUT %i',
+    async (post, put, method, reason, echo) => {
+      const r = await writeResult(post, put);
+      expect(r.isError).toBeFalsy();
+      expect(r.structuredContent).toMatchObject({
+        result: {
+          failure: {
+            method,
+            rowIndexes: post === 200 ? [1] : [0, 2],
+            reason,
+            status: post === 200 ? put : post,
+            upstreamMessage: 'Bad *filter*',
+            recovery: expect.any(String),
+          },
+          [post === 200 ? 'posted' : 'updated']: expect.arrayContaining([
+            expect.objectContaining({ observationDbId: echo }),
+          ]),
+        },
+      });
+      const text = r.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+      expect(text).toMatch(/^# Partial/);
+      expect(text).toContain(reason);
+      expect(text).toContain(post === 200 ? '[1]' : '[0, 2]');
+      expect(text).toContain(echo);
+      expect(text).toContain('Bad \\*filter\\*');
+      if (post === 503) {
+        expect(text).toContain('may have been stored');
+        expect(text).toContain('Check the study');
+      }
+      expect(JSON.stringify(r)).not.toContain('private');
+    },
+  );
+
+  it('keeps a successful empty echo distinct from failed writes', async () => {
+    const r = await writeResult(200, 403, true);
+    expect(r.isError).toBeFalsy();
+    expect(r.structuredContent).toMatchObject({
+      result: { posted: [], updated: [], failure: { method: 'PUT' } },
+    });
+    expect(JSON.stringify(r.content)).toContain('POST succeeded');
+  });
+
+  it('honors cancellation even when the other method succeeds', async () => {
+    const controller = new AbortController();
+    const ctx = await connect(fetcher, { ctxOptions: { signal: controller.signal } });
+    setupReadCalls(fetcher);
+    const serve = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, t, c, init) => {
+      if (init.method === 'PUT') {
+        controller.abort();
+        throw new McpError(JsonRpcErrorCode.RequestCancelled, 'Cancelled');
+      }
+      return serve(url, t, c, init);
+    });
+    await expect(
+      brapiSubmitObservations.handler({ ...applyInput(), force: true }, ctx),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+
+  it('reports both failures in method order and keeps an ambiguous create non-retryable', async () => {
+    const r = await writeResult(503, 403);
+    expect(r.isError).toBe(true);
+    expect(r.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'create_outcome_unknown',
+          retryable: false,
+          failures: [
+            { method: 'POST', rowIndexes: [0, 2] },
+            { method: 'PUT', rowIndexes: [1], reason: 'upstream_forbidden' },
+          ],
+        },
+      },
+    });
+    for (const field of ['Check the study', 'upstream_forbidden', 'POST', 'PUT'])
+      expect(JSON.stringify(r.content)).toContain(field);
+    expect(JSON.stringify(r)).not.toContain('private');
+  });
+
+  it.each(['POST', 'PUT'] as const)('preserves a single %s failure', async (method) => {
+    const r = await writeResult(403, 403, false, method);
+    expect(r.isError).toBe(true);
+    expect(r.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_forbidden', upstreamMessage: 'Bad *filter*' } },
+    });
+    expect(writeMethods(fetcher)).toEqual([method]);
   });
 
   it('preview returns valid/invalid counts and POST/PUT routing without writing', async () => {
@@ -352,7 +529,7 @@ describe('brapi_submit_observations tool', () => {
    * plus the consent record round one stored under it.
    */
   async function askForConsent(input: ReturnType<typeof applyInput>) {
-    const first = await connect(fetcher);
+    const first = await connect(fetcher, { aliases: ['ops'] });
     setupReadCalls(fetcher);
     const asked = await expectInputRequired(() => brapiSubmitObservations.handler(input, first));
     expect(writeMethods(fetcher)).toEqual([]);
@@ -374,6 +551,7 @@ describe('brapi_submit_observations tool', () => {
     readOptions: Parameters<typeof setupReadCalls>[1] = {},
   ) {
     const ctx = await connect(fetcher, {
+      aliases: ['ops'],
       ctxOptions: {
         tenantId: 't1',
         inputResponses,
@@ -472,6 +650,23 @@ describe('brapi_submit_observations tool', () => {
       await expectInputRequired(() => brapiSubmitObservations.handler(applyInput(), ctx));
       expect(writeMethods(fetcher)).toEqual([]);
     });
+
+    it.each([
+      ['default', 'ops', []],
+      ['ops', 'default', []],
+      ['ops', 'ops', ['POST', 'PUT']],
+    ])(
+      'holds an answer given under %s to that alias when %s redeems it',
+      async (asked, by, writes) => {
+        const { requestState, record } = await askForConsent({ ...applyInput(), alias: asked });
+        const ctx = await answeringContext(requestState, record);
+        const redeem = () => brapiSubmitObservations.handler({ ...applyInput(), alias: by }, ctx);
+
+        if (writes.length === 0) await expectInputRequired(redeem);
+        else expect((await redeem()).alias).toBe(by);
+        expect(writeMethods(fetcher).sort()).toEqual(writes);
+      },
+    );
 
     it('spends the record: replaying the same requestState asks again', async () => {
       const { requestState, record } = await askForConsent(applyInput());
@@ -661,7 +856,7 @@ describe('brapi_submit_observations study variable review (#122)', () => {
   });
 
   it.each([
-    ['spec', 'Test', 'studyDbIds'],
+    ['spec', 'Test', 'studyDbId'],
     ['cassavabase', 'Cassavabase', 'studyDbId'],
     ['breedbase', 'Breedbase', 'studyDbId'],
     ['bms', 'BMS', 'studyDbId'],
@@ -745,6 +940,471 @@ describe('brapi_submit_observations study variable review (#122)', () => {
     expect(paths.filter((path) => path.endsWith('/variables'))).toEqual([]);
     expect(paths.filter((path) => path.endsWith('/observationunits'))).toHaveLength(2);
     expect(writeMethods(fetcher)).toEqual([]);
+  });
+});
+
+describe('what brapi_submit_observations reports about each row', () => {
+  let fetcher: MockFetcher;
+
+  beforeEach(() => {
+    fetcher = initTestServices();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetTestServices();
+  });
+
+  const row = (extra: Record<string, unknown> = {}) => ({
+    observationUnitDbId: 'ou-1',
+    observationVariableDbId: 'var-1',
+    value: '1',
+    ...extra,
+  });
+  const NEW = [row(), row({ value: '2' })];
+  const UPDATE = row({ observationDbId: 'obs-existing', value: '3' });
+
+  type Answer = (body: unknown) => Response | Promise<Response>;
+
+  /** One call over the wire. `answers` replaces what the server says to each write. */
+  async function submit(
+    observations: Record<string, unknown>[],
+    answers: { POST?: Answer; PUT?: Answer } = {},
+    args: Record<string, unknown> = { mode: 'apply', force: true },
+    onRead: (path: string) => void = () => undefined,
+  ) {
+    const ctx = await connect(fetcher);
+    setupReadCalls(fetcher);
+    const serve = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, t, c, init) => {
+      if (init.method === 'GET') onRead(pathnameOf(url));
+      const answer = answers[init.method as 'POST' | 'PUT'];
+      return answer ? answer(JSON.parse(String(init.body))) : serve(url, t, c, init);
+    });
+    const definition = {
+      ...brapiSubmitObservations,
+      handler: (input, contractCtx) =>
+        brapiSubmitObservations.handler(input, { ...contractCtx, state: ctx.state }),
+    } satisfies typeof brapiSubmitObservations;
+    const result = await runWireContract(definition, {
+      studyDbId: 'study-1',
+      observations,
+      ...args,
+    });
+    const content = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    // An error's text escapes Markdown punctuation. A success renders the tool's own Markdown.
+    const text = result.isError ? content.replace(/\\(?=[^\w\s])/g, '') : content;
+    return { result, text };
+  }
+
+  /** The bodies of every write, in the order they went out. */
+  const sentBodies = () =>
+    fetcher.mock.calls
+      .filter(([, , , init]) => init.method !== 'GET')
+      .map(([, , , init]) => [init.method, JSON.parse(String(init.body))]);
+
+  const answer = (result: unknown, status: unknown[] = []) =>
+    jsonResponse({ metadata: { status }, result });
+  const failWith = (status: number, message: string) => () => {
+    throw new McpError(JsonRpcErrorCode.ServiceUnavailable, 'HTTP failure', {
+      status,
+      body: JSON.stringify({ metadata: { status: [{ message }] } }),
+    });
+  };
+  /** What the fetch layer raises when no connection was made. */
+  const refuse = () => {
+    throw new McpError(
+      JsonRpcErrorCode.ServiceUnavailable,
+      'Network error',
+      { sent: false },
+      { cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) },
+    );
+  };
+
+  describe('when fewer rows come back than were sent', () => {
+    const echoed = [{ observationDbId: 'new-1' }];
+    it.each([
+      ['no created row', NEW, 'POST', 2, 0, { data: [] }],
+      ['one of two created rows', NEW, 'POST', 2, 1, { data: echoed }],
+      ['no updated row', [UPDATE], 'PUT', 1, 0, { data: [] }],
+      ['a null result for an update', [UPDATE], 'PUT', 1, 0, null],
+      ['a receipt for an update', [UPDATE], 'PUT', 1, 0, { searchResultsDbId: 'x' }],
+    ] as const)(
+      'says so on both surfaces for %s',
+      async (_label, rows, method, sent, returned, body) => {
+        const { result, text } = await submit([...rows], { [method]: () => answer(body) });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          result: {
+            [method === 'POST' ? 'posted' : 'updated']: expect.toSatisfy(
+              (rows: unknown[]) => rows.length === returned,
+            ),
+            succeeded: [
+              {
+                method,
+                sent,
+                returned,
+                note: expect.stringMatching(
+                  /answered with success but returned \d of the \d sent rows?\..*Check the study before resubmitting/,
+                ),
+              },
+            ],
+          },
+        });
+        expect(text).toContain(`${sent} sent, ${returned} returned by the server`);
+        expect(text).toContain('Check the study before resubmitting');
+        expect(text).not.toMatch(
+          new RegExp(`- ${method === 'POST' ? 'posted' : 'updated'}: \\d+$`, 'm'),
+        );
+      },
+    );
+
+    it('stays silent when every row came back', async () => {
+      const { result, text } = await submit([...NEW, UPDATE]);
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          succeeded: [
+            { method: 'POST', sent: 2, returned: 2 },
+            { method: 'PUT', sent: 1, returned: 1 },
+          ],
+        },
+      });
+      expect(JSON.stringify(result.structuredContent)).not.toContain('"note"');
+      expect(text).toContain('- posted: 2');
+      expect(text).toContain('- updated: 1');
+      expect(text).not.toContain('Check the study');
+    });
+
+    it('reads a numeric ID or value, and one record that is not in a list', async () => {
+      const { result, text } = await submit([...NEW.slice(1), UPDATE], {
+        POST: () => answer([{ observationDbId: 12, value: 2 }]),
+        PUT: () => answer({ observationDbId: 'obs-existing', value: 3 }),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          posted: [{ observationDbId: '12', value: '2' }],
+          updated: [{ observationDbId: 'obs-existing', value: '3' }],
+        },
+      });
+      expect(text).toContain('id=`12`');
+      expect(text).not.toContain('Check the study');
+    });
+  });
+
+  describe('when a success answer reports an error', () => {
+    const rejected = { message: 'Row 0 *rejected*: unit locked', messageType: 'ERROR' };
+    it('shows the message beside the counts', async () => {
+      const { result, text } = await submit(NEW, {
+        POST: () => answer({ data: [] }, [{ message: 'Read ok', messageType: 'INFO' }, rejected]),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          succeeded: [
+            {
+              method: 'POST',
+              returned: 0,
+              note: expect.stringContaining('reported an error'),
+              upstreamMessage: 'Row 0 *rejected*: unit locked',
+            },
+          ],
+        },
+      });
+      expect(text).toContain('Row 0 \\*rejected\\*: unit locked');
+      expect(text).toContain('Check the study before resubmitting');
+      expect(JSON.stringify(result)).not.toContain('Read ok');
+    });
+
+    it('shows it even when every row came back', async () => {
+      const { result, text } = await submit([UPDATE], {
+        PUT: () => answer({ data: [{ observationDbId: 'obs-existing' }] }, [rejected]),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: { succeeded: [{ note: expect.stringContaining('also reported an error') }] },
+      });
+      expect(text).toContain('Row 0 \\*rejected\\*');
+    });
+
+    it('still says an error was reported when its text cannot be shown', async () => {
+      const { result, text } = await submit([UPDATE], {
+        PUT: () => answer({ data: [] }, [{ messageType: 'ERROR' }, null, 'odd']),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: { succeeded: [{ note: expect.stringContaining('reported an error') }] },
+      });
+      expect(text).toContain('reported an error');
+      expect(JSON.stringify(result.structuredContent)).not.toContain('upstreamMessage');
+    });
+  });
+
+  describe('when a method fails', () => {
+    it('joins both refusals as full sentences', async () => {
+      const { text } = await submit([...NEW, UPDATE], {
+        POST: failWith(400, 'Unit u1 does not exist'),
+        PUT: failWith(400, 'Value out of range.\nUnit is locked'),
+      });
+      expect(text).toContain(
+        'POST rows [0, 1] failed (code -32007, upstream_bad_request, HTTP 400). Unit u1 does not exist. Check the server requirements',
+      );
+      expect(text).toContain(
+        'PUT rows [2] failed (code -32007, upstream_bad_request, HTTP 400). Value out of range. Unit is locked. Check the server requirements',
+      );
+    });
+
+    it('says neither method was sent when the call deadline had passed', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const { result, text } = await submit([...NEW, UPDATE], {}, undefined, (path) => {
+        if (path.endsWith('/variables')) vi.setSystemTime(Date.now() + 60_000);
+      });
+      expect(sentBodies()).toEqual([]);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'call_deadline_exceeded',
+            failures: [
+              { method: 'POST', outcome: 'not_sent' },
+              { method: 'PUT', outcome: 'not_sent' },
+            ],
+          },
+        },
+      });
+      expect(text).toContain(
+        'POST rows [0, 1] were not sent (code -32004, call_deadline_exceeded).',
+      );
+      expect(text).toContain('PUT rows [2] were not sent (code -32004, call_deadline_exceeded).');
+    });
+
+    it('keeps an unsent create apart from a stored update', async () => {
+      const { result, text } = await submit([...NEW, UPDATE], { POST: refuse });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          failure: {
+            method: 'POST',
+            outcome: 'not_sent',
+            networkCode: 'ECONNREFUSED',
+            reason: 'write_not_sent',
+            rowIndexes: [0, 1],
+          },
+          succeeded: [{ method: 'PUT', sent: 1, returned: 1 }],
+        },
+      });
+      expect(text).toMatch(/^# Partial apply · PUT succeeded · POST not sent/);
+      expect(text).toContain('ECONNREFUSED');
+      expect(text).toContain('- posted: none');
+      expect(text).not.toContain('may have been stored');
+    });
+
+    it('says an unconfirmed update is safe to send again', async () => {
+      const { result, text } = await submit([...NEW, UPDATE], {
+        PUT: failWith(303, 'See the list'),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          failure: {
+            method: 'PUT',
+            outcome: 'unconfirmed',
+            reason: 'update_outcome_unknown',
+            recovery: expect.stringContaining('Sending the same updates again is safe'),
+          },
+        },
+      });
+      expect(text).toMatch(/^# Partial apply · POST succeeded · PUT not confirmed/);
+      expect(text).toContain('Sending the same updates again is safe');
+      expect(text).toContain('- updated: none');
+      expect(writeMethods(fetcher).sort()).toEqual(['POST', 'PUT']);
+    });
+
+    it('does not discourage a second try when neither method was sent', async () => {
+      const { result, text } = await submit([...NEW, UPDATE], { POST: refuse, PUT: refuse });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'write_not_sent',
+            failures: [{ outcome: 'not_sent' }, { outcome: 'not_sent' }],
+          },
+        },
+      });
+      expect(text).toContain('POST rows [0, 1] were not sent');
+      expect(text).toContain('PUT rows [2] were not sent');
+      expect(text).not.toContain('not retryable');
+      expect(text).not.toContain('may have been stored');
+    });
+
+    it('names the refused connection when the only method was not sent', async () => {
+      const { result, text } = await submit(NEW, { POST: refuse });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { outcome: 'not_sent', reason: 'write_not_sent' } },
+      });
+      expect(text).toContain('was not sent');
+      expect(text).toContain('ECONNREFUSED');
+      expect(text).toContain('None of the rows were stored');
+    });
+  });
+
+  describe('when two rows update one observation', () => {
+    const rows = [
+      row({ observationDbId: 'obs-existing', value: '1' }),
+      ...NEW.slice(0, 1),
+      row({ observationDbId: 'obs-existing', value: '2' }),
+      row({ observationDbId: 'other', value: '9' }),
+      row({ observationDbId: 'obs-existing', value: '3' }),
+    ];
+    const replaced = [0, 2].map((rowIndex) =>
+      expect.objectContaining({
+        rowIndex,
+        warning:
+          'Row 4 updates the same observationDbId, so it replaces this row, which is not sent.',
+      }),
+    );
+
+    it.each([
+      ['preview', { mode: 'preview' }],
+      ['apply', { mode: 'apply', force: true }],
+    ])('warns on the rows that are replaced in %s', async (_label, args) => {
+      const { result, text } = await submit(rows, {}, args);
+      expect(result.structuredContent).toMatchObject({
+        result: { perRowWarnings: expect.arrayContaining(replaced) },
+      });
+      const { perRowWarnings } = (
+        result.structuredContent as { result: { perRowWarnings: { warning: string }[] } }
+      ).result;
+      expect(perRowWarnings.filter((w) => w.warning.includes('replaces this row'))).toHaveLength(2);
+      expect(text).toMatch(/row 0:.*Row 4 updates the same observationDbId/);
+      if (args.mode === 'preview') {
+        expect(result.structuredContent).toMatchObject({
+          result: { routing: { postCount: 1, putCount: 2 } },
+        });
+        expect(sentBodies()).toEqual([]);
+        return;
+      }
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          succeeded: [
+            { method: 'POST', sent: 1 },
+            { method: 'PUT', sent: 2, returned: 2 },
+          ],
+        },
+      });
+      const put = sentBodies().find(([method]) => method === 'PUT')?.[1];
+      expect(put['obs-existing'].value).toBe('3');
+      expect(Object.keys(put)).toEqual(['obs-existing', 'other']);
+    });
+
+    it('names them in the confirmation', async () => {
+      const ctx = await connect(fetcher);
+      setupReadCalls(fetcher);
+      const asked = await expectInputRequired(() =>
+        brapiSubmitObservations.handler(
+          brapiSubmitObservations.input.parse({
+            studyDbId: 'study-1',
+            mode: 'apply',
+            observations: rows,
+          }),
+          ctx,
+        ),
+      );
+      const prompt = JSON.stringify(asked.inputRequests);
+      expect(prompt).toContain('POST 1 new · PUT 2 update');
+      expect(prompt).toContain('row 0 (row 4), row 2 (row 4)');
+    });
+
+    it('says nothing when every update names its own observation', async () => {
+      const { result } = await submit([rows[0]!, rows[3]!], {}, { mode: 'preview' });
+      expect(JSON.stringify(result)).not.toContain('replaces this row');
+    });
+  });
+
+  describe('row keys', () => {
+    /** The rows that reach the server, by method. */
+    async function wire(extra: Record<string, unknown>, observations: unknown = [row(extra)]) {
+      const { result } = await submit(observations as Record<string, unknown>[]);
+      return result.isError ? result.structuredContent : sentBodies();
+    }
+    const stored = (observationDbId: string, extra = {}) => [
+      [
+        'PUT',
+        { [observationDbId]: { ...row({ observationDbId }), ...extra, studyDbId: 'study-1' } },
+      ],
+    ];
+    const created = (extra = {}) => [['POST', [{ ...row(), ...extra, studyDbId: 'study-1' }]]];
+
+    it.each(['observationDbID', 'ObservationDbId', 'observation_db_id', 'OBSERVATIONDBID'])(
+      'reads %s as the ID of the observation to update',
+      async (key) => {
+        expect(await wire({ [key]: 'o1' })).toEqual(stored('o1'));
+      },
+    );
+
+    it('keeps the exact spelling when both are present', async () => {
+      expect(await wire({ observationDbID: 'other', observationDbId: 'o1' })).toEqual(stored('o1'));
+    });
+
+    it('takes one value given under two spellings and refuses two values', async () => {
+      expect(await wire({ observationDbID: 'o1', observation_db_id: 'o1' })).toEqual(stored('o1'));
+      expect(await wire({ observationDbID: 'o1', observation_db_id: 'o2' })).toMatchObject({
+        error: {
+          data: { reason: 'invalid_arguments' },
+          message: expect.stringMatching(/observationDbID.*observation_db_id.*observationDbId/),
+        },
+      });
+      expect(writeMethods(fetcher)).toEqual([]);
+    });
+
+    it.each(['observationDbId', 'observationDbID'])(
+      'refuses an empty %s and takes null as omitted',
+      async (key) => {
+        expect(await wire({ [key]: '' })).toMatchObject({
+          error: { data: { reason: 'invalid_arguments' } },
+        });
+        expect(writeMethods(fetcher)).toEqual([]);
+        expect(await wire({ [key]: null })).toEqual(created());
+      },
+    );
+
+    it('reads the other fields the same way, beside the repairs of the argument parser', async () => {
+      expect(
+        await wire({}, [
+          {
+            observation_unit_db_id: 'ou-1',
+            ObservationVariableDbID: 'var-1',
+            Value: 1,
+            OBSERVATIONTIMESTAMP: '2026-04-01T10:00:00Z',
+            geo_coordinates: {
+              type: 'feature',
+              geometry: { type: 'Point', coordinates: ['1', 2.5] },
+            },
+          },
+        ]),
+      ).toEqual(
+        created({
+          observationTimeStamp: '2026-04-01T10:00:00Z',
+          geoCoordinates: { type: 'Feature', geometry: { type: 'Point', coordinates: [1, 2.5] } },
+        }),
+      );
+    });
+
+    it('drops a key that names no field, as before', async () => {
+      expect(await wire({ note: 'x', 'observation-db-id': 'o1' })).toEqual(created());
+    });
+
+    it('advertises the row as a plain object', () => {
+      const schema = z.toJSONSchema(brapiSubmitObservations.input, { io: 'input' });
+      const items = z
+        .object({ properties: z.record(z.string(), z.unknown()) })
+        .loose()
+        .parse(z.object({ items: z.unknown() }).parse(schema.properties?.observations).items);
+      expect(Object.keys(items).sort()).toEqual(['description', 'properties', 'required', 'type']);
+      expect(Object.keys(items.properties)).toEqual([
+        'observationDbId',
+        'observationUnitDbId',
+        'observationVariableDbId',
+        'value',
+        'collector',
+        'observationTimeStamp',
+        'season',
+        'geoCoordinates',
+      ]);
+    });
   });
 });
 
@@ -843,7 +1503,7 @@ describe('brapi_submit_observations apply studyObservationCount', () => {
   });
 
   it.each([
-    ['Test', 'studyDbIds'],
+    ['Test', 'studyDbId'],
     ['BMS', 'studyDbId'],
   ])(
     'omits the count for %s when the scoped total equals the unfiltered baseline',
@@ -880,7 +1540,7 @@ describe('brapi_submit_observations apply studyObservationCount', () => {
   it('omits the count with a warning when the count probe fails, keeping the write result', async () => {
     const ctx = await connect(fetcher);
     serveApply(async (u, timeoutMs) => {
-      if (u.searchParams.has('studyDbIds'))
+      if (u.searchParams.has('studyDbId'))
         throw timeout(`Fetch timed out after ${timeoutMs}ms`, { errorSource: 'FetchTimeout' });
       return jsonResponse(envelope({ data: [] }, { totalCount: 100 }));
     });
@@ -912,7 +1572,7 @@ describe('brapi_submit_observations apply studyObservationCount', () => {
   ])('keeps the scoped count when only the unfiltered baseline %s', async (_label, failure) => {
     const ctx = await connect(fetcher);
     serveApply(async (u, timeoutMs) => {
-      if (u.searchParams.has('studyDbIds'))
+      if (u.searchParams.has('studyDbId'))
         return jsonResponse(envelope({ data: [] }, { totalCount: 7 }));
       throw failure(timeoutMs);
     });

@@ -15,16 +15,17 @@
  * @module services/canvas-bridge/canvas-bridge
  */
 
-import { unlink } from 'node:fs/promises';
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { lstatSync, unlinkSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import {
   assertNoSystemCatalogs,
   type CanvasInstance,
   type ColumnSchema,
-  type ColumnType,
   type DataCanvas,
   type ExportResult,
   type ExportTarget,
+  inferSchemaFromRows,
   type QueryResult,
   type RegisterTableResult,
   type TableInfo,
@@ -52,15 +53,15 @@ const SESSION_CANVAS_PREFIX = 'brapi/canvas/sess/';
 /** Prefix for per-table provenance entries — keyed by canvas table name. */
 const TABLE_META_PREFIX = 'brapi/canvas/tablemeta/';
 
-/**
- * Prefix for export-path tracking entries — keyed by canvas table name. The
- * value is a list of absolute paths written by `brapi_dataframe_export` for
- * that dataframe, persisted with the same TTL as the dataframe's provenance.
- * Used by `drop()` to remove paired files when an explicit drop happens; if
- * the dataframe expires via TTL the state entry simply disappears and the
- * file is reaped opportunistically by the export tool's mtime sweep.
- */
-const EXPORT_PATHS_PREFIX = 'brapi/canvas/exports/';
+/** Scoped to one canvas lifetime. Legacy path-only entries cannot establish ownership. */
+const ExportReceipt = z.object({ path: z.string(), stamp: z.string() });
+
+/** The provider replaces its target by atomic rename. A later export has its own inode. */
+function fileStamp(path: string): string | undefined {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!info?.isFile() || !info.ino || !info.ctimeNs || !info.mtimeNs) return;
+  return `${info.dev}:${info.ino}:${info.size}:${info.ctimeNs}:${info.mtimeNs}`;
+}
 
 /** Auto-registered dataframe-table prefix. Anything else is user-derived (registerAs). */
 const DATAFRAME_TABLE_PREFIX = 'df_';
@@ -166,23 +167,14 @@ export class CanvasBridge {
     const expiresAtIso = expiresAt.toISOString();
 
     const instance = await this.getInstance(ctx);
-    // Pre-compute an explicit all-nullable schema. The framework's default
-    // path sniffs the first N rows and infers `nullable: false` for any
-    // column that happened to be non-null in the sample — DuckDB then
-    // creates the table with NOT NULL constraints, and the appender rolls
-    // back the entire batch the first time a later row carries a null for
-    // that column. Sniffed schemas can never prove non-nullability from a
-    // sample, so we walk every row, classify types ourselves, and emit
-    // `nullable: true` for every column.
     // Sanitize raw upstream column keys to SQL-safe identifiers before
     // registration — a reserved word (`end` on /variants) or digit-leading key
     // would otherwise be rejected by the framework's assertValidIdentifier gate.
     // `columnLegend` records any rename so callers can map safe → original.
     const { rows: safeRows, legend: columnLegend } = sanitizeRowColumns(input.rows);
+    // Infer over every row so columns first seen beyond the sniff window survive.
     const schema =
-      safeRows.length === 0 && input.emptySchema
-        ? input.emptySchema
-        : deriveAllNullableSchema(safeRows);
+      safeRows.length === 0 ? (input.emptySchema ?? []) : inferSchemaFromRows(safeRows);
     const registered = await instance.registerTable(tableName, safeRows, {
       schema,
       signal: ctx.signal,
@@ -277,72 +269,57 @@ export class CanvasBridge {
     const dropped = await instance.drop(name);
     if (dropped) {
       await ctx.state.delete(tableMetaKey(name));
-      await this.unlinkTrackedExports(ctx, name);
+      await this.unlinkTrackedExports(ctx, exportPathsKey(instance.canvasId, name));
     }
     return dropped;
   }
 
-  /**
-   * Export a canvas table to a path target. The framework resolves the
-   * relative path against `CANVAS_EXPORT_PATH` and rejects absolute /
-   * traversal inputs — the bridge only forwards.
-   *
-   * Tracking the resulting path under the *source* dataframe name (so a
-   * subsequent `drop(sourceName)` can unlink it) is the caller's job. The
-   * bridge can't infer "source name" when the export reads from a transient
-   * derived table (e.g. a projection materialized for one export call) —
-   * auto-tracking under whatever `tableName` was passed would unlink the
-   * file the moment the derived table is dropped. See
-   * `pairExportToSourceDataframe` in `brapi-dataframe-export.tool.ts`.
-   */
+  /** Pair direct and projected exports with the source table, never the temporary projection. */
   async export(
     ctx: Context,
     tableName: string,
     target: ExportTarget,
-    options: { signal?: AbortSignal } = {},
+    sourceName: string,
   ): Promise<ExportResult> {
     const instance = await this.getInstance(ctx);
-    const exportOpts: { signal?: AbortSignal } = {};
-    if (options.signal !== undefined) exportOpts.signal = options.signal;
-    return await instance.export(tableName, target, exportOpts);
-  }
-
-  /**
-   * Track an exported file path under a source dataframe name so that a
-   * later `drop(sourceName)` unlinks it. Persisted in `ctx.state` with the
-   * remaining TTL of the source dataframe; if the dataframe expires via
-   * TTL, the entry disappears and the file is reaped opportunistically by
-   * the export tool's mtime sweep.
-   */
-  async trackExport(ctx: Context, sourceName: string, path: string): Promise<void> {
-    const key = exportPathsKey(sourceName);
+    const result = await instance.export(tableName, target, { signal: ctx.signal });
+    const path = result.path;
+    if (!path) return result;
+    let stamp: string | undefined;
+    try {
+      stamp = fileStamp(path);
+    } catch {
+      ctx.log.debug('Export identity unavailable. Explicit drop will leave the file in place.');
+      return result;
+    }
+    if (!stamp) return result;
+    const key = exportPathsKey(instance.canvasId, sourceName);
     const meta = await ctx.state.get<CanvasTableMeta>(tableMetaKey(sourceName));
     const remainingTtlSeconds = meta
       ? Math.max(1, Math.floor((Date.parse(meta.expiresAt) - Date.now()) / 1000))
       : this.serverConfig.datasetTtlSeconds;
-    const existing = (await ctx.state.get<string[]>(key)) ?? [];
-    if (existing.includes(path)) return;
-    existing.push(path);
-    await ctx.state.set(key, existing, { ttl: remainingTtlSeconds });
+    const existing = await ctx.state.get<unknown>(key);
+    const entries = ExportReceipt.array().safeParse(existing);
+    const receipts = entries.success ? entries.data.filter((entry) => entry.path !== path) : [];
+    receipts.push({ path, stamp });
+    await ctx.state.set(key, receipts, { ttl: remainingTtlSeconds });
+    return result;
   }
 
-  private async unlinkTrackedExports(ctx: Context, tableName: string): Promise<void> {
-    const key = exportPathsKey(tableName);
-    const paths = await ctx.state.get<string[]>(key);
-    if (!paths || paths.length === 0) return;
-    await Promise.allSettled(
-      paths.map(async (path) => {
-        try {
-          await unlink(path);
-        } catch (err) {
-          ctx.log.debug('Paired export unlink failed (likely already removed)', {
-            tableName,
-            path,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }),
-    );
+  private async unlinkTrackedExports(ctx: Context, key: string): Promise<void> {
+    const root = this.serverConfig.exportDir;
+    if (!root) return;
+    const entries = ExportReceipt.array().safeParse(await ctx.state.get<unknown>(key));
+    if (!entries.success) return;
+    for (const { path, stamp } of entries.data) {
+      if (dirname(path) !== resolve(root)) continue;
+      try {
+        // Keep the identity check and unlink in one turn so another call can't interleave.
+        if (fileStamp(path) === stamp) unlinkSync(path);
+      } catch {
+        ctx.log.debug('Could not verify or remove a paired export.');
+      }
+    }
     await ctx.state.delete(key);
   }
 
@@ -405,82 +382,8 @@ function tableMetaKey(tableName: string): string {
   return `${TABLE_META_PREFIX}${tableName}`;
 }
 
-function exportPathsKey(tableName: string): string {
-  return `${EXPORT_PATHS_PREFIX}${tableName}`;
-}
-
-/**
- * Walk every row, union the JS-side types per column, and emit a
- * `ColumnSchema[]` with `nullable: true` on every column. Mirrors the
- * framework's sniffer type classification (string/integer/double/bigint/
- * boolean/object) so the inferred DuckDB types stay identical, but never
- * emits NOT NULL constraints — sample-based sniffing cannot prove the
- * absence of nulls, and a wrong NOT NULL inference rolls back the entire
- * appender batch when the first violating row appears later.
- *
- * Walks the full row set rather than a sample so that columns appearing
- * only in late rows still show up in the schema. We already hold every
- * row in memory at this point (the spillover persisted them), so the
- * extra pass is cheap.
- */
-function deriveAllNullableSchema(rows: ReadonlyArray<Record<string, unknown>>): ColumnSchema[] {
-  const observedByCol = new Map<string, Set<JsTypeTag>>();
-  const columnOrder: string[] = [];
-  for (const row of rows) {
-    for (const key of Object.keys(row)) {
-      let bag = observedByCol.get(key);
-      if (!bag) {
-        bag = new Set();
-        observedByCol.set(key, bag);
-        columnOrder.push(key);
-      }
-      bag.add(classifyValue(row[key]));
-    }
-  }
-  return columnOrder.map((name) => ({
-    name,
-    type: unionToColumnType(observedByCol.get(name) ?? new Set(['null'])),
-    nullable: true,
-  }));
-}
-
-type JsTypeTag = 'null' | 'string' | 'boolean' | 'integer' | 'double' | 'bigint' | 'object';
-
-function classifyValue(value: unknown): JsTypeTag {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string') return 'string';
-  if (typeof value === 'boolean') return 'boolean';
-  if (typeof value === 'bigint') return 'bigint';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'double';
-  return 'object';
-}
-
-function unionToColumnType(observed: Set<JsTypeTag>): ColumnType {
-  const nonNull = new Set(observed);
-  nonNull.delete('null');
-  if (nonNull.size === 0) return 'VARCHAR';
-  if (nonNull.size === 1) {
-    const [only] = nonNull;
-    switch (only) {
-      case 'string':
-        return 'VARCHAR';
-      case 'integer':
-      case 'bigint':
-        return 'BIGINT';
-      case 'double':
-        return 'DOUBLE';
-      case 'boolean':
-        return 'BOOLEAN';
-      case 'object':
-        return 'JSON';
-      default:
-        return 'VARCHAR';
-    }
-  }
-  const allNumeric = [...nonNull].every((t) => t === 'integer' || t === 'double' || t === 'bigint');
-  if (allNumeric) return nonNull.has('double') ? 'DOUBLE' : 'BIGINT';
-  if (!nonNull.has('string') && nonNull.has('object')) return 'JSON';
-  return 'VARCHAR';
+function exportPathsKey(canvasId: string, tableName: string): string {
+  return `brapi/canvas/exports/${canvasId}/${tableName}`;
 }
 
 /**

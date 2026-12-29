@@ -6,5 +6,5 @@
  */
 
 export { ISO_3166_1_COUNTRIES } from './iso-3166-data.js';
-export { resolveCountryName } from './resolve-country.js';
+export { resolveCountryCode, resolveCountryName } from './resolve-country.js';
 export type { IsoCountry } from './types.js';

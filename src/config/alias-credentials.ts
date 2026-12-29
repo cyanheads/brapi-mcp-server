@@ -3,8 +3,7 @@
  *
  * Aliases map to env-var prefixes via `BRAPI_<ALIAS>_*` (uppercased, hyphens →
  * underscores). Each alias can carry baseUrl + one credential family; the
- * connect handler layers agent input over alias env over default env over the
- * no-auth fallback. Credentials live in env, never in the LLM context.
+ * caller can supply a public URL. Credentials come only from the server.
  *
  * @module config/alias-credentials
  */
@@ -15,8 +14,9 @@ import { configurationError, forbidden, validationError } from '@cyanheads/mcp-t
 import { findBuiltinAlias, listBuiltinAliases } from '@/config/builtin-aliases.js';
 import {
   type AuthMode,
+  baseUrlProblem,
   type ConnectAuth,
-  validateBaseUrl,
+  trimTrailingSlashes,
 } from '@/services/server-registry/index.js';
 
 /**
@@ -86,30 +86,40 @@ export function readAliasCredentials(
   return result;
 }
 
+/** The complete logins a credential bundle holds, by kind. */
+function configuredLogins(creds: AliasCredentials): string[] {
+  const kinds: Array<[name: string, present: boolean]> = [
+    ['username and password', !!(creds.username && creds.password)],
+    ['bearer token', !!creds.bearerToken],
+    ['API key', !!creds.apiKey],
+    ['OAuth client', !!(creds.oauthClientId && creds.oauthClientSecret)],
+  ];
+  return kinds.filter(([, present]) => present).map(([name]) => name);
+}
+
 /**
  * Pick a `ConnectAuth` from the credential bundle. Returns `undefined` when no
  * credentials are present so callers can fall through to the next layer.
- * Throws on intra-alias ambiguity (multiple credential families set).
+ * Throws `alias_login_invalid` when more than one login is set.
  */
 export function deriveAuthFromCredentials(
   creds: AliasCredentials,
   alias: string,
 ): ConnectAuth | undefined {
-  const families: Array<{ name: string; present: boolean }> = [
-    { name: 'sgn (username+password)', present: !!(creds.username && creds.password) },
-    { name: 'bearer (bearerToken)', present: !!creds.bearerToken },
-    { name: 'api_key (apiKey)', present: !!creds.apiKey },
-    {
-      name: 'oauth2 (oauthClientId+oauthClientSecret)',
-      present: !!(creds.oauthClientId && creds.oauthClientSecret),
-    },
-  ];
-  const present = families.filter((f) => f.present).map((f) => f.name);
-  if (present.length === 0) return;
-  if (present.length > 1) {
-    throw validationError(
-      `Ambiguous auth config for alias '${alias}': multiple credential families set (${present.join(', ')}). Pick one — clear the env vars for the others.`,
-      { alias, present },
+  const logins = configuredLogins(creds);
+  if (logins.length === 0) return;
+  if (logins.length > 1) {
+    throw configurationError(
+      `Alias '${alias}' has more than one login configured on the server (${logins.join(', ')}), so none was used. The operator must keep one. No request was made.`,
+      {
+        reason: 'alias_login_invalid',
+        alias,
+        logins,
+        retryable: false,
+        recovery: {
+          hint: `Ask the operator to keep one login for alias '${alias}' and remove the others, then retry.`,
+        },
+      },
     );
   }
   if (creds.username && creds.password) {
@@ -147,11 +157,27 @@ export interface ResolvedConnectInput {
  * `undefined` when the alias has neither — `resolveConnectInput` would then
  * fall back to the default URL, which this deliberately does not.
  */
-export function configuredBaseUrl(
+function configuredBaseUrl(alias: string, env: NodeJS.ProcessEnv): string | undefined {
+  return readAliasCredentials(alias, env).baseUrl ?? findBuiltinAlias(alias, env)?.baseUrl;
+}
+
+/**
+ * The connection the server has configured for an alias itself, for connecting
+ * it on first use. `undefined` when the alias has neither a URL nor a login
+ * there: `resolveConnectInput` would send it to the default server, and a
+ * mistyped alias must not query that. A login without a URL throws the resolver's
+ * `alias_base_url_unset`, since only the operator can complete it.
+ */
+export function resolveConfiguredAlias(
   alias: string,
   env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  return readAliasCredentials(alias, env).baseUrl ?? findBuiltinAlias(alias, env)?.baseUrl;
+): ResolvedConnectInput | undefined {
+  if (
+    configuredBaseUrl(alias, env) === undefined &&
+    configuredLogins(readAliasCredentials(alias, env)).length === 0
+  )
+    return;
+  return resolveConnectInput(alias, {}, env);
 }
 
 /** Recovery hint for the `auth_base_url_mismatch` refusal; shared with the `brapi_connect` contract. */
@@ -159,16 +185,8 @@ export const AUTH_BASE_URL_MISMATCH_RECOVERY =
   'Omit `baseUrl` to connect to the server configured for this alias, or register the other server under a different alias.';
 
 /**
- * Layer agent input over alias env over the builtin registry over default env.
- * Returns the resolved baseUrl + auth. Throws when no baseUrl is resolvable
- * from any layer.
- *
- * Precedence:
- *   1. Explicit agent input (`baseUrl`, `auth`) wins.
- *   2. Per-alias env vars (`BRAPI_<ALIAS>_*`).
- *   3. Built-in known-server registry — see `config/builtin-aliases.ts`.
- *   4. Default env vars (`BRAPI_DEFAULT_*`) — only when alias differs.
- *   5. `auth` falls through to `{ mode: 'none' }`; `baseUrl` has no fallback.
+ * Use the supplied base URL, then alias configuration, built-ins and the
+ * default URL, in that order.
  *
  * Env credentials only travel to the server configured alongside them:
  * - Per-alias credentials pair with the alias's own URL: its env base URL,
@@ -182,15 +200,16 @@ export const AUTH_BASE_URL_MISMATCH_RECOVERY =
  *   left off, so auth falls through to `none`.
  *
  * URLs compare after normalization (host case, default port, trailing
- * slashes). Caller-supplied `auth` bypasses env credentials entirely.
+ * slashes).
  *
- * With no caller `baseUrl`, a configured URL that is not an absolute http(s)
- * URL without userinfo is refused with `alias_base_url_invalid`, naming the
- * variable that holds it (never its value), before any request.
+ * A configured URL that breaks a base URL rule (`baseUrlProblem`) is refused
+ * with `alias_base_url_invalid` before any request, naming the variable that
+ * holds it and the rule, never the value. It is checked when it is the URL in
+ * use, and when the alias's login pairs with it.
  */
 export function resolveConnectInput(
   alias: string,
-  agent: { baseUrl?: string | undefined; auth?: ConnectAuth | undefined },
+  agent: { baseUrl?: string | undefined },
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedConnectInput {
   const aliasCreds = readAliasCredentials(alias, env);
@@ -198,18 +217,18 @@ export function resolveConnectInput(
     alias === DEFAULT_ALIAS ? aliasCreds : readAliasCredentials(DEFAULT_ALIAS, env);
 
   const ownBaseUrl = configuredBaseUrl(alias, env);
-  const aliasAuth = agent.auth ? undefined : deriveAuthFromCredentials(aliasCreds, alias);
+  const aliasAuth = deriveAuthFromCredentials(aliasCreds, alias);
   if (aliasAuth && ownBaseUrl === undefined) {
     const envVar = `${aliasEnvPrefix(alias)}BASE_URL`;
     throw configurationError(
-      `Alias '${alias}' has server-configured credentials but no base URL of its own, so they are not sent anywhere. Set ${envVar} on the server, or remove the alias's credential variables. No request was made.`,
+      `Alias '${alias}' has a login configured on the server but no base URL of its own, so the login is not sent anywhere. The operator must set ${envVar} or remove the login. No request was made.`,
       {
         reason: 'alias_base_url_unset',
         alias,
         envVar,
         retryable: false,
         recovery: {
-          hint: `Set ${envVar} on the server for alias '${alias}', or remove its credential variables, before retrying.`,
+          hint: `Ask the operator to set ${envVar} on the server for alias '${alias}', or to remove its login, then retry.`,
         },
       },
     );
@@ -218,39 +237,38 @@ export function resolveConnectInput(
   const baseUrl = agent.baseUrl ?? ownBaseUrl ?? defaultCreds.baseUrl;
   if (!baseUrl) {
     throw validationError(
-      `No baseUrl provided. Pass \`baseUrl\` explicitly, or set ${aliasEnvPrefix(alias)}BASE_URL${alias === DEFAULT_ALIAS ? '' : ` or ${aliasEnvPrefix(DEFAULT_ALIAS)}BASE_URL`}.`,
-      { alias },
+      `No baseUrl provided. The operator can set ${aliasEnvPrefix(alias)}BASE_URL${alias === DEFAULT_ALIAS ? '' : ` or ${aliasEnvPrefix(DEFAULT_ALIAS)}BASE_URL`}.`,
+      { alias, reason: 'base_url_required', recovery: { hint: BASE_URL_REQUIRED_RECOVERY } },
     );
   }
   // A configured URL is checked here, where the variable holding it is known;
   // a caller-supplied one is left to the registry's validation.
-  if (agent.baseUrl === undefined) {
+  const configured = ownBaseUrl ?? defaultCreds.baseUrl;
+  const problem =
+    configured !== undefined && (agent.baseUrl === undefined || aliasAuth)
+      ? baseUrlProblem(configured)
+      : undefined;
+  if (problem) {
     const envVar = `${aliasEnvPrefix(ownBaseUrl === undefined ? DEFAULT_ALIAS : alias)}BASE_URL`;
-    try {
-      validateBaseUrl(baseUrl);
-    } catch {
-      throw configurationError(
-        `${envVar} is not a usable BrAPI base URL (an absolute http or https URL without credentials), so alias '${alias}' cannot connect. No request was made.`,
-        {
-          reason: 'alias_base_url_invalid',
-          alias,
-          envVar,
-          retryable: false,
-          recovery: {
-            hint: `Set ${envVar} on the server to an absolute http(s) URL without credentials, then retry.`,
-          },
+    throw configurationError(
+      `${envVar} is not a usable BrAPI base URL: ${problem}. Alias '${alias}' cannot connect. No request was made.`,
+      {
+        reason: 'alias_base_url_invalid',
+        alias,
+        envVar,
+        retryable: false,
+        recovery: {
+          hint: `Ask the operator to set ${envVar} on the server to an absolute http(s) URL without credentials, a query string or a fragment, then retry.`,
         },
-      );
-    }
+      },
+    );
   }
-  if (agent.auth) return { baseUrl, auth: agent.auth };
-
   if (aliasAuth) {
     if (agent.baseUrl === undefined || sameBaseUrl(agent.baseUrl, ownBaseUrl)) {
       return { baseUrl, auth: aliasAuth };
     }
-    // An unparsable or userinfo-bearing caller URL fails baseUrl validation
-    // downstream, which does not echo it; it just gets no credentials.
+    // A caller URL that breaks a base URL rule fails downstream with that rule,
+    // which does not echo it; it just gets no credentials.
     if (comparableBaseUrl(agent.baseUrl) === undefined) return { baseUrl, auth: NONE_AUTH };
     throw forbidden(
       `Alias '${alias}' has server-configured credentials that are only sent to the server configured for it, and the supplied baseUrl points elsewhere. No request was made.`,
@@ -272,10 +290,9 @@ export function resolveConnectInput(
 }
 
 /**
- * True when both URLs parse, carry no userinfo, and name the same BrAPI base:
- * scheme, host (case-insensitive), port (default port elided), path with
- * trailing slashes dropped, query, and fragment. A URL with userinfo never
- * matches — `brapi_connect` refuses it as a baseUrl.
+ * True when both are usable base URLs and name the same one: scheme, host
+ * (case-insensitive), port (default port elided), and path with trailing slashes
+ * dropped. A URL that breaks a base URL rule never matches.
  */
 export function sameBaseUrl(a: string, b: string | undefined): boolean {
   if (b === undefined) return false;
@@ -284,15 +301,9 @@ export function sameBaseUrl(a: string, b: string | undefined): boolean {
 }
 
 function comparableBaseUrl(value: string): string | undefined {
-  if (!URL.canParse(value)) return;
+  if (baseUrlProblem(value)) return;
   const url = new URL(value);
-  if (url.username || url.password) return;
-  // Read `pathname` once: the getter re-serializes on every access.
-  const { pathname } = url;
-  let end = pathname.length;
-  while (end > 0 && pathname[end - 1] === '/') end--;
-  const path = pathname.slice(0, end);
-  return `${url.protocol}//${url.host}${path}${url.search}${url.hash}`;
+  return `${url.protocol}//${url.host}${trimTrailingSlashes(url.pathname)}`;
 }
 
 /**
@@ -304,9 +315,12 @@ function comparableBaseUrl(value: string): string | undefined {
  */
 export interface DiscoveredAlias {
   alias: string;
-  authMode: AuthMode;
+  /** What connecting the alias logs in with; `invalid` when its configuration is refused. */
+  authMode: AuthMode | 'invalid';
   baseUrl: string;
   origin: 'env' | 'builtin';
+  /** A built-in server that answers data reads only to its registered users. */
+  requiresLogin?: true;
 }
 
 const ALIAS_BASE_URL_PATTERN = /^BRAPI_([A-Z0-9_]+)_BASE_URL$/;
@@ -358,6 +372,7 @@ export function discoverConfiguredAliases(env: NodeJS.ProcessEnv = process.env):
       authMode: deriveModeForDiscovery(builtin.alias, env),
       baseUrl: builtin.baseUrl,
       origin: 'builtin',
+      ...(builtin.requiresLogin && { requiresLogin: true }),
     });
   }
 
@@ -369,40 +384,37 @@ export function discoverConfiguredAliases(env: NodeJS.ProcessEnv = process.env):
   return result;
 }
 
-function deriveModeForDiscovery(alias: string, env: NodeJS.ProcessEnv): AuthMode {
+function deriveModeForDiscovery(
+  alias: string,
+  env: NodeJS.ProcessEnv,
+): DiscoveredAlias['authMode'] {
   try {
     return resolveConnectInput(alias, {}, env).auth.mode;
   } catch {
-    // Ambiguous credential family — surface the alias as `none` so the agent
-    // still sees it; the connect call will raise the same ValidationError.
-    return 'none';
+    // An unusable URL or more than one login: the alias stays listed, and
+    // connecting it raises the same configuration error with its next step.
+    return 'invalid';
   }
 }
 
-/**
- * Render the discovered alias list as a sentence appended to the connect
- * tool's description. Empty when nothing is configured. Splits builtins from
- * env-driven aliases so the LLM understands which work out-of-the-box vs
- * which the operator pre-wired. Phrased so that absent aliases are never read
- * as restricted servers: any BrAPI v2 URL stays connectable.
- */
+/** Safe identifiers for the alias field. Paths and credentials stay private. */
 export function formatConfiguredAliasesHint(aliases: DiscoveredAlias[]): string {
-  if (aliases.length === 0) return '';
-  const builtin = aliases.filter((a) => a.origin === 'builtin').map((a) => `\`${a.alias}\``);
-  const env = aliases.filter((a) => a.origin === 'env').map((a) => `\`${a.alias}\``);
   const parts: string[] = [];
-  if (builtin.length > 0) {
-    parts.push(
-      `Built-in known servers (callable with no \`baseUrl\` or \`auth\` — public BrAPI v2 endpoints): ${builtin.join(', ')}.`,
-    );
+  for (const origin of ['builtin', 'env'] as const) {
+    const entries = aliases
+      .filter((item) => item.origin === origin)
+      .map(({ alias, baseUrl, authMode, requiresLogin }) => {
+        if (authMode === 'invalid') return `\`${alias}\` (check configuration)`;
+        const noLogin = requiresLogin ? 'login required, none configured' : 'no login';
+        const login = authMode === 'none' ? noLogin : `${authMode} login`;
+        return `\`${alias}\` (${new URL(baseUrl).host}, ${login})`;
+      });
+    const label = origin === 'builtin' ? 'Built-in known servers' : 'Operator-configured aliases';
+    if (entries.length) parts.push(`${label}: ${entries.join(', ')}.`);
   }
-  if (env.length > 0) {
-    parts.push(
-      `Operator-configured aliases on this deployment (credentials and/or baseUrl read from server env vars): ${env.join(', ')}.`,
-    );
-  }
-  parts.push(
-    'Aliases are shortcuts only; any other BrAPI v2 server is reachable by passing `baseUrl` directly.',
-  );
   return parts.join(' ');
 }
+
+/** Shared by the resolver and the connect error contract. */
+export const BASE_URL_REQUIRED_RECOVERY =
+  'Supply a BrAPI v2 baseUrl or choose a configured or built-in alias.';

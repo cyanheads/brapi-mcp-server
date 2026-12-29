@@ -16,7 +16,6 @@
  * @module services/capability-registry/capability-registry
  */
 
-import { createHash } from 'node:crypto';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
@@ -35,6 +34,8 @@ import {
   isPrivateAddressBlocked,
   PRIVATE_ADDRESS_BLOCKED_REASON,
 } from '@/services/brapi-client/index.js';
+import { connectionCacheKey } from '@/services/server-registry/connection-cache-key.js';
+import type { ConnectionLogin } from '@/services/server-registry/types.js';
 import type {
   CallDescriptor,
   CapabilityProfile,
@@ -43,7 +44,9 @@ import type {
   ServerInfoPayload,
 } from './types.js';
 
-export interface CapabilityLookupOptions extends Pick<BrapiRequestOptions, 'auth'> {
+export interface CapabilityLookupOptions {
+  /** The connection's login. A server can answer each login differently, so each has its own profile. */
+  auth?: ConnectionLogin;
   /** Force a fresh fetch, bypassing the cached profile. */
   forceRefresh?: boolean;
 }
@@ -57,15 +60,15 @@ export class CapabilityRegistry {
   ) {}
 
   /**
-   * Load the capability profile for a base URL. Returns the cached profile
-   * when present and not expired; otherwise fetches fresh and caches it.
+   * Load the capability profile a base URL gives one login. Returns the cached
+   * profile when present and not expired; otherwise fetches fresh and caches it.
    */
   async profile(
     baseUrl: string,
     ctx: Context,
     options: CapabilityLookupOptions = {},
   ): Promise<CapabilityProfile> {
-    const key = this.cacheKey(baseUrl);
+    const key = `${STATE_KEY_PREFIX}${connectionCacheKey(baseUrl, options.auth)}`;
     if (!options.forceRefresh) {
       const cached = await ctx.state.get<CapabilityProfile>(key);
       if (cached) return cached;
@@ -96,6 +99,8 @@ export class CapabilityRegistry {
         `BrAPI server at ${baseUrl} does not advertise '${probe.service}' in /serverinfo or /calls. Check brapi_server_info for the full capability list.`,
         {
           baseUrl,
+          reason: SERVICE_UNSUPPORTED_ERROR.reason,
+          recovery: { hint: SERVICE_UNSUPPORTED_ERROR.recovery },
           missingService: probe.service,
           supportedCount: Object.keys(profile.supported).length,
         },
@@ -107,6 +112,8 @@ export class CapabilityRegistry {
         {
           baseUrl,
           service: probe.service,
+          reason: SERVICE_UNSUPPORTED_ERROR.reason,
+          recovery: { hint: SERVICE_UNSUPPORTED_ERROR.recovery },
           requestedMethod: probe.method,
           supportedMethods: descriptor.methods,
         },
@@ -115,9 +122,13 @@ export class CapabilityRegistry {
     return descriptor;
   }
 
-  /** Drop the cached profile for a base URL (e.g. on explicit reconnect). */
-  async invalidate(baseUrl: string, ctx: Context): Promise<void> {
-    await ctx.state.delete(this.cacheKey(baseUrl));
+  /** Drop the cached profile one login has for a base URL; other logins keep theirs. */
+  async invalidate(
+    baseUrl: string,
+    ctx: Context,
+    options: Pick<CapabilityLookupOptions, 'auth'> = {},
+  ): Promise<void> {
+    await ctx.state.delete(`${STATE_KEY_PREFIX}${connectionCacheKey(baseUrl, options.auth)}`);
   }
 
   private async fetchProfile(
@@ -256,14 +267,6 @@ export class CapabilityRegistry {
       return [];
     }
   }
-
-  /**
-   * State keys admit only `[A-Za-z0-9._/-]`, so the URL is hashed rather than
-   * character-mapped: a lossy mapping lets distinct servers share a profile.
-   */
-  private cacheKey(baseUrl: string): string {
-    return `${STATE_KEY_PREFIX}${createHash('sha256').update(baseUrl).digest('hex')}`;
-  }
 }
 
 /** `data.reason` when discovery could not obtain a call list for a transient reason. */
@@ -290,6 +293,16 @@ function discoveryFailure(
     status: error instanceof McpError ? (error.data?.status ?? error.data?.httpStatus) : undefined,
   };
 }
+
+/** A required route is absent from a successfully discovered capability profile. */
+export const SERVICE_UNSUPPORTED_ERROR = {
+  reason: 'service_unsupported',
+  code: JsonRpcErrorCode.ValidationError,
+  when: 'The BrAPI server does not advertise the required service or HTTP method.',
+  recovery:
+    'Check brapi_server_info for available services or switch to a server that supports this request.',
+  thrownBy: 'service',
+} as const;
 
 /** Shared error contract for callers that load or refresh a capability profile. */
 export const DISCOVERY_NOT_FOUND_ERROR = {

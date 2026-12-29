@@ -15,6 +15,7 @@ import { resolveDialect } from '@/services/brapi-dialect/index.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
 import { getCapabilityRegistry } from '@/services/capability-registry/index.js';
+import { supportsMethod } from '@/services/capability-registry/supports-method.js';
 import {
   AliasInput,
   appliedFindFilters,
@@ -26,6 +27,7 @@ import {
   collectPassthroughParts,
   computeDistribution,
   DataframeHandleSchema,
+  DistributionOmitted,
   dialectRowMapper,
   discloseInlineTrim,
   ExtraFiltersInput,
@@ -45,8 +47,10 @@ import {
   renderWarningsTrailer,
   requireRegisteredConnection,
   resolveFindRoute,
+  summarizeDistributions,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
+import { collectSgnImages, collectStudyUnits } from '../shared/sgn-images.js';
 
 const ImageRowSchema = z
   .object({
@@ -117,7 +121,8 @@ const OutputSchema = z.object({
         .record(z.string(), z.number())
         .describe('Ontology term → count of images tagged with that term.'),
     })
-    .describe('Value frequency per field across every matched row fetched.'),
+    .describe('20 most frequent values per field across fetched matches.'),
+  distributionOmitted: DistributionOmitted,
   dataframe: DataframeHandleSchema.optional().describe(
     'The matched rows, staged as a dataframe when results[] holds fewer.',
   ),
@@ -185,7 +190,7 @@ export const brapiFindImages = tool('brapi_find_images', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No connection is registered under the requested alias, and the server has no base URL configured for it to connect on first use',
       recovery:
-        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect description lists as built-in or operator-configured, before calling brapi_find_images.',
+        'Run brapi_connect with this alias and a `baseUrl`, or pass an alias the brapi_connect `alias` field lists as built-in or operator-configured, before calling brapi_find_images.',
       thrownBy: 'service',
     },
     {
@@ -193,7 +198,7 @@ export const brapiFindImages = tool('brapi_find_images', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'Connecting the alias on first use, the SGN or OAuth token exchange against the BrAPI /token endpoint failed',
       recovery:
-        'Ask the operator to check the credentials configured for this alias and that the server exposes /token, or run brapi_connect with credentials in `auth`.',
+        'Ask the operator to check the credentials configured for this alias and that the server exposes /token.',
       thrownBy: 'service',
     },
     {
@@ -219,7 +224,7 @@ export const brapiFindImages = tool('brapi_find_images', {
       code: JsonRpcErrorCode.Unauthorized,
       when: 'The BrAPI server answered HTTP 401: it requires credentials, or rejected the ones sent',
       recovery:
-        'Run brapi_connect with credentials in `auth`, or ask the operator to set server-side credentials for this alias, then retry brapi_find_images.',
+        'Use an alias with a configured login or ask the operator to configure credentials for this alias, then retry brapi_find_images.',
       thrownBy: 'service',
     },
     {
@@ -227,15 +232,33 @@ export const brapiFindImages = tool('brapi_find_images', {
       code: JsonRpcErrorCode.Forbidden,
       when: 'The BrAPI server answered HTTP 403: the credentials sent, or their absence, lack access',
       recovery:
-        'Run brapi_connect with credentials that have access, or ask the operator to set server-side credentials for this alias that do, then retry brapi_find_images.',
+        'Use an alias with access or ask the operator to check the permissions for this alias, then retry brapi_find_images.',
       thrownBy: 'service',
     },
     {
       reason: 'alias_base_url_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials',
+      when: 'The base URL configured on the server for this alias is not an absolute http(s) URL, or carries credentials, a query string or a fragment',
       recovery:
         'Ask the operator to set the base URL configured for this alias to an absolute http(s) URL, then retry brapi_find_images.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_base_url_unset',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'A login is configured on the server for this alias, but no base URL',
+      recovery:
+        'Ask the operator to set the base URL for this alias, then retry brapi_find_images.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'alias_login_invalid',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      recovery:
+        'Ask the operator to keep one valid login for this alias, then retry brapi_find_images.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -253,7 +276,7 @@ export const brapiFindImages = tool('brapi_find_images', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
       recovery:
-        'Drop the unsupported filters and rescope by images, observationUnits, observations, studies, descriptiveOntologyTerms, imageFileNames, or mimeTypes — these filter paths are honored on the active dialect.',
+        'Rescope by images, observationUnits, observations or descriptiveOntologyTerms. File names require search on standard servers. Named MIME types are verified locally.',
       thrownBy: 'service',
     },
   ] as const,
@@ -265,8 +288,16 @@ export const brapiFindImages = tool('brapi_find_images', {
       .optional()
       .describe('Filter by observationUnitDbIds.'),
     observations: z.array(NonBlankString).optional().describe('Filter by observationDbIds.'),
-    studies: z.array(NonBlankString).optional().describe('Filter by studyDbIds.'),
-    imageFileNames: z.array(NonBlankString).optional().describe('Filter by uploaded file name.'),
+    studies: z
+      .array(NonBlankString)
+      .optional()
+      .describe(
+        'SGN checks study IDs on images or their observation units. Neither standard image route accepts this filter.',
+      ),
+    imageFileNames: z
+      .array(NonBlankString)
+      .optional()
+      .describe('Uploaded file name or SGN display name.'),
     mimeTypes: z
       .array(NonBlankString)
       .optional()
@@ -299,19 +330,17 @@ export const brapiFindImages = tool('brapi_find_images', {
       .number()
       .int()
       .nonnegative()
-      .describe(
-        'Verified matches among scanned rows when mimeTypes is set, else the upstream total or rows scanned.',
-      ),
+      .describe('Verified matches for local filters, otherwise reported total or rows scanned.'),
     upstreamTotalCount: z
       .number()
       .int()
       .nonnegative()
       .optional()
-      .describe('Upstream row count before local MIME verification, when reported.'),
+      .describe('Reported row count before local checks.'),
     returnedCount: z.number().int().nonnegative().describe('Length of results[].'),
     appliedFilters: z
       .record(z.string(), z.unknown())
-      .describe('Filter map sent upstream (named filters plus extraFilters).'),
+      .describe('Effective filters, including MIME types checked locally.'),
     refinementHint: z
       .string()
       .optional()
@@ -358,6 +387,35 @@ export const brapiFindImages = tool('brapi_find_images', {
       warnings,
     );
 
+    const localMime =
+      dialect.id === 'spec' &&
+      input.mimeTypes?.length &&
+      !supportsMethod(profile.supported['search/images'], 'POST');
+    if (localMime) {
+      delete merged.mimeTypes;
+      warnings.push(
+        'GET /images does not define mimeTypes. Checked the named MIME filter locally on scanned rows.',
+      );
+    }
+    const local: Record<string, unknown> = Object.create(null);
+    function localValues(plural: string, singular: string) {
+      if (!dialect.verifyImageList) return;
+      const raw = merged[plural] ?? merged[singular];
+      if (raw === undefined) return;
+      const values = Array.isArray(raw) ? raw : [raw];
+      if (!values.length || !values.every((v) => typeof v === 'string' || Number.isSafeInteger(v)))
+        return;
+      const requested = new Set(values.map(String));
+      local[plural] = [...requested];
+      delete merged[plural];
+      delete merged[singular];
+      return requested;
+    }
+    const filenames = localValues('imageFileNames', 'imageFileName');
+    const studies = localValues('studyDbIds', 'studyDbId');
+    const observations = localValues('observationDbIds', 'observationDbId');
+    const terms = localValues('descriptiveOntologyTerms', 'descriptiveOntologyTerm');
+    const localFilters = Object.keys(local).length > 0;
     const adapted = applyDialectFiltersOrFail(ctx, dialect, 'images', merged, warnings);
     const filters = adapted.filters;
     const route = resolveFindRoute({
@@ -377,16 +435,30 @@ export const brapiFindImages = tool('brapi_find_images', {
     let mimeContradictions = 0;
     let mimeUnverified = 0;
     const normalizeRow = dialectRowMapper<Record<string, unknown>>(dialect, 'images');
-    const firstPage = await loadInitialFindPage<Record<string, unknown>>(
-      client,
-      connection,
-      route,
-      loadLimit,
-      ctx,
-      normalizeRow ? { normalizeRow } : {},
-    );
+    const source = { client, connection, ctx, warnings };
+    const firstPage = dialect.verifyImageList
+      ? await collectSgnImages(source, route, normalizeRow)
+      : await loadInitialFindPage<Record<string, unknown>>(
+          client,
+          connection,
+          route,
+          loadLimit,
+          ctx,
+          normalizeRow ? { normalizeRow } : {},
+        );
 
+    const membership =
+      studies &&
+      firstPage.rows.some((row) => !asString(row.studyDbId) && asString(row.observationUnitDbId))
+        ? await collectStudyUnits(
+            source,
+            studies,
+            supportsMethod(profile.supported.observationunits, 'GET'),
+          )
+        : undefined;
+    let unknownMembership = 0;
     const spill = await maybeSpill({
+      ...(membership?.partial && { preloadedStopReason: 'study membership lookup incomplete' }),
       firstPage,
       client,
       connection,
@@ -401,8 +473,36 @@ export const brapiFindImages = tool('brapi_find_images', {
       bridge,
       warnings,
       ...(normalizeRow ? { normalizeRow } : {}),
-      ...(mimeTypes && {
+      ...((mimeTypes || localFilters) && {
         rowFilter: (row) => {
+          if (
+            filenames &&
+            ![row.imageName, row.imageFileName].some(
+              (v) => typeof v === 'string' && filenames.has(v),
+            )
+          )
+            return false;
+          if (
+            observations &&
+            (!Array.isArray(row.observationDbIds) ||
+              !row.observationDbIds.some((id) => observations.has(id)))
+          )
+            return false;
+          if (
+            terms &&
+            (!Array.isArray(row.descriptiveOntologyTerms) ||
+              !row.descriptiveOntologyTerms.some((term) => terms.has(term)))
+          )
+            return false;
+          if (studies) {
+            const study = asString(row.studyDbId);
+            const unit = asString(row.observationUnitDbId);
+            if (study ? !studies.has(study) : !unit || !membership?.units.has(unit)) {
+              if (!study && (!unit || membership?.partial)) unknownMembership++;
+              return false;
+            }
+          }
+          if (!mimeTypes) return true;
           const mimeType = asString(row.mimeType);
           if (!mimeType?.trim()) {
             mimeUnverified++;
@@ -415,6 +515,10 @@ export const brapiFindImages = tool('brapi_find_images', {
       }),
     });
     const { fullRows, dataframe, results, hasMore, rowsScanned } = spill;
+    if (unknownMembership)
+      warnings.push(
+        `Study membership could not be verified for ${unknownMembership} image(s). They are excluded from matches.`,
+      );
     if (mimeContradictions || mimeUnverified) {
       warnings.push(
         `MIME verification scanned ${rowsScanned} row(s): ${mimeContradictions} contradicted the filter and ${mimeUnverified} could not be verified because their MIME type was missing.`,
@@ -438,12 +542,13 @@ export const brapiFindImages = tool('brapi_find_images', {
         requestedValues: input.descriptiveOntologyTerms,
         distribution: distributions.descriptiveOntologyTerms,
       },
-      fkMatchCheck('studies', input.studies, fullRows, 'studyDbId'),
+      fkMatchCheck('studies', studies ? undefined : input.studies, fullRows, 'studyDbId'),
       fkMatchCheck('observationUnits', input.observationUnits, fullRows, 'observationUnitDbId'),
       ...buildExtraFilterChecks(input.extraFilters, fullRows, warnings),
     ]);
 
-    const totalCount = mimeTypes ? fullRows.length : (firstPage.totalCount ?? rowsScanned);
+    const totalCount =
+      mimeTypes || localFilters ? fullRows.length : (firstPage.totalCount ?? rowsScanned);
     const refinementHint = buildRefinementHint(spill, distributions, {
       availableFilters: [
         'images',
@@ -456,10 +561,16 @@ export const brapiFindImages = tool('brapi_find_images', {
       ],
     });
 
-    const appliedFilters = appliedFindFilters(route);
+    const appliedFilters =
+      localFilters || localMime
+        ? {
+            upstream: appliedFindFilters(route),
+            clientSide: { ...local, ...(localMime && { mimeTypes: input.mimeTypes }) },
+          }
+        : appliedFindFilters(route);
     ctx.enrich({
       totalCount,
-      ...(mimeTypes &&
+      ...((mimeTypes || localFilters) &&
         firstPage.totalCount !== undefined && {
           upstreamTotalCount: firstPage.totalCount,
         }),
@@ -470,11 +581,13 @@ export const brapiFindImages = tool('brapi_find_images', {
     });
     if (fullRows.length === 0) {
       ctx.enrich.notice(
-        mimeTypes && (mimeUnverified > 0 || !spill.scanComplete)
-          ? 'No verified images matched among the rows scanned. Check coverage and MIME metadata in the warnings.'
-          : warnings.length > 0
-            ? 'No rows returned. Check the warnings above for filter issues, or broaden your filters.'
-            : 'No images matched the applied filters. Try broadening observationUnits, studies, mimeTypes, or descriptiveOntologyTerms.',
+        unknownMembership || membership?.partial
+          ? 'No verified image matches. Some study memberships could not be checked.'
+          : mimeTypes && (mimeUnverified > 0 || !spill.scanComplete)
+            ? 'No verified images matched among the rows scanned. Check coverage and MIME metadata in the warnings.'
+            : warnings.length > 0
+              ? 'No rows returned. Check the warnings above for filter issues, or broaden your filters.'
+              : 'No images matched the applied filters. Try broadening observationUnits, studies, mimeTypes, or descriptiveOntologyTerms.',
       );
     }
     discloseInlineTrim(ctx, spill, loadLimit);
@@ -483,7 +596,7 @@ export const brapiFindImages = tool('brapi_find_images', {
       alias: connection.alias,
       results: results as z.infer<typeof ImageRowSchema>[],
       hasMore,
-      distributions,
+      ...summarizeDistributions(distributions),
     };
     if (dataframe) result.dataframe = dataframe;
     return result;
@@ -504,7 +617,8 @@ export const brapiFindImages = tool('brapi_find_images', {
     if (moreRows) lines.push(moreRows, '');
     lines.push('## Distributions');
     lines.push(
-      renderDistributions(result.distributions, result.dataframe) || '_No values to summarize._',
+      renderDistributions(result.distributions, result.dataframe, result.distributionOmitted) ||
+        '_No values to summarize._',
     );
     lines.push('');
     lines.push(renderImagesRows(result));

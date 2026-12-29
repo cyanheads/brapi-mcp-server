@@ -22,6 +22,7 @@ import {
   pathnameOf,
   resetTestServices,
   stalledResponse,
+  TEST_CONFIG,
   warningsOf,
   withCallRemaining,
 } from './_tool-test-helpers.js';
@@ -108,6 +109,90 @@ async function callContract(ctx: Context, input: Record<string, unknown>) {
 }
 
 describe('brapi_find_studies tool', () => {
+  it('shares the page cap across the exact SGN lookup and the scoped fallback', async () => {
+    const ctx = await connect(fetcher, ['studies'], 'CassavaBase');
+    fetcher.mockImplementation(async (url) => {
+      const params = new URL(url).searchParams;
+      const data = params.has('studyName')
+        ? []
+        : [studyRow(String(params.get('page')), { locationDbId: 'wrong' })];
+      return jsonResponse(envelope({ data }, { totalCount: data.length ? 501 : 0 }));
+    });
+    const { structured, text } = await callContract(ctx, {
+      studyNames: ['study'],
+      locations: ['right'],
+    });
+    expect(structured).toMatchObject({ results: [], hasMore: true, totalCount: 0 });
+    expect(text).toContain('partial coverage');
+    expect(text).toContain('unresolved');
+    expect(fetcher).toHaveBeenCalledTimes(50);
+  });
+
+  it('retains the exact SGN result if the fallback fails', async () => {
+    const ctx = await connect(fetcher, ['studies'], 'Breedbase');
+    fetcher.mockImplementation(async (url) => {
+      const name = new URL(url).searchParams.get('studyName');
+      if (!name) return jsonResponse({}, 400);
+      const data = name === 'North' ? [studyRow('a', { studyName: name })] : [];
+      return jsonResponse(envelope({ data }, { totalCount: data.length }));
+    });
+    const { structured, text } = await callContract(ctx, { studyNames: ['North', 'other'] });
+    expect(structured).toMatchObject({ results: [{ studyDbId: 'a' }], hasMore: true });
+    expect(text).toContain('partial coverage');
+  });
+  it('searches only missing SGN names within each remaining program and local location scope', async () => {
+    const ctx = await connect(fetcher, ['studies'], 'CassavaBase');
+    const exact = studyRow('s1', { studyName: 'North', locationDbId: 'A' });
+    fetcher.mockImplementation(async (url) => {
+      const params = new URL(url).searchParams;
+      const name = params.get('studyName');
+      const data =
+        name === 'North'
+          ? [exact]
+          : name
+            ? []
+            : [
+                exact,
+                studyRow('s2', { studyName: 'Northwest', locationDbId: 'A' }),
+                studyRow('s3', { studyName: '192NDS0007HCRN02', locationDbId: 'A' }),
+                studyRow('s4', { studyName: '192NDS0007HCRN02', locationDbId: 'B' }),
+              ];
+      return jsonResponse(envelope({ data }, { totalCount: data.length }));
+    });
+    const { structured, text } = await callContract(ctx, {
+      studyNames: ['North', '192nds-0007', 'missing'],
+      programs: ['p', 'q'],
+      locations: ['A'],
+      loadLimit: 1,
+    });
+    expect(structured).toMatchObject({
+      totalCount: 2,
+      results: [{ studyDbId: 's1' }],
+      dataframe: { rowCount: 2 },
+    });
+    expect(text).toContain('matched locally');
+    expect(text).toContain('unresolved');
+    const fallback = fetcher.mock.calls
+      .map(([url]) => new URL(url).searchParams)
+      .filter((p) => !p.has('studyName'));
+    expect(fallback.map((p) => p.get('programDbId')).sort()).toEqual(['p', 'q']);
+  });
+  it('keeps every exact SGN study name on the scalar GET union', async () => {
+    const ctx = await connect(fetcher, ['studies'], 'CassavaBase');
+    fetcher.mockImplementation(async (url) => {
+      const name = new URL(url).searchParams.get('studyName');
+      return jsonResponse(
+        envelope({ data: [studyRow(String(name), { studyName: name })] }, { totalCount: 1 }),
+      );
+    });
+    const { structured, text } = await callContract(ctx, { studyNames: ['A', 'B'] });
+    expect(structured).toMatchObject({
+      totalCount: 2,
+      results: [{ studyName: 'A' }, { studyName: 'B' }],
+    });
+    expect(text).toContain('studyName');
+    expect(fetcher.mock.calls).toHaveLength(2);
+  });
   it('keeps SGN normalized program fields in inline rows, distributions and staged rows', async () => {
     const ctx = await connect(fetcher, ['studies'], 'Breedbase');
     const rows = Array.from({ length: 12 }, (_, i) => ({
@@ -158,6 +243,31 @@ describe('brapi_find_studies tool', () => {
     resetTestServices();
   });
 
+  it('shows identical high-frequency keys on both surfaces and retains the entire table', async () => {
+    const ctx = await connect(fetcher);
+    const names = Array.from(
+      { length: 22 },
+      (_, i) => `program number ${i} with a long display name`,
+    );
+    serveStudies(
+      fetcher,
+      [...names, names[21]].map((programName, i) => studyRow(String(i), { programName })),
+    );
+    const { structured, text } = await callContract(ctx, { loadLimit: 2 });
+    expect(structured).toMatchObject({
+      distributionOmitted: { programName: 2 },
+      dataframe: { rowCount: 23 },
+    });
+    const shown = [...names.slice(0, 19), names[21]];
+    expect(structured).toHaveProperty(
+      'distributions.programName',
+      Object.fromEntries(shown.map((name) => [name, name === names[21] ? 2 : 1])),
+    );
+    for (const name of shown) expect(text).toContain(`${name} (${name === names[21] ? 2 : 1})`);
+    expect(text).toContain('…+2 more');
+    expect(text).toContain('aggregate dataframe');
+  });
+
   it('returns rows and distributions when totalCount <= loadLimit', async () => {
     const ctx = await connect(fetcher);
     const rows = [
@@ -181,7 +291,7 @@ describe('brapi_find_studies tool', () => {
       'Yam Breeding': 1,
     });
     expect(result.distributions.seasons).toEqual({ '2022': 2, '2021': 1 });
-    expect(getEnrichment(ctx).appliedFilters).toHaveProperty('commonCropNames', ['Cassava']);
+    expect(getEnrichment(ctx).appliedFilters).toHaveProperty('commonCropName', 'Cassava');
     // Inside both inline bounds: no truncation disclosure.
     for (const key of ['truncated', 'shown', 'cap', 'notice']) {
       expect(getEnrichment(ctx)).not.toHaveProperty(key);
@@ -203,9 +313,12 @@ describe('brapi_find_studies tool', () => {
     );
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('commonCropNames')).toEqual(['Cassava']);
-    expect(url.searchParams.getAll('seasonDbIds')).toEqual(['2022', '2023']);
-    expect(url.searchParams.getAll('programDbIds')).toEqual(['prog-1']);
+    expect(url.searchParams.getAll('commonCropName')).toEqual(['Cassava']);
+    expect(fetcher.mock.calls.map(([u]) => new URL(u).searchParams.get('seasonDbId'))).toEqual([
+      '2022',
+      '2023',
+    ]);
+    expect(url.searchParams.getAll('programDbId')).toEqual(['prog-1']);
     expect(url.searchParams.get('pageSize')).toBe('10');
   });
 
@@ -248,8 +361,8 @@ describe('brapi_find_studies tool', () => {
     );
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('commonCropNames')).toEqual(['Cassava']);
-    expect(url.searchParams.getAll('studyCodes')).toEqual(['IBA-YT-22']);
+    expect(url.searchParams.getAll('commonCropName')).toEqual(['Cassava']);
+    expect(url.searchParams.getAll('studyCode')).toEqual(['IBA-YT-22']);
     expect(getEnrichment(ctx).warnings).toContain(
       'extraFilters.commonCropNames was overridden by the named param (named params take precedence).',
     );
@@ -418,7 +531,8 @@ describe('brapi_find_studies tool', () => {
           },
         },
       });
-      expect(textOf(result)).toContain('server-side credentials for this alias');
+      expect(textOf(result)).toContain('operator to configure credentials for this alias');
+      expect(textOf(result)).toContain('alias with a configured login');
     });
 
     it('fills the upstream_forbidden hint when an expired capability cache meets a 403', async () => {
@@ -555,6 +669,55 @@ describe('brapi_find_studies tool', () => {
     expect(warningsOf(ctx).some((w) => /Filter 'trials' requested .*\["88"\]/.test(w))).toBe(true);
   });
 
+  it.each([
+    ['trials', 'trialDbId'],
+    ['programs', 'programDbId'],
+    ['locations', 'locationDbId'],
+  ])('names the rows that contradict %s beside the ones that match', async (filter, field) => {
+    const ctx = await connect(fetcher);
+    const ids = ['a', 'b', 'c', undefined];
+    serveStudies(
+      fetcher,
+      ids.map((id, i) => ({ studyDbId: `s${i}`, ...(id && { [field]: id }) })),
+    );
+    const ignored = await callContract(ctx, { [filter]: ['a'] });
+    const said = `Filter '${filter}' requested ["a"] but 2 returned row(s) carried other values (b, c)`;
+    expect(ignored.structured.warnings).toEqual([expect.stringContaining(said)]);
+    expect(ignored.text).toContain('2 returned row(s) carried other values');
+
+    // A row without the field is evidence of nothing.
+    serveStudies(fetcher, [{ studyDbId: 's0', [field]: 'a' }, { studyDbId: 's3' }]);
+    expect((await callContract(ctx, { [filter]: ['a'] })).structured.warnings).toEqual([]);
+  });
+
+  it.each(['CassavaBase', 'Test'])(
+    'retries a timed-out first request on %s and reports a later ERROR answer as a failure',
+    async (serverName) => {
+      resetTestServices();
+      fetcher = initTestServices({ ...TEST_CONFIG, retryMaxAttempts: 1 });
+      const ctx = await connect(fetcher, ['studies'], serverName);
+      const row = studyRow('s1', { studyName: 'A' });
+      fetcher
+        .mockRejectedValueOnce(timeout('No response'))
+        .mockResolvedValueOnce(jsonResponse(envelope({ data: [row] }, { totalCount: 1 })));
+      const { structured } = await callContract(ctx, { studyNames: ['A'] });
+      expect(structured).toMatchObject({ results: [{ studyDbId: 's1' }], totalCount: 1 });
+
+      fetcher.mockImplementation(async () =>
+        jsonResponse({
+          metadata: { status: [{ messageType: 'ERROR', message: 'You must login' }] },
+          result: null,
+        }),
+      );
+      const failed = await callContract(ctx, { studyNames: ['A'] });
+      expect(failed.result.isError).toBe(true);
+      expect(failed.structured).toMatchObject({
+        error: { data: { reason: 'upstream_error_status', upstreamMessage: 'You must login' } },
+      });
+      expect(failed.text).toContain('You must login');
+    },
+  );
+
   // Cassavabase returns null for many optional string fields rather than
   // omitting them. Schemas use .nullish() so the handler accepts both shapes.
   it('tolerates null values on optional string fields (Cassavabase shape)', async () => {
@@ -659,18 +822,18 @@ describe('brapi_find_studies locations on dialects that drop locationDbIds', () 
     studyRow('s135', { locationDbId: null, locationName: '' }),
   ];
 
-  it('keeps locationDbIds on the wire and runs no row filter on a dialect that honors it', async () => {
+  it('sends locationDbId and runs no row filter on a dialect that honors it', async () => {
     const ctx = await connect(fetcher);
     serve(demoStudies());
 
     const { structured } = await call(ctx, { locations: ['23'] });
 
     const url = new URL(String(fetcher.mock.calls[0]![0]));
-    expect(url.searchParams.getAll('locationDbIds')).toEqual(['23']);
+    expect(url.searchParams.getAll('locationDbId')).toEqual(['23']);
     expect(ids(structured)).toEqual(['s1', 's2', 's3', 's4', 's5', 's135']);
     expect(structured.totalCount).toBe(6);
     expect((structured.warnings as string[]).join('\n')).not.toContain('client-side');
-    expect(structured.appliedFilters).toEqual({ locationDbIds: ['23'] });
+    expect(structured.appliedFilters).toEqual({ locationDbId: '23' });
     expect(structured).not.toHaveProperty('clientSideFilters');
   });
 
@@ -882,8 +1045,8 @@ describe('brapi_find_studies variables (#130)', () => {
 
   /**
    * Serve GET /studies and POST /search/studies over `rows`. A variable filter
-   * narrows to the studies `recorded` lists for its values — on GET only under
-   * `getKey` (the test server and SGN honor the singular), on search always
+   * narrows to the studies `recorded` lists for its values — on GET under
+   * observationVariableDbId, on search always
    * (the plural body key). `ignoreVariables` answers every variable filter with
    * the full set; `omitTotal` drops totalCount; `failControl` answers 503 to any
    * request with no variable filter.
@@ -893,13 +1056,11 @@ describe('brapi_find_studies variables (#130)', () => {
     recorded: Record<string, string[]>,
     options: {
       failControl?: boolean;
-      getKey?: 'observationVariableDbId' | 'observationVariableDbIds';
       ignoreVariables?: boolean;
       omitTotal?: boolean;
     } = {},
   ): StudiesRequest[] {
     const requests: StudiesRequest[] = [];
-    const getKey = options.getKey ?? 'observationVariableDbId';
     fetcher.mockImplementation(
       async (url: string, _timeoutMs: number, _ctx: unknown, init?: RequestInit) => {
         const u = new URL(String(url));
@@ -917,7 +1078,7 @@ describe('brapi_find_studies variables (#130)', () => {
         } else {
           expect(u.pathname).toBe('/brapi/v2/studies');
           requests.push({ method, params: u.searchParams });
-          variables = u.searchParams.getAll(getKey);
+          variables = u.searchParams.getAll('observationVariableDbId');
           page = Number(u.searchParams.get('page') ?? '0');
           pageSize = Number(u.searchParams.get('pageSize') ?? '10');
         }
@@ -957,10 +1118,10 @@ describe('brapi_find_studies variables (#130)', () => {
 
       expect(result.isError).not.toBe(true);
       expect(structured.appliedFilters).toEqual({
-        seasonDbIds: ['2022'],
-        locationDbIds: ['loc1'],
-        programDbIds: ['p1'],
-        trialDbIds: ['t1'],
+        seasonDbId: '2022',
+        locationDbId: 'loc1',
+        programDbId: 'p1',
+        trialDbId: 't1',
       });
     });
 
@@ -1058,17 +1219,15 @@ describe('brapi_find_studies variables (#130)', () => {
   });
 
   it('warns and keeps every row when the server answers the same total without the filter', async () => {
-    // The spec dialect sends the plural on GET; a server that ignores it widens silently.
     const ctx = await connect(fetcher);
     const requests = serveVariableStudies(testServerStudies(), TEST_SERVER_RECORDED, {
-      getKey: 'observationVariableDbIds',
       ignoreVariables: true,
     });
 
     const { structured, text } = await callContract(ctx, { variables: ['variable1'] });
 
     expect(ids(structured)).toEqual(['study1', 'study2', 'study3']);
-    expect(requests[0]?.params.getAll('observationVariableDbIds')).toEqual(['variable1']);
+    expect(requests[0]?.params.getAll('observationVariableDbId')).toEqual(['variable1']);
     expect(structured.warnings).toEqual([variableWarning]);
     expect(text).toContain(`- ${variableWarning}`);
   });

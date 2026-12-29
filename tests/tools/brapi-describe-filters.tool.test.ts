@@ -10,6 +10,20 @@ import { describe, expect, it } from 'vitest';
 import { brapiDescribeFilters } from '@/mcp-server/tools/definitions/brapi-describe-filters.tool.js';
 
 describe('brapi_describe_filters tool', () => {
+  it.each([
+    ['studies', 'trialDbIds', 'GET trialDbId, POST search trialDbIds'],
+    ['images', 'imageFileNames', 'POST search only'],
+    ['images', 'imageNames', 'GET imageName,'],
+    ['locations', 'countryCodes', 'POST search only'],
+    ['observations', 'observationLevels', 'GET observationUnitLevelName,'],
+  ])('labels %s %s routes on both surfaces', async (endpoint, key, route) => {
+    const result = await brapiDescribeFilters.handler(
+      brapiDescribeFilters.input.parse({ endpoint }),
+      createMockContext({ errors: brapiDescribeFilters.errors }),
+    );
+    expect(result.filters.find((f) => f.name === key)?.description).toContain(route);
+    expect((brapiDescribeFilters.format!(result)[0] as { text: string }).text).toContain(route);
+  });
   it('returns the studies filter catalog with pagination filters included', async () => {
     const ctx = createMockContext({ errors: brapiDescribeFilters.errors });
     const result = await brapiDescribeFilters.handler(

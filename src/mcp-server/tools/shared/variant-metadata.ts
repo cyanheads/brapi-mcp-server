@@ -11,14 +11,18 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import type { BrapiClient } from '@/services/brapi-client/index.js';
 import type { BrapiDialect } from '@/services/brapi-dialect/index.js';
+import { supportsMethod } from '@/services/capability-registry/supports-method.js';
+import type { CapabilityProfile } from '@/services/capability-registry/types.js';
 import type { RegisteredServer } from '@/services/server-registry/index.js';
 import {
   asString,
-  type BrapiListResult,
   buildRequestOptions,
-  extractRows,
+  extractListRows,
+  findPageWalk,
+  pageWarning,
 } from './find-helpers.js';
-import { paginationBound } from './pagination.js';
+import { genotypeSearchPages } from './genotype-calls.js';
+import { PageWalk } from './pagination.js';
 
 /** Per-variant coordinate metadata used to populate VCF/PLINK position columns. */
 export interface VariantMeta {
@@ -39,6 +43,7 @@ interface CollectVariantMetadataArgs {
   ctx: Context;
   dialect: BrapiDialect;
   neededIds: Set<string>;
+  supported?: CapabilityProfile['supported'];
   variantSetDbId: string;
   warnings: string[];
 }
@@ -56,18 +61,26 @@ export async function collectVariantMetadata(
   const { client, connection, dialect, variantSetDbId, neededIds, ctx, warnings } = args;
   const meta = new Map<string, VariantMeta>();
   try {
-    const adapted = dialect.adaptGetFilters('variants', { variantSetDbIds: [variantSetDbId] });
-    if (adapted.dropped.length > 0 && Object.keys(adapted.filters).length === 0) {
+    const body = { variantSetDbIds: [variantSetDbId] };
+    const adapted = dialect.adaptGetFilters('variants', body);
+    const search =
+      !supportsMethod(args.supported?.variants, 'GET') &&
+      supportsMethod(args.supported?.['search/variants'], 'POST') &&
+      !dialect.disabledSearchEndpoints?.has('variants')
+        ? genotypeSearchPages(args, 'variants', body, VARIANT_METADATA_PAGE_SIZE)
+        : undefined;
+    if (!search && adapted.dropped.length > 0 && Object.keys(adapted.filters).length === 0) {
       warnings.push(
         `Variant metadata pull skipped: dialect '${dialect.id}' dropped the variantSetDbId filter on /variants. CHROM/POS/REF/ALT use placeholders.`,
       );
       return meta;
     }
 
-    let page = 0;
-    let totalPages = 1;
+    const advance = findPageWalk('variants', new PageWalk(), VARIANT_METADATA_PAGE_SIZE);
     let scanned = 0;
-    while (page < totalPages && !ctx.signal.aborted) {
+    for (let page = 0; meta.size < neededIds.size; page++) {
+      if (ctx.signal.aborted)
+        throw requestCancelled('Genotype matrix export cancelled by the caller.');
       if (scanned >= MAX_VARIANT_METADATA_ROWS) {
         // Placeholders for unscanned variants look like coordinates the server
         // lacks, so say how many the cap left uncovered.
@@ -76,31 +89,50 @@ export async function collectVariantMetadata(
         );
         break;
       }
-      const opts = buildRequestOptions(connection, {
-        ...(adapted.filters as Record<
-          string,
-          string | number | boolean | readonly (string | number)[] | undefined
-        >),
-        pageSize: VARIANT_METADATA_PAGE_SIZE,
-        page,
-      });
-      const envelope = await client.get<
-        BrapiListResult<Record<string, unknown>> | Record<string, unknown>[]
-      >(connection.baseUrl, '/variants', ctx, opts);
-      const rows = extractRows<Record<string, unknown>>(envelope.result);
+      const envelope = search
+        ? await search(page)
+        : await client.get(
+            connection.baseUrl,
+            '/variants',
+            ctx,
+            buildRequestOptions(connection, {
+              ...(adapted.filters as Record<
+                string,
+                string | number | boolean | readonly (string | number)[] | undefined
+              >),
+              pageSize: VARIANT_METADATA_PAGE_SIZE,
+              page,
+            }),
+          );
+      const rows = extractListRows(envelope.result);
+      if (ctx.signal.aborted)
+        throw requestCancelled('Genotype matrix export cancelled by the caller.');
+      if (!rows) {
+        warnings.push(
+          `Variant metadata scan stopped at page ${page} because the server did not return a list of variants. Uncovered variants use placeholders.`,
+        );
+        break;
+      }
+      const step = advance(page, rows, envelope.metadata?.pagination);
+      if (step !== 'last' && step !== 'more') {
+        warnings.push(
+          `Variant metadata scan stopped because ${pageWarning(page, step)}. Uncovered variants use placeholder coordinates and allele labels.`,
+        );
+        break;
+      }
+      const exceedsLimit = rows.length > MAX_VARIANT_METADATA_ROWS - scanned;
       for (const r of rows) {
+        if (scanned >= MAX_VARIANT_METADATA_ROWS) break;
         scanned++;
         const vid = asString(r.variantDbId);
         if (!vid || !neededIds.has(vid)) continue;
         meta.set(vid, extractVariantMeta(r));
+        if (meta.size === neededIds.size) break;
       }
-      totalPages = paginationBound(envelope.metadata?.pagination?.totalPages) ?? page + 1;
-      page++;
-      if (meta.size === neededIds.size) break;
-      if (rows.length < VARIANT_METADATA_PAGE_SIZE) break;
+      if (step === 'last' && !exceedsLimit) break;
     }
-  } catch {
-    if (ctx.signal.aborted)
+  } catch (err) {
+    if (ctx.signal.aborted || (err instanceof Error && err.name === 'AbortError'))
       throw requestCancelled('Genotype matrix export cancelled by the caller.');
     warnings.push(
       'Variant metadata could not be fully retrieved. Coordinates and allele labels use fallbacks where metadata is missing.',

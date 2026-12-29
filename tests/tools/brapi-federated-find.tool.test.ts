@@ -10,7 +10,7 @@ import {
   DEFAULT_CANVAS_REGISTRY_OPTIONS,
   DuckdbProvider,
 } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiFederatedFind } from '@/mcp-server/tools/definitions/brapi-federated-find.tool.js';
@@ -51,11 +51,13 @@ describe('brapi_federated_find', () => {
             envelope({
               serverName:
                 new URL(url).hostname === 'cassava.example.org' ? 'CassavaBase' : 'BrAPI Demo',
-              calls: ['studies', 'germplasm', 'observations'].map((service) => ({
-                service,
-                methods: ['GET'],
-                versions: ['2.1'],
-              })),
+              calls: ['studies', 'germplasm', 'observations', 'observationunits'].map(
+                (service) => ({
+                  service,
+                  methods: ['GET'],
+                  versions: ['2.1'],
+                }),
+              ),
             }),
           )
         : jsonResponse(envelope({ data: [] }, { totalCount: 0 })),
@@ -190,6 +192,35 @@ describe('brapi_federated_find', () => {
     ]);
   });
 
+  it('retains SGN candidate coverage and alias-qualified matches across a federation', async () => {
+    const ctx = await connect('cassava', 'west');
+    fetcher.mockImplementation(async (url) => {
+      const u = new URL(url);
+      const initial =
+        u.hostname === 'cassava.example.org' &&
+        !u.searchParams.has('germplasmName') &&
+        !u.searchParams.has('synonym');
+      const data = initial
+        ? [{ germplasmDbId: 'other' }]
+        : [{ germplasmDbId: '1', germplasmName: 'Café_8' }];
+      return jsonResponse(envelope({ data }, { totalCount: initial ? 85000 : 1 }));
+    });
+    const result = await call(ctx, {
+      aliases: ['cassava', 'west'],
+      query: { entity: 'germplasm', filters: { text: 'Cafe8' } },
+    });
+    expect(result.structuredContent).toMatchObject({
+      complete: false,
+      mergedCount: 2,
+      coverage: [
+        { alias: 'cassava', status: 'partial', matchedCount: 1, rowsScanned: 2 },
+        { alias: 'west', status: 'complete', matchedCount: 1, rowsScanned: 1 },
+      ],
+    });
+    expect(JSON.stringify(result.content)).toContain('Café_8');
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
   it('counts a row overlapping GET branches returned once in rowsScanned (#123)', async () => {
     const ctx = await connect('cassava');
     fetcher.mockImplementation(async () =>
@@ -205,6 +236,38 @@ describe('brapi_federated_find', () => {
       results: [{ sources: [{ alias: 'cassava', dbId: 'shared' }] }],
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves the partial source and retries only the missing observation scopes', async () => {
+    const ctx = await connect('cassava', 'west');
+    fetcher.mockImplementation(async (url) => {
+      const u = new URL(String(url));
+      if (u.searchParams.get('studyDbId') === 'bad' && u.hostname === 'cassava.example.org')
+        throw timeout('unavailable');
+      const data =
+        u.hostname === 'cassava.example.org'
+          ? [{ studyDbId: 's', observations: [{ observationDbId: 'o', value: '0' }] }]
+          : [];
+      return jsonResponse(envelope({ data }, { totalCount: data.length }));
+    });
+    const aliases = ['cassava', 'west'];
+    const result = await call(ctx, {
+      aliases,
+      query: { entity: 'observations', filters: { studies: ['s', 'bad'] } },
+    });
+    expect(result.structuredContent).toMatchObject({
+      complete: false,
+      coverage: [
+        { alias: 'cassava', status: 'partial', matchedCount: 1 },
+        { alias: 'west', status: 'complete' },
+      ],
+    });
+    expect(JSON.stringify(result.content)).toContain('bad');
+    const invalid = await call(ctx, {
+      aliases,
+      query: { entity: 'observations', filters: { timestampFrom: '2024-02-30' } },
+    });
+    expect(invalid.isError).toBe(true);
   });
 
   it('uses observation preflight and returns only the collected row from an incomplete source', async () => {
@@ -386,7 +449,7 @@ describe('brapi_federated_find studies variables (#130)', () => {
     fetcher.mockImplementation(async (url: string) => {
       const u = new URL(url);
       const filtered =
-        u.hostname === 'east.example.org' && u.searchParams.has('observationVariableDbIds');
+        u.hostname === 'east.example.org' && u.searchParams.has('observationVariableDbId');
       const data = filtered ? rows.slice(0, 1) : rows;
       return jsonResponse(envelope({ data }, { totalCount: data.length }));
     });
@@ -418,7 +481,7 @@ describe('brapi_federated_find studies variables (#130)', () => {
     const sentVariables = fetcher.mock.calls
       .map(([url]) => new URL(String(url)))
       .filter((u) => u.searchParams.get('pageSize') !== '1')
-      .map((u) => [u.hostname, u.searchParams.getAll('observationVariableDbIds')]);
+      .map((u) => [u.hostname, u.searchParams.getAll('observationVariableDbId')]);
     expect(sentVariables).toEqual(
       expect.arrayContaining([
         ['east.example.org', ['v1']],

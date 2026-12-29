@@ -16,7 +16,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
-import { joinWithinBudget, MAX_LIST_LINE } from '../shared/find-helpers.js';
+import { joinWithinBudget, MAX_LIST_LINE, NonBlankString } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
 
 const ColumnSchema = z.object({
@@ -54,11 +54,9 @@ const OutputSchema = z.object({
 });
 
 const InputSchema = z.object({
-  dataframe: z
-    .string()
-    .min(1)
-    .optional()
-    .describe('When set, return only the named dataframe. Omit to list all dataframes.'),
+  dataframe: NonBlankString.optional().describe(
+    'When set, return only the named dataframe. Omit to list all dataframes.',
+  ),
 });
 
 export const brapiDataframeDescribe = tool('brapi_dataframe_describe', {

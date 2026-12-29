@@ -11,13 +11,23 @@ import type { ResolvedAuth } from '@/services/brapi-client/index.js';
 
 export type AuthMode = 'none' | 'sgn' | 'oauth2' | 'api_key' | 'bearer';
 
+/** The header a connection logs in with. */
+export interface ConnectionLogin extends ResolvedAuth {
+  /**
+   * Digest naming the login behind an exchanged token. Every exchange returns
+   * another token, so data cached for the connection is kept under this and not
+   * under the header value. See `connectionCacheKey`.
+   */
+  loginId?: string;
+}
+
 export interface RegisteredServer {
   alias: string;
   authMode: AuthMode;
   baseUrl: string;
   registeredAt: string;
   /** Resolved header to attach to outbound requests. Omitted for `none`. */
-  resolvedAuth?: ResolvedAuth;
+  resolvedAuth?: ConnectionLogin;
 }
 
 /**
