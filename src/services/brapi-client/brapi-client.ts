@@ -12,6 +12,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   forbidden,
+  invalidRequest,
   JsonRpcErrorCode,
   McpError,
   notFound,
@@ -23,9 +24,21 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { FetchWithTimeoutOptions, RetryAttempt } from '@cyanheads/mcp-ts-core/utils';
-import { defaultIsTransient, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  defaultIsTransient,
+  fetchWithTimeout,
+  sanitization,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
-import { callDeadlineAt, callDeadlineExceeded, UPSTREAM_TIMEOUT_HINT } from './call-deadline.js';
+import {
+  CALL_DEADLINE_REASON,
+  callDeadlineAt,
+  callDeadlineExceeded,
+  UPSTREAM_TIMEOUT_HINT,
+} from './call-deadline.js';
+import { sendBody } from './send-body.js';
+import { statusMessage } from './status-message.js';
 import type {
   BinaryResponse,
   BrapiEnvelope,
@@ -46,8 +59,33 @@ export type Fetcher = (
   options?: FetchWithTimeoutOptions,
 ) => Promise<Response>;
 
-const defaultFetcher: Fetcher = (url, timeoutMs, context, options) =>
-  fetchWithTimeout(url, timeoutMs, context, options);
+/** Writes ask for `redirect: 'manual'`, so {@link sendBody} decides where their body may go. */
+const defaultFetcher: Fetcher = (url, timeoutMs, context, options) => {
+  const { body, method, redirect, ...rest } = options ?? {};
+  return redirect === 'manual' &&
+    typeof body === 'string' &&
+    (method === 'POST' || method === 'PUT')
+    ? sendBody(url, timeoutMs, context, { ...rest, method, body }, 'without-login')
+    : fetchWithTimeout(url, timeoutMs, context, options);
+};
+
+/**
+ * What is known about the rows of a write that failed, as `data.outcome` on the
+ * error: `not_sent` stored nothing, `unconfirmed` may have stored them. A write
+ * the server refused (4xx) carries none.
+ */
+export type WriteOutcome = 'not_sent' | 'unconfirmed';
+
+/** A failed response cannot establish whether the create was committed. */
+export const CHECK_STUDY_HINT =
+  'The observations may have been stored. Check the study before resubmitting any missing rows.';
+
+/** An update names the record it writes, so a second one changes nothing more. */
+export const RESEND_UPDATES_HINT =
+  'Sending the same updates again is safe. Check the study for the new values if it keeps failing.';
+
+export const NOT_SENT_HINT =
+  'Nothing was stored. Submit these rows again once the server can be reached, or ask the operator to check the base URL configured for this alias.';
 
 export class BrapiClient {
   constructor(
@@ -168,8 +206,7 @@ export class BrapiClient {
 
   /**
    * POST /{path} with a JSON body. Used for write endpoints (e.g. creating
-   * observations). Same retry + classification policy as `get()`. The body is
-   * serialized as JSON and `Content-Type: application/json` is forced.
+   * observations). Send once even when a retry budget is configured.
    */
   post<T>(
     baseUrl: string,
@@ -195,7 +232,14 @@ export class BrapiClient {
     return this.sendJson<T>('PUT', baseUrl, path, body, ctx, options);
   }
 
-  private sendJson<T>(
+  /**
+   * A create is sent once and an update may be retried. A 2xx envelope is
+   * success for an update whatever it holds, while a create has to return rows.
+   * Any other end but a refusal (4xx) or a cancellation rejects with
+   * `data.outcome` ({@link WriteOutcome}), since the caller has to know whether
+   * the rows can have been stored.
+   */
+  private async sendJson<T>(
     method: 'POST' | 'PUT',
     baseUrl: string,
     path: string,
@@ -203,23 +247,54 @@ export class BrapiClient {
     ctx: Context,
     options: BrapiRequestOptions = {},
   ): Promise<BrapiEnvelope<T>> {
-    return this.withBudget(`${method} ${path}`, ctx, options, async ({ signal }) => {
-      const response = await this.doFetch(
-        this.buildUrl(baseUrl, path, options.params),
+    const operation = `${method} ${path}`;
+    const url = this.buildUrl(baseUrl, path, options.params);
+    const init = {
+      method,
+      headers: { ...this.buildHeaders(options.auth), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'manual' as const,
+    };
+    /** Whether any attempt may have reached the server, not just the last one. */
+    let sent = false;
+    try {
+      return await this.withBudget(
+        operation,
         ctx,
-        {
-          method,
-          headers: {
-            ...this.buildHeaders(options.auth),
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-          signal,
+        method === 'POST' ? { ...options, retryMaxAttempts: 0 } : options,
+        async ({ signal }) => {
+          let response: Response;
+          try {
+            response = await this.doFetch(url, ctx, { ...init, signal }, options.timeoutMs);
+          } catch (error) {
+            sent ||= !(error instanceof McpError && error.data?.sent === false);
+            throw error;
+          }
+          sent = true;
+          if (response.redirected) {
+            // Read by a later GET, which only a 303 leads to. It says nothing about the rows.
+            await response.body?.cancel();
+            throw invalidRequest('The write was answered with a redirect.', { status: 303 });
+          }
+          const envelope = await this.parseEnvelope<T>(response);
+          if (method === 'POST' && !holdsRows(envelope)) {
+            throw validationError('BrAPI returned an invalid observation write response.', {
+              httpStatus: response.status,
+            });
+          }
+          return envelope;
         },
-        options.timeoutMs,
       );
-      return this.parseEnvelope<T>(response);
-    });
+    } catch (error) {
+      const cancelled =
+        ctx.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError') ||
+        (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled);
+      if (cancelled) throw error;
+      throw sent
+        ? sentWriteFailure(method, error)
+        : unsentWriteFailure(operation, error, this.serverConfig.callDeadlineMs);
+    }
   }
 
   /**
@@ -335,6 +410,7 @@ export class BrapiClient {
     const deadlineMs = callBound ? callRemainingMs : (options.deadlineMs as number);
     const attemptTimeoutMs = options.timeoutMs ?? this.serverConfig.requestTimeoutMs;
     const isTransient = (error: unknown): boolean => {
+      if (error instanceof Error && error.name === 'AbortError') return false;
       if (!defaultIsTransient(error)) return false;
       if (!isTimeout(error)) return true;
       if (options.retryOnTimeout === false) return false;
@@ -387,13 +463,15 @@ export class BrapiClient {
         ...init,
         signal: init.signal ?? ctx.signal,
         rejectPrivateIPs: !this.serverConfig.allowPrivateIps,
+        // Capture the whole diagnostic within the framework's error scan budget.
+        errorBodyLimit: 16_384,
         // Every singleton caller catches the not-found and reports it as an
         // absent record, so a 404 here is an outcome, not an incident — log it
         // at debug. The mapped McpError is thrown either way.
         ...(singleton ? { expectedStatuses: [404] } : {}),
       });
     } catch (err) {
-      reclassifyHttpError(err, singleton);
+      reclassifyHttpError(err, singleton, init.headers);
       throw err;
     }
   }
@@ -436,13 +514,12 @@ export class BrapiClient {
     } catch (cause) {
       throw serviceUnavailable(
         'BrAPI returned non-JSON response',
-        { bodyPreview: text.slice(0, 500), httpStatus: response.status },
+        { httpStatus: response.status },
         { cause },
       );
     }
     if (!isEnvelope(parsed)) {
       throw validationError('BrAPI response did not match v2 envelope shape', {
-        received: parsed,
         httpStatus: response.status,
       });
     }
@@ -464,36 +541,162 @@ export class BrapiClient {
  * through that just delays the inevitable "not found" outcome. Network-level
  * errors, which have no `status`, pass through untouched.
  */
-function reclassifyHttpError(err: unknown, singleton: boolean = false): void {
+function reclassifyHttpError(
+  err: unknown,
+  singleton: boolean,
+  headers: RequestInit['headers'],
+): void {
   if (!(err instanceof McpError)) return;
   const status = extractHttpStatus(err);
   if (status === undefined || status < 400) return;
-  const data = asRecord(err.data) ?? {};
+  const upstreamMessage = statusMessage(err.data?.body, headers);
+  const data = { ...err.data, ...(upstreamMessage && { upstreamMessage }) };
+  const message = upstreamMessage ? `${err.message} — ${upstreamMessage}` : err.message;
+  const options = { cause: err };
   if (status >= 500) {
     if (singleton && err.code === JsonRpcErrorCode.ServiceUnavailable) {
       throw notFound(
-        err.message,
+        message,
         { ...data, reason: 'upstream_not_found', upstreamStatus: status },
         { cause: err },
       );
     }
-    return;
+    throw new McpError(err.code, message, data, options);
   }
-  if (err.code === JsonRpcErrorCode.Timeout) return;
-  const options = { cause: err };
+  if (err.code === JsonRpcErrorCode.Timeout) throw new McpError(err.code, message, data, options);
   if (status === 429) {
-    throw rateLimited(err.message, { ...data, reason: 'upstream_rate_limited' }, options);
+    throw rateLimited(message, { ...data, reason: 'upstream_rate_limited' }, options);
   }
   if (status === 401) {
-    throw unauthorized(err.message, { ...data, reason: 'upstream_unauthorized' }, options);
+    throw unauthorized(message, { ...data, reason: 'upstream_unauthorized' }, options);
   }
   if (status === 403) {
-    throw forbidden(err.message, { ...data, reason: 'upstream_forbidden' }, options);
+    throw forbidden(message, { ...data, reason: 'upstream_forbidden' }, options);
   }
   if (status === 404) {
-    throw notFound(err.message, { ...data, reason: 'upstream_not_found' }, options);
+    throw notFound(message, { ...data, reason: 'upstream_not_found' }, options);
   }
-  throw validationError(err.message, { ...data, reason: 'upstream_bad_request' }, options);
+  throw validationError(message, { ...data, reason: 'upstream_bad_request' }, options);
+}
+
+/** No attempt's body left, so the rows are certainly not stored. */
+function unsentWriteFailure(operation: string, error: unknown, callDeadlineMs: number): McpError {
+  const outcome: WriteOutcome = 'not_sent';
+  if (isPrivateAddressBlocked(error)) {
+    const { sent: _mark, ...data } = error.data ?? {};
+    return new McpError(error.code, error.message, { ...data, outcome }, { cause: error });
+  }
+  if (error instanceof McpError && error.data?.reason === CALL_DEADLINE_REASON) {
+    const late = callDeadlineExceeded(operation, callDeadlineMs, { sent: false }, error);
+    return new McpError(late.code, late.message, { ...late.data, outcome }, { cause: error });
+  }
+  const network = networkCode(error);
+  return new McpError(
+    isTimeout(error) ? JsonRpcErrorCode.Timeout : JsonRpcErrorCode.ServiceUnavailable,
+    `${operation} was not sent: no connection to the BrAPI server could be made${network ? ` (${network})` : ''}. None of the rows were stored.`,
+    {
+      outcome,
+      ...(network && { networkCode: network }),
+      reason: 'write_not_sent',
+      recovery: { hint: NOT_SENT_HINT },
+    },
+    { cause: error },
+  );
+}
+
+/** A refusal passes through. Anything else leaves open whether the rows were stored. */
+function sentWriteFailure(method: 'POST' | 'PUT', error: unknown): unknown {
+  const known = error instanceof McpError ? error : undefined;
+  const data = known?.data ?? {};
+  const status = typeof data.status === 'number' ? data.status : undefined;
+  if (
+    (status !== undefined && status >= 400 && status < 500) ||
+    known?.code === JsonRpcErrorCode.Forbidden ||
+    known?.code === JsonRpcErrorCode.Unauthorized
+  )
+    return error;
+
+  const create = method === 'POST';
+  const deadline = data.reason === CALL_DEADLINE_REASON;
+  const upstreamMessage =
+    typeof data.upstreamMessage === 'string' ? data.upstreamMessage : undefined;
+  const network = networkCode(error);
+  const outcome: WriteOutcome = 'unconfirmed';
+  return new McpError(
+    isTimeout(error) ? JsonRpcErrorCode.Timeout : JsonRpcErrorCode.ServiceUnavailable,
+    [
+      `${method} could not be confirmed. The ${create ? 'observations' : 'updates'} may have been stored.`,
+      (known && answerSeen(known, status)) ?? (network && `The connection failed (${network}).`),
+      upstreamMessage && asSentences(upstreamMessage),
+    ]
+      .filter(Boolean)
+      .join(' '),
+    {
+      ...(deadline && data),
+      ...(status !== undefined && { status }),
+      ...(network && { networkCode: network }),
+      ...(upstreamMessage && { upstreamMessage }),
+      outcome,
+      ...(create
+        ? { retryable: false, recovery: { hint: CHECK_STUDY_HINT } }
+        : {
+            ...(typeof data.retryAfter === 'number' && { retryAfter: data.retryAfter }),
+            ...(data.retryable === false && { retryable: false }),
+            recovery: { hint: RESEND_UPDATES_HINT },
+          }),
+      reason: deadline
+        ? CALL_DEADLINE_REASON
+        : create
+          ? 'create_outcome_unknown'
+          : 'update_outcome_unknown',
+    },
+    { cause: error },
+  );
+}
+
+/** One sentence on the answer, or the lack of one, to a write whose outcome is unknown. */
+function answerSeen(error: McpError, status: number | undefined): string | undefined {
+  const { reason, httpStatus, retryAttempts } = error.data ?? {};
+  if (reason === CALL_DEADLINE_REASON) return error.message;
+  const attempts =
+    typeof retryAttempts === 'number' && retryAttempts > 1
+      ? ` after ${retryAttempts} attempts`
+      : '';
+  if (status !== undefined)
+    return status < 400
+      ? `The server answered with a redirect (HTTP ${status}) instead of a result.`
+      : `HTTP ${status}${attempts}.`;
+  if (httpStatus !== undefined) return asSentences(error.message);
+  return isTimeout(error) ? `The server did not answer in time${attempts}.` : undefined;
+}
+
+/** The runtime's code for a network failure, from the innermost cause that has one. */
+function networkCode(error: unknown): string | undefined {
+  let code: string | undefined;
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if ('code' in cause && typeof cause.code === 'string') code = cause.code;
+  }
+  return code;
+}
+
+/** Messages held one per line, as sentences that other text can follow. */
+export function asSentences(messages: string): string {
+  return messages
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => (/[.!?]$/.test(line) ? line : `${line}.`))
+    .join(' ');
+}
+
+/** Whether a create's answer lists records, the evidence that it stored them. */
+function holdsRows(envelope: BrapiEnvelope<unknown>): boolean {
+  const rows = Array.isArray(envelope.result) ? envelope.result : asRecord(envelope.result)?.data;
+  return (
+    asRecord(envelope.metadata) !== undefined &&
+    Array.isArray(rows) &&
+    rows.every((row) => asRecord(row) !== undefined)
+  );
 }
 
 function isTimeout(error: unknown): error is McpError {
@@ -643,6 +846,8 @@ function sleep(ms: number, ctx: Context): Promise<void> {
 let _client: BrapiClient | undefined;
 
 export function initBrapiClient(serverConfig: ServerConfig, fetcher?: Fetcher): void {
+  // The HTTP helper captures a diagnostic under both names before mapping the error.
+  sanitization.setSensitiveFields(['body', 'responseBody']);
   _client = new BrapiClient(serverConfig, fetcher);
 }
 

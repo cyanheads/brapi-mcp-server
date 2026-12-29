@@ -15,13 +15,16 @@ import {
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { sanitization } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ServerConfig, ServerConfigSchema } from '@/config/server-config.js';
 import {
   BrapiClient,
   CALL_DEADLINE_MS,
   type Fetcher,
+  initBrapiClient,
   type ResolvedAuth,
+  resetBrapiClient,
 } from '@/services/brapi-client/index.js';
 
 const BASE_URL = 'https://brapi.example.org/brapi/v2';
@@ -93,6 +96,24 @@ describe('BrapiClient', () => {
   });
 
   describe('production fetch classification and retries', () => {
+    it('redacts captured HTTP bodies in fetch and nested error logs without hiding status codes', () => {
+      initBrapiClient(baseConfig);
+      try {
+        const sanitized = sanitization.sanitizeForLogging({
+          responseBody: 'private',
+          errorData: {
+            body: 'private',
+            responseBody: 'private',
+            status: 400,
+            authorization: 'private',
+          },
+        });
+        expect(sanitized).toMatchObject({ errorData: { status: 400 } });
+        expect(JSON.stringify(sanitized)).not.toContain('private');
+      } finally {
+        resetBrapiClient();
+      }
+    });
     it('maps an HTTP 500 singleton to NotFound without retrying', async () => {
       const network = vi.fn().mockResolvedValue(new Response('unknown study', { status: 500 }));
       vi.stubGlobal('fetch', network);
@@ -182,6 +203,307 @@ describe('BrapiClient', () => {
     function productionClient(retryMaxAttempts = 2) {
       return new BrapiClient({ ...baseConfig, allowPrivateIps: true, retryMaxAttempts });
     }
+
+    it.each(['put', 'postSearch'] as const)('keeps bounded retries on %s', async (method) => {
+      failThenSucceed(503, 1);
+      await productionClient()[method](
+        origin,
+        method === 'put' ? '/observations' : 'variables',
+        {},
+        createMockContext(),
+      );
+      expect(hits).toHaveLength(2);
+    });
+
+    it.each([503, 504, 303, 'disconnect', 'empty', 'html', 'invalid', 'wrong shape'])(
+      'does not replay a create after %s',
+      async (outcome) => {
+        respond = (_req, res) => {
+          if (hits.length > 1) return void res.end(JSON.stringify(envelope({ data: [] })));
+          if (outcome === 'disconnect') return void res.destroy();
+          if (outcome === 303) return void res.writeHead(303, { location: '/other' }).end();
+          if (typeof outcome === 'number')
+            return void res
+              .writeHead(outcome)
+              .end(JSON.stringify({ metadata: { status: [{ message: 'Service busy' }] } }));
+          res.end(
+            outcome === 'empty'
+              ? ''
+              : outcome === 'html'
+                ? '<html>private</html>'
+                : JSON.stringify(
+                    outcome === 'invalid' ? { private: 1 } : envelope({ data: 'bad' }),
+                  ),
+          );
+        };
+        const error = await productionClient()
+          .post(origin, '/observations', [], createMockContext(), { retryMaxAttempts: 4 })
+          .catch((e: unknown) => e);
+        expect(hits).toHaveLength(1);
+        expect(error).toMatchObject({
+          message: expect.stringContaining('may have been stored'),
+          data: {
+            reason: 'create_outcome_unknown',
+            retryable: false,
+            recovery: { hint: expect.stringContaining('Check the study') },
+          },
+        });
+        if (outcome === 503)
+          expect(error).toMatchObject({ data: { status: 503, upstreamMessage: 'Service busy' } });
+      },
+    );
+
+    it('reports the rows a create stored at the address a 307 names', async () => {
+      respond = (req, res) => {
+        if (req.url === '/observations')
+          return void res.writeHead(307, { location: '/moved' }).end();
+        res.end(JSON.stringify(envelope({ data: [{ observationDbId: 'new1' }] })));
+      };
+      const created = await productionClient().post(
+        origin,
+        '/observations',
+        [{ value: '1' }],
+        createMockContext(),
+      );
+      expect(created.result).toEqual({ data: [{ observationDbId: 'new1' }] });
+      expect(hits).toEqual([
+        { method: 'POST', path: '/observations' },
+        { method: 'POST', path: '/moved' },
+      ]);
+    });
+
+    describe('what a failed write says about the rows', () => {
+      const write = (method: 'post' | 'put', client = productionClient()) =>
+        client[method](origin, '/observations', { o1: {} }, createMockContext()).catch(
+          (e: unknown) => e,
+        );
+      const status = (message: string) =>
+        JSON.stringify({ metadata: { status: [{ message }] }, result: null });
+
+      it.each([
+        ['null', 200, { metadata: {}, result: null }],
+        ['one record', 200, { metadata: {}, result: { observationDbId: 'o1' } }],
+        ['a receipt', 202, { metadata: {}, result: { searchResultsDbId: 'x' } }],
+        ['rows under null metadata', 200, { metadata: null, result: { data: [] } }],
+      ])('takes a 2xx answer to an update as success when it holds %s', async (_l, code, body) => {
+        respond = (_req, res) => {
+          res.writeHead(code).end(JSON.stringify(body));
+        };
+        expect(await write('put')).toEqual(body);
+        expect(hits).toHaveLength(1);
+        expect(await write('post')).toMatchObject({ data: { reason: 'create_outcome_unknown' } });
+      });
+
+      it.each([
+        ['an empty body', '', 'empty response body', 1],
+        ['a page', '<html>private</html>', 'non-JSON', 3],
+        ['no envelope', '{"private":1}', 'envelope', 1],
+      ])(
+        'reports an update answered 200 with %s as unconfirmed',
+        async (_l, body, says, attempts) => {
+          respond = (_req, res) => void res.end(body);
+          const error = await write('put');
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: expect.stringMatching(new RegExp(`PUT could not be confirmed.*${says}`)),
+            data: {
+              outcome: 'unconfirmed',
+              reason: 'update_outcome_unknown',
+              recovery: { hint: expect.stringContaining('Sending the same updates again is safe') },
+            },
+          });
+          expect(
+            JSON.stringify([(error as McpError).message, (error as McpError).data]),
+          ).not.toContain('private');
+          expect(hits).toHaveLength(attempts);
+        },
+      );
+
+      it.each(['post', 'put'] as const)(
+        'never confirms or repeats a %s answered with a redirect to another page',
+        async (method) => {
+          respond = (_req, res) => void res.writeHead(303, { location: '/list' }).end();
+          expect(await write(method)).toMatchObject({
+            message: expect.stringContaining('HTTP 303'),
+            data: {
+              outcome: 'unconfirmed',
+              status: 303,
+              reason: method === 'post' ? 'create_outcome_unknown' : 'update_outcome_unknown',
+            },
+          });
+          expect(hits).toHaveLength(1);
+        },
+      );
+
+      it('keeps the retries, message and wait of an update the server kept failing', async () => {
+        respond = (_req, res) => {
+          res.writeHead(503, { 'Retry-After': '0' }).end(status('Database busy'));
+        };
+        expect(await write('put')).toMatchObject({
+          message:
+            'PUT could not be confirmed. The updates may have been stored. HTTP 503 after 3 attempts. Database busy.',
+          data: {
+            reason: 'update_outcome_unknown',
+            retryAfter: 0,
+            status: 503,
+            upstreamMessage: 'Database busy',
+          },
+        });
+        expect(hits).toHaveLength(3);
+      });
+
+      it.each(['post', 'put'] as const)(
+        'says no row of a %s was sent when the connection is refused',
+        async (method) => {
+          await new Promise((done) => server.close(done));
+          const error = await write(method);
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: expect.stringMatching(/was not sent.*ECONNREFUSED.*None of the rows/),
+            data: {
+              outcome: 'not_sent',
+              networkCode: 'ECONNREFUSED',
+              reason: 'write_not_sent',
+            },
+          });
+          expect((error as McpError).message).not.toContain('may have been stored');
+          expect(hits).toHaveLength(0);
+        },
+      );
+
+      it('does not call an update unsent when only its last attempt never connected', async () => {
+        respond = (_req, res) => {
+          res.writeHead(503, { Connection: 'close' }).end(status('Database busy'));
+          server.close();
+        };
+        expect(await write('put')).toMatchObject({
+          message: expect.stringContaining('ECONNREFUSED'),
+          data: { outcome: 'unconfirmed', reason: 'update_outcome_unknown' },
+        });
+        expect(hits).toHaveLength(1);
+      });
+
+      it.each(['post', 'put'] as const)(
+        'leaves a %s open when the connection breaks after the rows left',
+        async (method) => {
+          respond = (_req, res) => void res.destroy();
+          expect(await write(method, productionClient(0))).toMatchObject({
+            message: expect.stringMatching(
+              /may have been stored\. The connection failed \(\w+\)\./,
+            ),
+            data: { outcome: 'unconfirmed' },
+          });
+          expect(hits).toHaveLength(1);
+        },
+      );
+
+      it.each(['post', 'put'] as const)(
+        'says a %s the call deadline kept from starting was not sent',
+        async (method) => {
+          const late = createMockContext();
+          const error = await productionClient()
+            [method](
+              origin,
+              '/observations',
+              {},
+              {
+                ...late,
+                timestamp: new Date(Date.now() - CALL_DEADLINE_MS).toISOString(),
+              },
+            )
+            .catch((e: unknown) => e);
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.Timeout,
+            message: expect.stringContaining('was not sent'),
+            data: { outcome: 'not_sent', reason: 'call_deadline_exceeded' },
+          });
+          expect(hits).toHaveLength(0);
+        },
+      );
+    });
+
+    it.each([400, 401, 403, 404, 408, 422, 425, 429, 500, 503, 504])(
+      'keeps safe BrAPI status messages on HTTP %i',
+      async (status) => {
+        respond = (_req, res) => {
+          res.writeHead(status).end(
+            JSON.stringify({
+              metadata: {
+                status: [
+                  { message: 'First *filter*' },
+                  null,
+                  { message: 4 },
+                  { message: '  ' },
+                  { message: '<html>private</html>' },
+                  { message: 'Bearer hidden' },
+                  { message: 'api_key=hidden' },
+                  { message: 'accessToken=hidden' },
+                  { message: 'client_secret=hidden' },
+                  { message: 'sessionId=hidden' },
+                  { message: 'authToken=hidden' },
+                  { message: 'sent privateValue' },
+                  { message: 'https://host/path?secret=hidden' },
+                  { message: 'Second', messageType: 'ERROR' },
+                ],
+              },
+              extra: 'unrelated'.repeat(80),
+            }),
+          );
+        };
+        const error = await productionClient()
+          .get(origin, '/variants', createMockContext(), {
+            auth: { headerName: 'X-Auth', headerValue: 'privateValue' },
+          })
+          .catch((e: unknown) => e);
+        expect(error).toMatchObject({
+          message: expect.stringContaining('First *filter*'),
+          data: { status, upstreamMessage: 'First *filter*\nSecond' },
+        });
+        expect(hits).toHaveLength([408, 425, 429, 500, 503, 504].includes(status) ? 3 : 1);
+        if (status === 503)
+          expect(error).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+      },
+    );
+
+    it.each(['<html>bad</html>', '{"metadata":{"status":{}}}', 'unparseable'])(
+      'ignores invalid diagnostics: %s',
+      async (body) => {
+        respond = (_req, res) => {
+          res.writeHead(400).end(body);
+        };
+        const error = await productionClient()
+          .get(origin, '/variants', createMockContext())
+          .catch((e: unknown) => e);
+        expect(error).toMatchObject({ data: { reason: 'upstream_bad_request' } });
+        expect(error).not.toHaveProperty('data.upstreamMessage');
+      },
+    );
+
+    it.each([400, 403, 429])(
+      'preserves an explicit HTTP %i rejection after just one create attempt',
+      async (status) => {
+        respond = (_req, res) => {
+          res
+            .writeHead(status)
+            .end(JSON.stringify({ metadata: { status: [{ message: 'Request refused' }] } }));
+        };
+        await expect(
+          productionClient().post(origin, '/observations', [], createMockContext()),
+        ).rejects.toMatchObject({
+          data: {
+            status,
+            upstreamMessage: 'Request refused',
+            reason:
+              status === 400
+                ? 'upstream_bad_request'
+                : status === 403
+                  ? 'upstream_forbidden'
+                  : 'upstream_rate_limited',
+          },
+        });
+        expect(hits).toHaveLength(1);
+      },
+    );
 
     const cases: Array<{ status: number; code: JsonRpcErrorCode; reason: string }> = [
       { status: 400, code: JsonRpcErrorCode.ValidationError, reason: 'upstream_bad_request' },
@@ -295,7 +617,91 @@ describe('BrapiClient', () => {
     });
   });
 
+  describe('writes under the private-address guard', () => {
+    const ORIGIN = 'http://8.8.8.8/brapi/v2';
+    /** One scripted answer per request, which reads the body as a server does; nothing leaves the process. */
+    function script(...answers: (Response | Error)[]) {
+      const network = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+        const answer = answers.shift();
+        if (!answer) throw new Error('No scripted answer left');
+        if (answer instanceof Error) throw answer;
+        await new Response(init?.body).arrayBuffer();
+        return answer;
+      });
+      vi.stubGlobal('fetch', network);
+      return network;
+    }
+    const seeOther = (location: string) =>
+      new Response(null, { status: 303, headers: { Location: location } });
+    const write = (method: 'post' | 'put') =>
+      new BrapiClient({ ...baseConfig, retryMaxAttempts: 3 })
+        [method](ORIGIN, '/observations', [], createMockContext())
+        .catch((e: unknown) => e);
+
+    const unrelated = () => jsonResponse(envelope({ data: [{ observationDbId: 'unrelated' }] }));
+    it.each([
+      ['post', 'lists rows', unrelated, '/list'],
+      ['put', 'lists rows', unrelated, '/list'],
+      ['post', 'is out of reach', () => new TypeError('refused'), '/list'],
+      ['post', 'is private', unrelated, 'http://10.0.0.1/list'],
+      ['put', 'is private', unrelated, 'http://10.0.0.1/list'],
+    ] as const)(
+      'proves nothing about a %s when the page a 303 names %s',
+      async (method, _label, page, location) => {
+        const network = script(seeOther(location), page());
+        const error = await write(method);
+        expect(error).toMatchObject({
+          message: expect.stringContaining('may have been stored'),
+          data: {
+            outcome: 'unconfirmed',
+            reason: method === 'post' ? 'create_outcome_unknown' : 'update_outcome_unknown',
+          },
+        });
+        expect(JSON.stringify((error as McpError).data)).not.toContain('unrelated');
+        const sent = network.mock.calls.filter(([, init]) => init?.method !== 'GET');
+        expect(sent).toHaveLength(1);
+      },
+    );
+
+    it('still names a refused address as the reason when no request left', async () => {
+      const network = script();
+      const error = await new BrapiClient(baseConfig)
+        .post('http://10.0.0.1', '/observations', [], createMockContext())
+        .catch((e: unknown) => e);
+      expect(error).toMatchObject({
+        data: { outcome: 'not_sent', reason: 'private_address_blocked' },
+      });
+      expect(network).not.toHaveBeenCalled();
+    });
+  });
+
   describe('get', () => {
+    it('preserves a direct abort instead of reporting uncertain storage', async () => {
+      const aborted = new DOMException('Cancelled', 'AbortError');
+      fetcher.mockRejectedValueOnce(aborted);
+      await expect(client.post(BASE_URL, '/observations', [], createMockContext())).rejects.toBe(
+        aborted,
+      );
+    });
+    it('marks a timed-out create uncertain and preserves caller cancellation', async () => {
+      fetcher.mockRejectedValueOnce(timeout('timeout'));
+      await expect(
+        client.post(BASE_URL, '/observations', [], createMockContext()),
+      ).rejects.toMatchObject({ data: { reason: 'create_outcome_unknown', retryable: false } });
+      const controller = new AbortController();
+      fetcher.mockImplementationOnce(async () => {
+        controller.abort();
+        throw new McpError(JsonRpcErrorCode.RequestCancelled, 'Cancelled');
+      });
+      await expect(
+        client.post(
+          BASE_URL,
+          '/observations',
+          [],
+          createMockContext({ signal: controller.signal }),
+        ),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    });
     it('returns the parsed envelope on 2xx', async () => {
       fetcher.mockResolvedValue(jsonResponse(envelope({ data: [{ studyDbId: 's1' }] })));
       const ctx = createMockContext();
