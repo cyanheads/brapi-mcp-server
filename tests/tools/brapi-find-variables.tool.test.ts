@@ -1309,6 +1309,15 @@ describe('brapi_find_variables free-text match ranking (#127)', () => {
     expect(text).toContain('Free-text matches: 0 of the fetched rows.');
   });
 
+  it('says how to broaden a text search when the server returned no variables', async () => {
+    const ctx = await connect(fetcher);
+    serve([]);
+    const { structured, text } = await callContract(ctx, { text: 'height' });
+    expect(structured).toMatchObject({ results: [], totalCount: 0 });
+    expect(structured.notice).toMatch(/^No variables matched the applied filters\. Try broadening/);
+    expect(text).toContain('Try broadening');
+  });
+
   it.each([
     ['dry matter content', 2],
     ['zzzz999999', 0],

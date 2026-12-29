@@ -689,7 +689,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       warnings,
       ...(refinementHint ? { refinementHint } : {}),
     });
-    if (text) {
+    if (text && fullRows.length > 0) {
       const summary = `Text matched ${matches.length} of ${fullRows.length} fetched variables. Showing ${results.length} ${matches.length ? 'ranked' : 'unranked'} row(s).`;
       if (spill.inlineBound) {
         const guidance = inlineTrimNotice(
