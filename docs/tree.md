@@ -1,6 +1,6 @@
 # brapi-mcp-server - Directory Structure
 
-Generated on: 2026-12-14 23:17:02
+Generated on: 2026-12-29 18:02:29
 
 ```text
 brapi-mcp-server/
@@ -29,6 +29,7 @@ brapi-mcp-server/
 │   ├── 0.11.x/
 │   ├── 0.12.x/
 │   ├── 0.13.x/
+│   ├── 0.14.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -144,7 +145,6 @@ brapi-mcp-server/
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
 │   ├── mcpb-duckdb-bindings.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -201,28 +201,35 @@ brapi-mcp-server/
 │   │       └── shared/
 │   │           ├── callset-germplasm.ts
 │   │           ├── canvas-columns.ts
-│   │           ├── connect-auth-schema.ts
 │   │           ├── find-helpers.ts
 │   │           ├── genotype-calls.ts
 │   │           ├── genotype-germplasm-scope.ts
 │   │           ├── genotype-matrix.ts
 │   │           ├── genotype-text-formats.ts
 │   │           ├── inline-preview.ts
+│   │           ├── load-named-rows.ts
 │   │           ├── markdown-literals.ts
+│   │           ├── name-match.ts
 │   │           ├── observation-review.ts
+│   │           ├── observation-writes.ts
 │   │           ├── observations.ts
+│   │           ├── omit-empty-text.ts
 │   │           ├── orientation-envelope.ts
 │   │           ├── pagination.ts
 │   │           ├── pedigree-diagram.ts
 │   │           ├── phenotype-design.ts
 │   │           ├── raw-preview.ts
 │   │           ├── raw-routing-hints.ts
+│   │           ├── record-lookup.ts
+│   │           ├── sgn-images.ts
 │   │           └── variant-metadata.ts
 │   ├── services/
 │   │   ├── brapi-client/
 │   │   │   ├── brapi-client.ts
 │   │   │   ├── call-deadline.ts
 │   │   │   ├── index.ts
+│   │   │   ├── send-body.ts
+│   │   │   ├── status-message.ts
 │   │   │   └── types.ts
 │   │   ├── brapi-dialect/
 │   │   │   ├── bms-dialect.ts
@@ -262,6 +269,7 @@ brapi-mcp-server/
 │   │   │   ├── reference-data-cache.ts
 │   │   │   └── types.ts
 │   │   └── server-registry/
+│   │       ├── connection-cache-key.ts
 │   │       ├── index.ts
 │   │       ├── server-registry.ts
 │   │       └── types.ts
@@ -300,7 +308,9 @@ brapi-mcp-server/
 │   │   ├── iso-country.test.ts
 │   │   ├── ontology-resolver.test.ts
 │   │   ├── reference-data-cache.test.ts
-│   │   └── server-registry.test.ts
+│   │   ├── send-body.test.ts
+│   │   ├── server-registry.test.ts
+│   │   └── status-message.test.ts
 │   ├── tools/
 │   │   ├── shared/
 │   │   │   ├── callset-germplasm.test.ts
@@ -310,6 +320,7 @@ brapi-mcp-server/
 │   │   │   ├── inline-preview.test.ts
 │   │   │   ├── markdown-literals-timing.test.ts
 │   │   │   ├── markdown-literals.test.ts
+│   │   │   ├── name-match.test.ts
 │   │   │   ├── observations.test.ts
 │   │   │   ├── orientation-envelope.test.ts
 │   │   │   ├── pagination.test.ts
@@ -349,6 +360,7 @@ brapi-mcp-server/
 │   │   ├── observation-bounds.test.ts
 │   │   ├── observation-coverage.test.ts
 │   │   ├── phenotype-design.test.ts
+│   │   ├── record-lookup.test.ts
 │   │   ├── scale-evidence.test.ts
 │   │   └── security.test.ts
 │   ├── index.test.ts

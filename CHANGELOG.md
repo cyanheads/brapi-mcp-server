@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.14.0](changelog/0.14.x/0.14.0.md) — 2026-12-29 · ⚠️ Breaking · 🛡️ Security
+
+BrAPI logins come only from the server's configuration, observation creates are sent once, and germplasm performance reports each study separately.
+
 ## [0.13.1](changelog/0.13.x/0.13.1.md) — 2026-12-14
 
 Long phenotype matrices retain field design across standard and embedded observation reads.
