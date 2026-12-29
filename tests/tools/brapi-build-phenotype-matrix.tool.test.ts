@@ -776,6 +776,49 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       );
     });
 
+    it.each([
+      ['a season object', (year: string) => ({ season: { seasonDbId: year } })],
+      ['a flat number', (year: string) => ({ seasonDbId: Number(year) })],
+    ])('keeps every requested season of a list when rows carry %s', async (_, season) => {
+      const rows = ['2021', '2022', '2023'].flatMap((year, i) =>
+        ['a', 'b'].map((plot) => ({
+          ...obsRow('g1', 'G1', 'v1', 'Height', String(10 * (i + 1))),
+          observationDbId: `${year}${plot}`,
+          observationUnitDbId: `${year}${plot}`,
+          season: undefined,
+          ...season(year),
+        })),
+      );
+      const register = vi.spyOn(getCanvasBridge(), 'registerDataframe');
+      const { result } = await build(rows, { seasonDbIds: ['2022', '2023'] });
+
+      expect(result.observationCount).toBe(4);
+      expect(register.mock.calls[0]?.[1].rows.map((row) => row.value)).toEqual([
+        '20',
+        '20',
+        '30',
+        '30',
+      ]);
+      expect(result.coverage.partial).toBe(false);
+      const sent = observationRequests(fetcher)[0]?.url.searchParams;
+      expect([...(sent?.keys() ?? [])].filter((key) => key.startsWith('season'))).toEqual([]);
+      expect(result.warnings.join()).not.toContain('only the first value');
+    });
+
+    it('drops rows that carry another value of a listed ID, whatever its case', async () => {
+      const { result } = await build(
+        [
+          ...unitRows(),
+          { ...obsRow('g3', 'G3', 'v1', 'Height', '30'), observationUnitDbId: 'u3' },
+          obsRow('g4', 'G4', 'v1', 'Height', '40'),
+        ],
+        { observationUnitDbIds: ['U1', 'u2'] },
+      );
+
+      // The last row names no unit, so nothing contradicts it.
+      expect(result.observationCount).toBe(3);
+    });
+
     it('a key every returned row satisfies adds no warning', async () => {
       const { result } = await build(unitRows().slice(0, 1), { observationUnitDbIds: ['u1'] });
 

@@ -250,6 +250,7 @@ export async function pullStudyObservations(
 
   // The study remains anchored. The scan matcher applies both lists before
   // counting rows, so a scalar GET cannot silently narrow either to its first ID.
+  const lists = new Map<string, Set<string>>();
   if (dialect.id === 'spec') {
     if (input.variables && input.variables.length > 1) {
       delete merged.observationVariableDbIds;
@@ -258,6 +259,13 @@ export async function pullStudyObservations(
     if (input.germplasm && input.germplasm.length > 1) {
       delete merged.germplasmDbIds;
       delete merged.germplasmDbId;
+    }
+    // The GET takes one value per filter. A longer list is checked row by row instead.
+    for (const [key, value] of Object.entries(merged)) {
+      if (!Array.isArray(value)) continue;
+      if (!dialect.adaptGetFilters('observations', { [key]: value }).requiresEscalation) continue;
+      lists.set(key.replace(/s$/, ''), new Set(value.map((item) => String(item).toLowerCase())));
+      delete merged[key];
     }
   }
   const adapted = dialect.adaptGetFilters('observations', merged);
@@ -283,6 +291,7 @@ export async function pullStudyObservations(
       const { observations, rawRows, scanned, otherStudyRows, truncation } = await scanObservations(
         args,
         adapted.filters,
+        lists,
       );
       if (otherStudyRows > 0) {
         warnings.push(
@@ -889,9 +898,19 @@ function matcher(input: ObservationPullFilters, studyDbId: string): (o: NormObs)
     (!variables || variables.has(o.observationVariableDbId));
 }
 
+/** Whether a row carries a value outside a requested list. One without the field stays, unverified. */
+function outsideLists(row: RawObservationRow, lists: ReadonlyMap<string, ReadonlySet<string>>) {
+  for (const [field, values] of lists) {
+    const label = field === 'seasonDbId' ? seasonLabel(row) : undefined;
+    const value = label ?? row[field];
+    if (value != null && value !== '' && !values.has(String(value).toLowerCase())) return true;
+  }
+  return false;
+}
+
 /**
  * Walk `/observations` for the study against `totalCount`, keeping rows that
- * match the study and the caller's subsets, until the study is exhausted or
+ * match the study, the caller's subsets and `lists`, until the study is exhausted or
  * `loadLimit` matching rows are collected. `scanned` counts the rows examined,
  * so a stop mid-page never reads as a full page scanned. A first-page error is
  * thrown (the study's failure); a later stop — including a page that repeats
@@ -901,6 +920,7 @@ function matcher(input: ObservationPullFilters, studyDbId: string): (o: NormObs)
 async function scanObservations(
   args: PullStudyObservationsArgs,
   filters: Record<string, unknown>,
+  lists: ReadonlyMap<string, ReadonlySet<string>>,
 ): Promise<StudyPull & { otherStudyRows: number; scanned: number }> {
   const { client, connection, config, loadLimit, ctx, studyDbId } = args;
   const pageSize = config.pageSize;
@@ -955,7 +975,7 @@ async function scanObservations(
         ids.add(row.observationDbId.trim());
       const norm = normalizeObsRow(row);
       if (norm && norm.studyDbId !== studyDbId) otherStudyRows++;
-      if (!norm || !keep(norm)) continue;
+      if (!norm || !keep(norm) || outsideLists(row, lists)) continue;
       if (observations.length >= loadLimit) {
         return stopped(`reached loadLimit (${loadLimit}) matching rows`);
       }
