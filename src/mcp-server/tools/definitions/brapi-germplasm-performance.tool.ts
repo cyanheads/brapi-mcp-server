@@ -84,7 +84,7 @@ const PerVariableSchema = z
       .number()
       .int()
       .nonnegative()
-      .describe('Number of observations of this variable for the germplasm.'),
+      .describe('Number of nonblank values of this variable for the germplasm.'),
     numericCount: z
       .number()
       .int()

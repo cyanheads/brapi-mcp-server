@@ -283,7 +283,7 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
       recovery:
-        'Drop the unsupported filters and rescope by locations, locationNames, countryCodes, locationTypes, abbreviations, or bbox — these filter paths are honored on the active dialect.',
+        'Rescope by locations, locationNames, countryCodes, locationTypes, or bbox. Abbreviations require location search on standard servers.',
       thrownBy: 'service',
     },
   ] as const,
@@ -312,7 +312,12 @@ export const brapiFindLocations = tool('brapi_find_locations', {
       .array(NonBlankString)
       .optional()
       .describe('Location type — e.g. "Research Station", "Field".'),
-    abbreviations: z.array(NonBlankString).optional().describe('Short location abbreviations.'),
+    abbreviations: z
+      .array(NonBlankString)
+      .optional()
+      .describe(
+        'Short location abbreviations. Standard servers accept these only through location search.',
+      ),
     bbox: z
       .object({
         minLat: z

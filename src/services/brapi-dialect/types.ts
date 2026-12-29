@@ -90,8 +90,9 @@ export interface BrapiDialect {
    * orientation envelope so agents can see the dialect's confidence floor at
    * a glance.
    *
-   * Omitted on dialects with no translation table (the default `spec`
-   * dialect, custom dialects that override `adaptGetFilters` directly).
+   * Omitted where there is nothing to grade: the default `spec` dialect, whose
+   * names come from the standard, and custom dialects that override
+   * `adaptGetFilters` directly.
    */
   readonly mappingSummary?: {
     inferred: number;

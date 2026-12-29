@@ -41,7 +41,7 @@ export const brapiEdaStudy = prompt('brapi_eda_study', {
       '',
       '## Step 3 — Observation coverage',
       `1. Call \`brapi_find_observations\` with \`studies: ["${args.studyDbId}"]${aliasArg}\`. Inline \`results\` stop at \`loadLimit\` or a 24,000-byte budget, so most studies do not fit inline; when \`results\` holds fewer rows than matched, every matched observation is staged in a dataframe. Note the \`dataframe.tableName\` from the response, then describe + query it via \`brapi_dataframe_describe\` and \`brapi_dataframe_query\` (use SQL \`LIMIT/OFFSET\` to walk pages, projection to trim columns, aggregation for summaries).`,
-      '2. From the response `distributions`, capture: observations per variable, observations per germplasm, observations per observation level (plot / plant / field), and observations per season.',
+      '2. From the response `distributions`, capture: observations per variable, observations per germplasm, observations per observation level (plot / plant / field), and observations per season. Each distribution holds the 20 most frequent values. When `distributionOmitted` lists a field, count it with `GROUP BY` on the dataframe.',
       '3. With all three study-scoped counts available and a positive denominator, compute coverage = `observationCount` ÷ (`observationUnitCount` × `variableCount`). Otherwise report coverage as unavailable.',
       '',
       '## Step 4 — Missing data',

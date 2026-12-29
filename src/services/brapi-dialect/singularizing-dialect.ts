@@ -170,7 +170,7 @@ function normalizeMappings(
  * mapping table. Surfaced on the orientation envelope so agents can see the
  * dialect's confidence floor without inspecting source. Counts each
  * (endpoint, plural-key) pair as one mapping. Returns `{verified: 0,
- * inferred: 0}` for dialects without `pluralToSingular` data (spec, …).
+ * inferred: 0}` for a dialect with an empty `pluralToSingular` table.
  */
 function summarizeMappings(
   raw: Readonly<Record<string, Readonly<Record<string, DialectFilterMappingInput>>>>,

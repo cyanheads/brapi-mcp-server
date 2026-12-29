@@ -232,7 +232,7 @@ describe('resolveConnectInput', () => {
     );
   });
 
-  it('uses only server credentials even if a caller bypasses tool parsing', () => {
+  it('takes the login from the configuration and ignores one in the input', () => {
     const input = { baseUrl: 'https://cassavabase.org/brapi/v2', auth: { mode: 'none' } };
     expect(resolveConnectInput('cassava', input, ENV).auth.mode).toBe('sgn');
   });
@@ -439,7 +439,7 @@ describe('resolveConnectInput credential/baseUrl pairing', () => {
       });
     });
 
-    it('cannot bypass URL binding with a caller auth object', () => {
+    it('refuses another base URL whatever login the input carries', () => {
       const input = { baseUrl: 'https://agent.example/brapi/v2', auth: { mode: 'none' } };
       expect(refusal(() => resolveConnectInput('cassava', input, ENV)).data).toMatchObject({
         reason: 'auth_base_url_mismatch',

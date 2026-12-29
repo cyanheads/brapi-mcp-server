@@ -340,7 +340,9 @@ export const brapiFindImages = tool('brapi_find_images', {
     returnedCount: z.number().int().nonnegative().describe('Length of results[].'),
     appliedFilters: z
       .record(z.string(), z.unknown())
-      .describe('Effective filters, including MIME types checked locally.'),
+      .describe(
+        'Filters sent upstream, or `upstream` and `clientSide` when some are checked here.',
+      ),
     refinementHint: z
       .string()
       .optional()

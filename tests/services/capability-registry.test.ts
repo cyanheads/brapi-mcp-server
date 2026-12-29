@@ -665,13 +665,13 @@ describe('CapabilityRegistry auth rejections over a real socket', () => {
     const anonymous = await registry.profile(origin, ctx).catch((e: unknown) => e);
     expect.assert(anonymous instanceof Error);
     expect(anonymous.message).toContain('refused anonymous access');
-    expect(anonymous.message).not.toContain('supplied credentials');
+    expect(anonymous.message).not.toContain('configured login');
 
     routes['/serverinfo'] = status(401);
     const auth = { headerName: 'Authorization', headerValue: 'Bearer stale' };
     const rejected = await registry.profile(origin, ctx, { auth }).catch((e: unknown) => e);
     expect.assert(rejected instanceof Error);
-    expect(rejected.message).toContain('rejected the supplied credentials');
+    expect(rejected.message).toContain('rejected the configured login');
   });
 
   it('still degrades softly when only /commoncropnames answers 401', async () => {

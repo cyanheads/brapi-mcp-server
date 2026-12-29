@@ -74,7 +74,7 @@ async function connectWithAuth(fetcher: MockFetcher) {
   });
 
   // Use a single auth family (bearer) so resolveConnectInput doesn't reject the ambiguous combo.
-  // Env credentials only travel to the base URL configured alongside them.
+  // Env credentials pair with the base URL configured alongside them.
   vi.stubEnv('BRAPI_DEFAULT_BASE_URL', BASE_URL);
   vi.stubEnv('BRAPI_DEFAULT_BEARER_TOKEN', FAKE_BEARER_TOKEN);
 

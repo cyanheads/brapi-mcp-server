@@ -385,10 +385,10 @@ function throwIfAuthRejected(
   const verdict =
     reason === 'upstream_unauthorized'
       ? authSent
-        ? 'rejected the supplied credentials'
+        ? 'rejected the configured login'
         : 'requires authentication'
       : authSent
-        ? 'refused access with the supplied credentials'
+        ? 'refused access to the configured login'
         : 'refused anonymous access';
   throw new McpError(
     err.code,

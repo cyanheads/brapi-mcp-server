@@ -8,9 +8,9 @@
  * Override behavior: env-set `BRAPI_<ALIAS>_BASE_URL` always wins over the
  * builtin URL — the builtin is a fallback, not a lock. Per-alias credentials
  * (`BRAPI_<ALIAS>_USERNAME` / `_PASSWORD` / etc.) layer on top of the alias's
- * configured URL (env base URL, else the builtin one) and are never sent to a
- * caller-supplied baseUrl that points elsewhere, so write workflows still need
- * a separate registration on each upstream instance.
+ * configured URL (env base URL, else the builtin one). A caller-supplied
+ * baseUrl that points elsewhere is refused, so write workflows still need a
+ * separate registration on each upstream instance.
  *
  * Opt-out: comma-separated alias names in `BRAPI_BUILTIN_ALIASES_DISABLED`
  * remove specific builtins from resolution and discovery (matched

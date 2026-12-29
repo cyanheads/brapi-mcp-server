@@ -188,7 +188,7 @@ export const AUTH_BASE_URL_MISMATCH_RECOVERY =
  * Use the supplied base URL, then alias configuration, built-ins and the
  * default URL, in that order.
  *
- * Env credentials only travel to the server configured alongside them:
+ * Env credentials pair with the server configured alongside them:
  * - Per-alias credentials pair with the alias's own URL: its env base URL,
  *   else its enabled builtin URL (for `default`, `BRAPI_DEFAULT_BASE_URL`).
  *   A caller `baseUrl` that differs from it is refused with
@@ -271,7 +271,7 @@ export function resolveConnectInput(
     // which does not echo it; it just gets no credentials.
     if (comparableBaseUrl(agent.baseUrl) === undefined) return { baseUrl, auth: NONE_AUTH };
     throw forbidden(
-      `Alias '${alias}' has server-configured credentials that are only sent to the server configured for it, and the supplied baseUrl points elsewhere. No request was made.`,
+      `Alias '${alias}' has server-configured credentials paired with the server configured for it, and the supplied baseUrl points elsewhere. No request was made.`,
       {
         reason: 'auth_base_url_mismatch',
         alias,
