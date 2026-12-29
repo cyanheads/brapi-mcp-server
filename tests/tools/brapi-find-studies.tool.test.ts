@@ -140,6 +140,26 @@ describe('brapi_find_studies tool', () => {
     expect(structured).toMatchObject({ results: [{ studyDbId: 'a' }], hasMore: true });
     expect(text).toContain('partial coverage');
   });
+  it.each([
+    ['named', true],
+    ['fallback', false],
+  ])('names the reason an SGN name search stopped in its %s part', async (_, named) => {
+    const ctx = await connect(fetcher, ['studies'], 'Breedbase');
+    fetcher.mockImplementation(async (url) => {
+      const params = new URL(url).searchParams;
+      if (params.has('studyName') !== named) return jsonResponse(envelope({ data: [] }));
+      return Number(params.get('page') ?? 0) === 0
+        ? jsonResponse(envelope({ data: [studyRow('a')] }, { totalCount: 900, pageSize: 1 }))
+        : jsonResponse({}, 500);
+    });
+    const { structured } = await callContract(ctx, { studyNames: ['other'] });
+    const incomplete = (structured.warnings as string[]).filter((w) =>
+      w.startsWith('Collection incomplete'),
+    );
+    expect(incomplete).toEqual([
+      expect.stringContaining('SGN name search incomplete: upstream_failure.'),
+    ]);
+  });
   it('searches only missing SGN names within each remaining program and local location scope', async () => {
     const ctx = await connect(fetcher, ['studies'], 'CassavaBase');
     const exact = studyRow('s1', { studyName: 'North', locationDbId: 'A' });

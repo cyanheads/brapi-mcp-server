@@ -71,13 +71,13 @@ export async function loadNamedRows(input: {
   const seen = new Set(exact.rows.map((row) => row[id]));
   const rows = exact.rows;
   for (const row of local.rows) if (!seen.has(row[id]) && matches(row).length) rows.push(row);
-  const partial = exact.partialReason || local.partialReason;
+  const reasons = [...new Set([exact.partialReason, local.partialReason])].filter(Boolean);
   return {
     rows,
     hasMore: false,
     pagesFetched: exact.pagesFetched + local.pagesFetched,
-    ...(partial
-      ? { partialReason: 'SGN name search incomplete (see warnings)' }
+    ...(reasons.length
+      ? { partialReason: `SGN name search incomplete: ${reasons.join('; ')}` }
       : { totalCount: rows.length }),
     reportNames(kept) {
       const found = new Set(kept.flatMap((row) => matches(row).map((item) => item.name)));
