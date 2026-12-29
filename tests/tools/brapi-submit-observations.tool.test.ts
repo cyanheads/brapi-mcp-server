@@ -1026,6 +1026,7 @@ describe('what brapi_submit_observations reports about each row', () => {
     it.each([
       ['no created row', NEW, 'POST', 2, 0, { data: [] }],
       ['one of two created rows', NEW, 'POST', 2, 1, { data: echoed }],
+      ['one created row outside a list', NEW, 'POST', 2, 1, echoed[0]],
       ['no updated row', [UPDATE], 'PUT', 1, 0, { data: [] }],
       ['a null result for an update', [UPDATE], 'PUT', 1, 0, null],
       ['a receipt for an update', [UPDATE], 'PUT', 1, 0, { searchResultsDbId: 'x' }],

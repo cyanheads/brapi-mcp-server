@@ -689,14 +689,13 @@ export function asSentences(messages: string): string {
     .join(' ');
 }
 
-/** Whether a create's answer lists records, the evidence that it stored them. */
-function holdsRows(envelope: BrapiEnvelope<unknown>): boolean {
-  const rows = Array.isArray(envelope.result) ? envelope.result : asRecord(envelope.result)?.data;
-  return (
-    asRecord(envelope.metadata) !== undefined &&
-    Array.isArray(rows) &&
-    rows.every((row) => asRecord(row) !== undefined)
-  );
+/** Whether a create's answer lists records or is one stored observation, the evidence that it stored them. */
+function holdsRows({ result }: BrapiEnvelope<unknown>): boolean {
+  const record = asRecord(result);
+  const rows = Array.isArray(result) ? result : record?.data;
+  if (Array.isArray(rows)) return rows.every((row) => asRecord(row) !== undefined);
+  const id = record?.observationDbId;
+  return typeof id === 'number' || (typeof id === 'string' && id.trim() !== '');
 }
 
 function isTimeout(error: unknown): error is McpError {

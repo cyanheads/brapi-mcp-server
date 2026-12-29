@@ -281,18 +281,35 @@ describe('BrapiClient', () => {
         JSON.stringify({ metadata: { status: [{ message }] }, result: null });
 
       it.each([
-        ['null', 200, { metadata: {}, result: null }],
-        ['one record', 200, { metadata: {}, result: { observationDbId: 'o1' } }],
-        ['a receipt', 202, { metadata: {}, result: { searchResultsDbId: 'x' } }],
-        ['rows under null metadata', 200, { metadata: null, result: { data: [] } }],
-      ])('takes a 2xx answer to an update as success when it holds %s', async (_l, code, body) => {
-        respond = (_req, res) => {
-          res.writeHead(code).end(JSON.stringify(body));
-        };
-        expect(await write('put')).toEqual(body);
-        expect(hits).toHaveLength(1);
-        expect(await write('post')).toMatchObject({ data: { reason: 'create_outcome_unknown' } });
-      });
+        ['null', 200, { metadata: {}, result: null }, false],
+        ['a receipt', 202, { metadata: {}, result: { searchResultsDbId: 'x' } }, false],
+        ['a record without an ID', 200, { metadata: {}, result: { observationDbId: null } }, false],
+        [
+          'a record with a blank ID',
+          200,
+          { metadata: {}, result: { observationDbId: ' ' } },
+          false,
+        ],
+        ['one record', 200, { metadata: {}, result: { observationDbId: 'o1' } }, true],
+        [
+          'rows under null metadata',
+          200,
+          { metadata: null, result: { data: [{ observationDbId: 'o1' }] } },
+          true,
+        ],
+      ])(
+        'takes a 2xx answer holding %s as success for an update, and for a create only when it shows rows',
+        async (_l, code, body, showsRows) => {
+          respond = (_req, res) => {
+            res.writeHead(code).end(JSON.stringify(body));
+          };
+          expect(await write('put')).toEqual(body);
+          expect(hits).toHaveLength(1);
+          const created = await write('post');
+          if (showsRows) expect(created).toEqual(body);
+          else expect(created).toMatchObject({ data: { reason: 'create_outcome_unknown' } });
+        },
+      );
 
       it.each([
         ['an empty body', '', 'empty response body', 1],
