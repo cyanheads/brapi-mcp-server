@@ -370,7 +370,7 @@ async function fetchOne(
       id: imageDbId,
     });
     if (!rawMetadata) {
-      return { kind: 'error', imageDbId, error: 'Image metadata missing or malformed.' };
+      return { kind: 'error', imageDbId, error: 'No image with this ID on the server.' };
     }
     const row = { ...(dialect.normalizeRow?.('images', rawMetadata) ?? rawMetadata) };
     for (const key of Object.keys(ImageMetadataSchema.shape))

@@ -68,22 +68,24 @@ describe('brapi_get_image tool', () => {
     resetTestServices();
   });
 
-  it('characterizes mixed metadata failures without discarding valid siblings', async () => {
+  it('tells an unknown image from a malformed one without discarding valid siblings', async () => {
     const ctx = await connect(fetcher);
     fetcher.mockImplementation(async (url: string) => {
-      if (pathnameOf(url).endsWith('/imagecontent')) return pngResponse();
-      return jsonResponse(
-        envelope(
-          pathnameOf(url).endsWith('/good') ? { imageDbId: 'good', mimeType: 'image/png' } : null,
-        ),
-      );
+      const path = pathnameOf(url);
+      if (path.endsWith('/imagecontent')) return pngResponse();
+      if (path.endsWith('/good'))
+        return jsonResponse(envelope({ imageDbId: 'good', mimeType: 'image/png' }));
+      if (path.endsWith('/bad'))
+        return jsonResponse(envelope({ imageDbId: 'bad', description: 123 }));
+      return jsonResponse(envelope(null));
     });
     const result = await brapiGetImage.handler(
-      brapiGetImage.input.parse({ imageDbIds: ['bad', 'good'] }),
+      brapiGetImage.input.parse({ imageDbIds: ['unknown', 'bad', 'good'] }),
       ctx,
     );
     expect(result.images.map((image) => image.imageDbId)).toEqual(['good']);
     expect(result.errors).toMatchObject([
+      { imageDbId: 'unknown', error: 'No image with this ID on the server.' },
       { imageDbId: 'bad', error: 'Image metadata missing or malformed.' },
     ]);
   });
