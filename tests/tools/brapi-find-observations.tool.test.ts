@@ -541,11 +541,13 @@ describe('brapi_find_observations inline budget (#66)', () => {
       return jsonResponse(envelope({ data: [] }, { totalCount: 0 }));
     });
     const studies = Array.from({ length: 55 }, (_, i) => `s-${i}`);
-    const { structured, text } = await call(ctx, { studies });
+    const { structured } = await call(ctx, { studies });
     expect(peak).toBe(4);
     expect(fetcher).toHaveBeenCalledTimes(50);
     expect(structured).toMatchObject({ hasMore: true, results: [] });
-    for (const id of studies.slice(50)) expect(text).toContain(id);
+    const warnings = (structured.warnings as string[]).join('\n');
+    for (const id of studies.slice(50)) expect(warnings).toContain(id);
+    expect(warnings).not.toContain('s-49');
   });
 
   it('rejects invalid dates before contacting the server and validates raw timestamp keys', async () => {

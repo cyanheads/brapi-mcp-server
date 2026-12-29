@@ -41,33 +41,7 @@ describe('raw preview staging', () => {
     return { ctx, register, input };
   }
 
-  it('warns on contradictions after the preview without inferring missing or wildcard fields', async () => {
-    const { ctx, input, register } = harness(3, 1);
-    const rows = [
-      { studyDbId: 'id', tags: ['green', 'blue'] },
-      { studyDbId: 'ID' },
-      { studyDbId: 'other', name: 'foo', start: 20, end: 28, flag: true },
-    ];
-    const filters = {
-      studyDbIds: ['ID'],
-      tags: ['blue'],
-      name: '%bar',
-      start: 2,
-      end: 999,
-      page: 1,
-      missing: 'x',
-      flag: false,
-    };
-    const result = await previewRawResult(rows, { ...input, filters }, true);
-    expect(result.result).toEqual([rows[0]]);
-    expect(register.mock.calls[0]?.[1].rows).toEqual(rows);
-    expect(getEnrichment(ctx).warnings).toEqual([
-      expect.stringMatching(/studyDbIds.*other/),
-      expect.stringMatching(/flag.*true/),
-    ]);
-  });
-
-  it('checks rows outside the preview without inferring missing or wildcard fields', async () => {
+  it('warns on contradictions outside the preview without inferring missing or wildcard fields', async () => {
     const { ctx, input, register } = harness(3, 1);
     const rows = [
       { studyDbId: 'id', tags: ['green', 'blue'] },

@@ -238,7 +238,7 @@ describe('brapi_federated_find', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('preserves the partial source and retries only the missing observation scopes', async () => {
+  it('keeps the partial source and names the study it could not read', async () => {
     const ctx = await connect('cassava', 'west');
     fetcher.mockImplementation(async (url) => {
       const u = new URL(String(url));
