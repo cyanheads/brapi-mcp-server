@@ -114,12 +114,6 @@ export async function collectVariantMetadata(
         break;
       }
       const step = advance(page, rows, envelope.metadata?.pagination);
-      if (step !== 'last' && step !== 'more') {
-        warnings.push(
-          `Variant metadata scan stopped because ${pageWarning(page, step)}. Uncovered variants use placeholder coordinates and allele labels.`,
-        );
-        break;
-      }
       const exceedsLimit = rows.length > MAX_VARIANT_METADATA_ROWS - scanned;
       for (const r of rows) {
         if (scanned >= MAX_VARIANT_METADATA_ROWS) break;
@@ -127,7 +121,14 @@ export async function collectVariantMetadata(
         const vid = asString(r.variantDbId);
         if (!vid || !neededIds.has(vid)) continue;
         meta.set(vid, extractVariantMeta(r));
-        if (meta.size === neededIds.size) break;
+        if (meta.size === neededIds.size) return meta;
+      }
+      // Coordinates are kept by variant ID, so a page with contradictory bounds still supplies them.
+      if (step !== 'last' && step !== 'more') {
+        warnings.push(
+          `Variant metadata scan stopped because ${pageWarning(page, step)}. Uncovered variants use placeholder coordinates and allele labels.`,
+        );
+        break;
       }
       if (step === 'last' && !exceedsLimit) break;
     }

@@ -216,6 +216,38 @@ describe('brapi_export_genotype_matrix tool', () => {
     },
   );
 
+  it.each([
+    ['covers every variant', 'v1', false],
+    ['leaves one uncovered', 'v9', true],
+  ])(
+    'uses the coordinates on a page whose total is below its rows when it %s',
+    async (_label, second, warns) => {
+      const ctx = await connect(fetcher);
+      fetcher.mockImplementation(async (url) =>
+        jsonResponse(
+          pathnameOf(url).endsWith('/search/calls')
+            ? envelope({ data: ['v0', second].map((variantDbId) => call({ variantDbId })) })
+            : envelope(
+                {
+                  data: [0, 1].map((i) => ({
+                    variantDbId: `v${i}`,
+                    referenceName: 'chr5',
+                    start: 42 + i,
+                    referenceBases: 'T',
+                    alternateBases: ['G'],
+                  })),
+                },
+                { currentPage: 0, pageSize: 1000, totalCount: 1, totalPages: 1 },
+              ),
+        ),
+      );
+      const { structured, text } = await run(ctx, 'vcf-lite');
+      expect(structured.vcf).toContain('chr5\t43');
+      expect(String(structured.vcf).includes('chr5\t44')).toBe(!warns);
+      expect(text.includes('Variant metadata scan stopped')).toBe(warns);
+    },
+  );
+
   it.each(['vcf-lite', 'plink'] as const)(
     'keeps scalar dosages in the matrix and emits missing in %s',
     async (format) => {

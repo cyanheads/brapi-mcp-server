@@ -240,7 +240,9 @@ export function selectInlineRows<T>(
  * `shown` (`results.length`), `cap` (the effective loadLimit, whichever bound
  * fired), and one notice naming the bound and the staged dataframe with the
  * tools that read it. A finder stages a dataframe exactly when a bound fires,
- * so this is the whole staging disclosure. Writes nothing when no bound fired.
+ * so this is the whole staging disclosure. The exception is a partial read
+ * staged by `stagePartial`, whose notice is the calling tool's to write. Writes
+ * nothing when no bound fired.
  * The notice shares its key with `ctx.enrich.notice` — last write wins.
  */
 export function discloseInlineTrim(
@@ -1189,16 +1191,10 @@ export function findPageWalk(
       }
       const record = row as Record<string, unknown>;
       const id = record[key ?? 'id'];
+      const call = noun === 'calls' ? callKey(record) : undefined;
       let value: string;
-      if (
-        noun === 'calls' &&
-        typeof record.callSetDbId === 'string' &&
-        record.callSetDbId.trim() &&
-        typeof record.variantDbId === 'string' &&
-        record.variantDbId.trim()
-      ) {
-        // BrAPI Call has a composite key. A variant can occur across call sets and vice versa.
-        value = JSON.stringify([record.variantSetDbId, record.callSetDbId, record.variantDbId]);
+      if (call !== undefined) {
+        value = call;
       } else if ((typeof id === 'string' && id.trim()) || Number.isSafeInteger(id)) {
         value = `id:${String(id).trim()}`;
       } else if (!key) {
@@ -1217,6 +1213,14 @@ export function findPageWalk(
     if (step === 'short_terminal') return distinct ? 'last' : 'page_size_changed';
     return step;
   };
+}
+
+/** A BrAPI Call's composite key: a variant can occur across call sets and vice versa. */
+export function callKey(row: Record<string, unknown>): string | undefined {
+  const { variantSetDbId, callSetDbId, variantDbId } = row;
+  if (typeof callSetDbId !== 'string' || !callSetDbId.trim()) return;
+  if (typeof variantDbId !== 'string' || !variantDbId.trim()) return;
+  return JSON.stringify([variantSetDbId, callSetDbId, variantDbId]);
 }
 
 /** Describe why a page cannot be accepted as part of a complete walk. */
@@ -1987,7 +1991,7 @@ export interface MaybeSpillInput<T> {
 }
 
 export interface MaybeSpillResult<T> {
-  /** Present whenever `results` is shorter than `fullRows`. */
+  /** Present whenever `results` is shorter than `fullRows`, or `stagePartial` staged an incomplete scan. */
   dataframe?: DataframeHandle;
   /** Row set after `rowFilter` (when supplied), spilled or first-page only. */
   fullRows: T[];
@@ -2524,7 +2528,7 @@ export function dedupSynonymsByIdentity<T extends Record<string, unknown>>(row: 
  * object keys recursively so insertion order doesn't affect the output.
  * Arrays preserve element order — order is semantically meaningful there.
  */
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) {
     return `[${value.map(stableStringify).join(',')}]`;

@@ -19,7 +19,14 @@ import {
   callDeadlineAt,
 } from '@/services/brapi-client/index.js';
 import type { RegisteredServer } from '@/services/server-registry/types.js';
-import { buildRequestOptions, extractListRows, findPageWalk, pageWarning } from './find-helpers.js';
+import {
+  buildRequestOptions,
+  callKey,
+  extractListRows,
+  findPageWalk,
+  pageWarning,
+  stableStringify,
+} from './find-helpers.js';
 import { PageWalk, paginationBound } from './pagination.js';
 
 const PAGE_SIZE = 10_000;
@@ -210,19 +217,24 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
     }
     const pagination = envelope.metadata?.pagination;
     const step = advance(page, data, pagination);
-    if (step !== 'last' && step !== 'more') {
-      stopReason = pageWarning(page, step);
-      break;
-    }
-    upstreamTotalCount = paginationBound(pagination?.totalCount) ?? upstreamTotalCount;
+    const consistent = step === 'last' || step === 'more';
+    if (consistent)
+      upstreamTotalCount = paginationBound(pagination?.totalCount) ?? upstreamTotalCount;
+    // The page that ends the walk by contradicting its bounds still holds calls,
+    // some of which an earlier page may have returned.
+    const fresh = consistent ? data : callsNotIn(rows, data);
     Object.assign(callFormatting, formattingHints(envelope.result));
     const remaining = input.maxCalls - rows.length;
-    for (const row of data) {
+    for (const row of fresh) {
       if (rows.length === input.maxCalls) break;
       rows.push(row);
     }
-    if (data.length > remaining || (data.length === remaining && step === 'more')) {
+    if (fresh.length > remaining || (fresh.length === remaining && step === 'more')) {
       truncated = true;
+      break;
+    }
+    if (!consistent) {
+      stopReason = pageWarning(page, step);
       break;
     }
     if (step === 'last') break;
@@ -269,6 +281,13 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
   if (truncated && upstreamTotalCount !== undefined) result.upstreamTotalCount = upstreamTotalCount;
   if (stopReason) result.stopReason = stopReason;
   return result;
+}
+
+/** The calls of `page` that `collected` lacks. A call without its IDs is compared whole. */
+function callsNotIn(collected: readonly WireCallRow[], page: readonly WireCallRow[]) {
+  const identity = (row: WireCallRow) => callKey(row) ?? stableStringify(row);
+  const held = new Set(collected.map(identity));
+  return page.filter((row) => !held.has(identity(row)));
 }
 
 /** A `Timeout` this call's deadline for upstream requests caused. */

@@ -12,6 +12,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiFindGenotypeCalls } from '@/mcp-server/tools/definitions/brapi-find-genotype-calls.tool.js';
+import type { CallRow } from '@/mcp-server/tools/shared/genotype-calls.js';
 import { registerDialect } from '@/services/brapi-dialect/registry.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
 import {
@@ -332,6 +333,84 @@ describe('brapi_find_genotype_calls inline budget (#66)', () => {
       }
     },
   );
+
+  /** Two calls a page; `bounds` is what the server claims about each page. */
+  const contradicting = {
+    'a total below the rows served': {
+      pages: 1,
+      bounds: () => ({ currentPage: 0, totalCount: 1 }),
+    },
+    'pages counted from one': {
+      pages: 1,
+      bounds: (page: number) => ({ currentPage: page + 1, totalCount: 2 }),
+    },
+    'an unusable page size': { pages: 1, bounds: () => ({ currentPage: 0, pageSize: 0 }) },
+    'a second page past the total': {
+      pages: 2,
+      bounds: (page: number) => ({ currentPage: page, pageSize: 2, totalCount: 3 }),
+    },
+    'a total that shrinks': {
+      pages: 2,
+      bounds: (page: number) => ({ currentPage: page, pageSize: 2, totalCount: 6 - page }),
+    },
+    'a page size that changes': {
+      pages: 2,
+      bounds: (page: number) => ({ currentPage: page, pageSize: 2 + page, totalCount: 9 }),
+    },
+  };
+  it.each(Object.entries(contradicting))(
+    'keeps the calls of a page that reports %s, then stops with a warning',
+    async (_label, { pages, bounds }) => {
+      const ctx = await connect(fetcher);
+      const served: number[] = [];
+      fetcher.mockImplementation(async (_url, _timeout, _context, init) => {
+        const { page } = JSON.parse(String(init.body)) as { page: number };
+        served.push(page);
+        const data = [0, 1].map((i) => call({ variantDbId: `v${page * 2 + i}` }));
+        return jsonResponse(envelope({ data }, bounds(page)));
+      });
+      const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+      expect(served).toHaveLength(pages);
+      expect((structured.results as CallRow[]).map((row) => row.variantDbId)).toEqual(
+        ['v0', 'v1', 'v2', 'v3'].slice(0, pages * 2),
+      );
+      expect(structured).toMatchObject({ totalCount: pages * 2, hasMore: true, truncated: false });
+      expect(text).toContain(`Genotype-call pull stopped after ${pages * 2} call(s)`);
+    },
+  );
+
+  it.each([
+    ['past the total', { currentPage: 1, pageSize: 2, totalCount: 3 }],
+    ['on a shorter last page', { currentPage: 1, pageSize: 1, totalCount: 3 }],
+    ['under the first page number', { currentPage: 0, pageSize: 2, totalCount: 6 }],
+  ])('counts no call twice when a page repeats an earlier one %s', async (_label, second) => {
+    const ctx = await connect(fetcher);
+    fetcher.mockImplementation(async (_url, _timeout, _context, init) => {
+      const { page } = JSON.parse(String(init.body)) as { page: number };
+      const data = [0, 1].map((i) => call({ variantDbId: `v${i}` }));
+      return jsonResponse(
+        envelope(
+          { data: page === 0 ? data : data.slice(0, second.pageSize) },
+          page === 0 ? { ...second, currentPage: 0, pageSize: 2 } : second,
+        ),
+      );
+    });
+    const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+    expect((structured.results as CallRow[]).map((row) => row.variantDbId)).toEqual(['v0', 'v1']);
+    expect(text).toContain('Genotype-call pull stopped after 2 call(s)');
+  });
+
+  it('counts no call twice when a repeated page names neither samples nor variants', async () => {
+    const ctx = await connect(fetcher);
+    const data = ['0/1', '1/1'].map((genotypeValue) => ({ genotypeValue }));
+    fetcher.mockImplementation(async (_url, _timeout, _context, init) => {
+      const { page } = JSON.parse(String(init.body)) as { page: number };
+      return jsonResponse(envelope({ data }, { currentPage: page, pageSize: 2, totalCount: 3 }));
+    });
+    const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+    expect(structured).toMatchObject({ totalCount: 2, results: data });
+    expect(text).toContain('Genotype-call pull stopped after 2 call(s)');
+  });
 
   it('warns when the pull cap stops the page walk on a page boundary', async () => {
     vi.stubEnv('BRAPI_GENOTYPE_CALLS_MAX_PULL', '8');
