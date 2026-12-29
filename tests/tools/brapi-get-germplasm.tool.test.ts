@@ -6,7 +6,7 @@
  * @module tests/tools/brapi-get-germplasm.tool.test
  */
 
-import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiGetGermplasm } from '@/mcp-server/tools/definitions/brapi-get-germplasm.tool.js';
@@ -18,6 +18,7 @@ import {
   type MockFetcher,
   pathnameOf,
   resetTestServices,
+  TEST_CONFIG,
 } from './_tool-test-helpers.js';
 
 /** The germplasm routes and companions brapi_get_germplasm reads, each advertised for GET. */
@@ -368,6 +369,71 @@ describe('brapi_get_germplasm tool', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(result.warnings).toEqual([expect.stringContaining('GET is not advertised')]);
   });
+  it.each([
+    ['no ID', null, {}],
+    ['a numeric ID', 7, {}],
+    ['its own spelling of the ID', 'G7', {}, 'g7'],
+    ['zeroed pagination', '7', { pagination: { currentPage: 0, pageSize: 0, totalCount: 0 } }],
+    [
+      'one-based pagination',
+      '7',
+      { pagination: { currentPage: 1, pageSize: 1000, totalCount: 1, totalPages: 1 } },
+    ],
+    ['a status that is not a list', '7', { status: { code: 200 } }],
+  ])('keeps the parents of a pedigree with %s', async (_, germplasmDbId, metadata, id = '7') => {
+    const ctx = await connect(fetcher, undefined, GERMPLASM_CALLS.slice(0, 3));
+    const parents = [{ germplasmDbId: 'p1' }, { germplasmDbId: 'p2' }];
+    const attribute = { attributeName: 'Color', attributeValue: 'red' };
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/pedigree'))
+        return jsonResponse({ metadata, result: { germplasmDbId, parents } });
+      if (url.endsWith('/attributes'))
+        return jsonResponse({
+          metadata: 'status' in metadata ? metadata : {},
+          result: { data: [{ ...attribute, germplasmDbId }] },
+        });
+      return jsonResponse(envelope({ germplasmDbId: id }));
+    });
+    const result = await brapiGetGermplasm.handler({ alias: 'default', germplasmDbId: id }, ctx);
+    expect(result).toMatchObject({
+      parents,
+      parentsStatus: 'complete',
+      directParentCount: 2,
+      attributes: [attribute],
+      attributesStatus: 'complete',
+      warnings: [],
+    });
+  });
+
+  it('gives pedigree and attributes the full request timeout and its retries', async () => {
+    resetTestServices();
+    fetcher = initTestServices({ ...TEST_CONFIG, retryMaxAttempts: 2 });
+    const ctx = await connect(fetcher, undefined, GERMPLASM_CALLS.slice(0, 4));
+    const attempts = new Map<string, number[]>();
+    fetcher.mockImplementation(async (url, timeoutMs) => {
+      const route = pathnameOf(url).split('/').at(-1) ?? '';
+      const seen = [...(attempts.get(route) ?? []), timeoutMs];
+      attempts.set(route, seen);
+      if (route !== 'g' && seen.length === 1) throw serviceUnavailable('HTTP 503', { status: 503 });
+      if (route === 'pedigree')
+        return jsonResponse(envelope({ parents: [{ germplasmDbId: 'p1' }] }));
+      if (route === 'attributes')
+        return jsonResponse(envelope({ data: [{ attributeName: 'Color' }] }));
+      return jsonResponse(envelope({ germplasmDbId: 'g' }));
+    });
+    const result = await brapiGetGermplasm.handler({ alias: 'default', germplasmDbId: 'g' }, ctx);
+    expect(result).toMatchObject({
+      parents: [{ germplasmDbId: 'p1' }],
+      parentsStatus: 'complete',
+      attributes: [{ attributeName: 'Color' }],
+      attributesStatus: 'complete',
+    });
+    expect(attempts.get('pedigree')).toEqual([1_000, 1_000]);
+    expect(attempts.get('attributes')).toEqual([1_000, 1_000]);
+    // The descendant count only decorates the record.
+    expect(attempts.get('progeny')).toHaveLength(1);
+  });
+
   it('retains valid attributes on timeout and propagates cancellation', async () => {
     const ctx = await connect(fetcher, undefined, GERMPLASM_CALLS.slice(0, 3));
     const controller = new AbortController();

@@ -11,6 +11,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
+import { reportedErrors } from '@/services/brapi-client/status-message.js';
 import { resolveDialect } from '@/services/brapi-dialect/index.js';
 import {
   DISCOVERY_NOT_FOUND_ERROR,
@@ -31,7 +32,11 @@ import {
 } from '../shared/find-helpers.js';
 import { literal, prose } from '../shared/markdown-literals.js';
 import { PageWalk } from '../shared/pagination.js';
-import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
+import {
+  lookupRecord,
+  namesOtherRecord,
+  RECORD_LOOKUP_INCONCLUSIVE,
+} from '../shared/record-lookup.js';
 
 const GermplasmSchema = z
   .object({
@@ -278,10 +283,6 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     }
 
     const id = encodeURIComponent(input.germplasmDbId);
-    const options = buildRequestOptions(connection, undefined, {
-      timeoutMs: getServerConfig().companionTimeoutMs,
-      retryMaxAttempts: 0,
-    });
     const supportsProgeny = supportsMethod(
       profile.supported['germplasm/{germplasmDbId}/progeny'],
       'GET',
@@ -304,7 +305,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
           connection.baseUrl,
           `/germplasm/${id}/${route}`,
           ctx,
-          options,
+          buildRequestOptions(connection),
         );
       } catch (err) {
         if (
@@ -320,7 +321,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
         );
       }
       const result = env.result;
-      if (result?.germplasmDbId !== undefined && result.germplasmDbId !== input.germplasmDbId)
+      if (namesOtherRecord(result?.germplasmDbId, input.germplasmDbId))
         return incomplete('the response identified a different germplasm');
       const raw: unknown =
         route === 'pedigree' ? result?.parents : Array.isArray(result) ? result : result?.data;
@@ -330,21 +331,21 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
         if (!parsed.success || Object.keys(parsed.data).length === 0) continue;
         if (
           route === 'attributes' &&
-          parsed.data.germplasmDbId !== undefined &&
-          parsed.data.germplasmDbId !== input.germplasmDbId
+          namesOtherRecord(parsed.data.germplasmDbId, input.germplasmDbId)
         )
           continue;
         rows.push(parsed.data);
       }
       if (rows.length !== raw.length)
         return incomplete('malformed or mismatched entries were omitted');
-      if (env.metadata?.status?.some((s) => s.messageType === 'ERROR'))
+      if (reportedErrors(env.metadata, undefined))
         return incomplete('the server reported an error');
-      // Pedigree pagination counts the one pedigree record, not its nested parents.
+      // A pedigree is one record, so its pagination says nothing about the parents inside it.
       if (
+        route === 'attributes' &&
         new PageWalk().advance(
           0,
-          route === 'pedigree' && env.metadata?.pagination?.totalCount === 1 ? 1 : rows.length,
+          rows.length,
           getServerConfig().pageSize,
           env.metadata?.pagination,
         ) !== 'last'
@@ -376,10 +377,17 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
           }).catch((err) => recordWarning(warnings, 'study count probe failed', err))
         : Promise.resolve(undefined),
       supportsProgeny
-        ? fetchTotalCount(client, connection.baseUrl, `/germplasm/${id}/progeny`, ctx, {
-            ...options,
-            params: { pageSize: 1 },
-          }).catch((err) => recordWarning(warnings, 'progeny count probe failed', err))
+        ? fetchTotalCount(
+            client,
+            connection.baseUrl,
+            `/germplasm/${id}/progeny`,
+            ctx,
+            buildRequestOptions(
+              connection,
+              { pageSize: 1 },
+              { timeoutMs: getServerConfig().companionTimeoutMs, retryMaxAttempts: 0 },
+            ),
+          ).catch((err) => recordWarning(warnings, 'progeny count probe failed', err))
         : Promise.resolve(undefined),
     ]);
 
