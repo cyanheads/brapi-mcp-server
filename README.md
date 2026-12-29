@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.13.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/cyanheads/brapi-mcp-server/pkgs/container/brapi-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/brapi-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/brapi-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/) [![Status](https://img.shields.io/badge/Status-Beta-yellow.svg?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.13.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/cyanheads/brapi-mcp-server/pkgs/container/brapi-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/brapi-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/brapi-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/) [![Status](https://img.shields.io/badge/Status-Beta-yellow.svg?style=flat-square)](./CHANGELOG.md)
 
 </div>
 
@@ -56,7 +56,7 @@ Plant-breeding data from any BrAPI (Breeding API) v2 server — Breedbase instan
 | `brapi_dataframe_drop` | _Opt-in._ Drop a dataframe by name |
 | `brapi_dataframe_export` | _Opt-in, stdio-only._ Export a dataframe to disk as CSV, Parquet, or JSON |
 | `brapi_build_phenotype_matrix` | Build a germplasm × trait matrix from one or more studies as a dataframe |
-| `brapi_germplasm_performance` | Per-variable aggregates (n, mean, median, sd, min, max) for one germplasm across its studies |
+| `brapi_germplasm_performance` | Pooled trait statistics and a dataframe of per-study results for one accession |
 | `brapi_export_genotype_matrix` | Pivot a variant set's calls into a call set × variant matrix, with VCF-lite or PLINK text |
 | `brapi_submit_observations` | _Opt-in._ Two-phase observation write: `preview` validates, `apply` confirms and writes |
 | `brapi_raw_get` | Passthrough to any `GET /{path}` endpoint no curated tool covers |
@@ -88,11 +88,11 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 ### `brapi_connect` <sub>tool</sub>
 
-- `baseUrl` and `auth` are optional: omitted values come from `BRAPI_<ALIAS>_*` env vars, the built-in aliases, then `BRAPI_DEFAULT_*` (see [Per-alias credentials](#per-alias-credentials)); `alias` (default `default`, pattern `^[a-zA-Z0-9_-]+$`) keeps several servers registered at once; `auth.mode` is `none`, `bearer`, `api_key`, `sgn` (Breedbase `/token` exchange), or `oauth2` (client credentials)
+- Give a public `baseUrl` or choose a configured `alias` (default `default`, pattern `^[a-zA-Z0-9_-]+$`). The alias description lists configured hosts and login modes. The server rejects `auth` arguments. For authenticated access use [per-alias credentials](#per-alias-credentials). Rotate credentials previously sent as tool arguments.
 - Returns the orientation envelope: `server` identity, `auth` summary, `capabilities` (`supported`, `notableGaps`), active `dialect`, `content` counts, `attribution` for built-in servers, and `nextToolSuggestions` naming the entry-point finders this server can serve
-- Typed errors: `auth_session_required`, `auth_base_url_mismatch`, `alias_base_url_unset`, `alias_base_url_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `upstream_unauthorized`, `upstream_forbidden`, `capability_discovery_unavailable` (retryable); a failed connect leaves any earlier registration under the alias intact
+- Typed errors: `base_url_required`, `auth_base_url_mismatch`, `alias_base_url_unset`, `alias_base_url_invalid`, `alias_login_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `upstream_unauthorized`, `upstream_forbidden`, `capability_discovery_unavailable` (retryable); a failed connect leaves any earlier registration under the alias intact
 - When both discovery routes return HTTP 404, `capability_discovery_not_found` asks for the full BrAPI base URL, including its version prefix. A root URL gets a candidate ending in `/brapi/v2`.
-- Optional for an alias the server has a URL for (`default` when `BRAPI_DEFAULT_BASE_URL` is set, a built-in, or a `BRAPI_<ALIAS>_BASE_URL` alias): any other tool or resource connects it on first use, as `brapi_connect` with no `baseUrl` or `auth` would, and concurrent first calls share one connect. An alias with no URL of its own still fails `unknown_alias`, even with `BRAPI_DEFAULT_*` set, so a mistyped alias never reaches the default server. Those tools and resources declare the connect failures they can hit (the token, discovery, auth-wall, `alias_base_url_invalid`, and `private_address_blocked` errors above), each with a recovery hint
+- Optional for an alias the server has a URL for (`default` when `BRAPI_DEFAULT_BASE_URL` is set, a built-in, or a `BRAPI_<ALIAS>_BASE_URL` alias): any other tool or resource connects it on first use, as `brapi_connect` with the alias alone would, and concurrent first calls share one connect. An alias with neither a URL nor a login of its own still fails `unknown_alias`, even with `BRAPI_DEFAULT_*` set, so a mistyped alias never reaches the default server. One with a login and no URL fails `alias_base_url_unset`. Those tools and resources declare the connect failures they can hit (the token, discovery, auth-wall, `alias_base_url_unset`, `alias_base_url_invalid`, `alias_login_invalid`, and `private_address_blocked` errors above), each with a recovery hint
 
 ---
 
@@ -114,6 +114,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 - Filters: `crop`, `trialTypes`, `seasons`, `locations`, `programs`, `trials`, `studyNames`, `variables` (studies that recorded those variable IDs), `active`; on SGN servers (CassavaBase, Breedbase, Sweetpotatobase), which ignore the location filter on `/studies`, `locations` is applied client-side over the scanned studies, and `totalCount` is the matched count
 - `distributions` over `programName`, `studyType`, `seasons`, `locationName`, `commonCropName`
+- For unmatched SGN `studyNames`, the finder tries a case-insensitive substring search within the remaining scope. Check the warning for unresolved names and incomplete scans.
 - `variables` has no per-row check, so it is verified by count: the same request without it must report a larger total, otherwise a warning says "Could not verify whether 'variables' narrowed the study results." (also when the total can't be compared, as with a multi-request GET union)
 - SGN/Breedbase studies lift missing program IDs and names from `additionalInfo`, preserving the raw metadata.
 
@@ -129,7 +130,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 ### `brapi_find_germplasm` <sub>tool</sub>
 
-- Filters: `names`, `germplasmDbIds`, `germplasmPUIs`, `accessionNumbers`, `crops`, `synonyms`, `collections`, `genus`, `species`; `text` is a client-side substring match on name, PUI, accession, display name, and synonyms that drops non-matching rows. Its first request uses `BRAPI_PAGE_SIZE` independently of inline `loadLimit`; it scans every upstream row when the set fits one dataframe walk (50,000 rows at the default page size). Above that, a first-page miss stops after one request and reports the actual rows scanned; it does not establish absence from the catalog, so pair it with a server-side filter.
+- Filters: `names`, `germplasmDbIds`, `germplasmPUIs`, `accessionNumbers`, `crops`, `synonyms`, `collections`, `genus`, `species`. `text` compares names, display names, synonyms, accessions and PUIs, ignoring case, accents and common separators. Separators between digits remain significant. A bounded scan starts at `BRAPI_PAGE_SIZE`, independent of `loadLimit`. On large SGN catalogs the finder supplements it with upstream name and synonym queries, then checks candidates locally. A partial scan cannot prove absence.
 - Use `studies`, `trials`, or `programs` to scope the result. When the finder has a total from a single route, bounded count probes compare each scope with the same filters minus that scope. A lower count confirms narrowing. Equal, unavailable, or inconclusive counts leave the scope unverified and appear in warnings.
 - `distributions` over `commonCropName`, `genus`, `species`, `collection`, `countryOfOriginCode`
 
@@ -138,7 +139,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 ### `brapi_get_germplasm` <sub>tool</sub>
 
 - `germplasmDbId` required; returns `attributes` and direct `parents`; `germplasm_not_found` when the upstream has no such germplasm
-- Companion counts `studyCount`, `directParentCount`, `directDescendantCount`
+- Check `parentsStatus` and `attributesStatus` before interpreting empty arrays. Unsupported or failed lookups leave the corresponding relationship unknown. `directParentCount` requires a complete lookup. The other companion counts are `studyCount` and `directDescendantCount`.
 
 ---
 
@@ -148,6 +149,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 - `direction` is `ancestors` (default), `descendants`, or `both`. `maxDepth` defaults to 3 and positive values above 10 use 10, reported in the output. The walk stops at 1,000 nodes or 10,000 edges and sets `truncated`.
 - `both` is the union of the two walks: ancestors expand only through `/pedigree` and descendants only through `/progeny`, so a descendant's other parent is not pulled in
 - One edge per parent–child pair; `cycleCount` counts the edges marked `isCycle`, where a germplasm becomes its own ancestor — shared ancestors and siblings are not cycles
+- When the same parent ID fills both female and male roles for the same child, the single edge carries `parentType: "SELF"`.
 - `leafCount` counts graph terminals, including depth-boundary nodes; `confirmedLeafCount` counts non-root nodes whose relevant lookups successfully returned no relatives. `frontier` / `frontierCount` distinguish depth-limited, safety-skipped, failed and unsupported directions; `deadEndCount` still counts nodes with failed lookups
 - `nodes` and `edges` each fit `loadLimit` and a 24,000-byte budget for both array JSON and serialized rendered rows. Trimmed previews retain the discovered graph in `nodesDataframe` and `edgesDataframe`; a first row over budget yields zero inline rows. Preview trimming never changes traversal `truncated`
 - Safety-capped graph tables are marked `truncated` and contain only discovered nodes/edges. `knownOmittedRelativeCount` and `omittedRelativesDataframe` retain already-fetched omitted relatives with `germplasmDbId`, `expansionNodeDbId`, `side` and `ordinal`; unrequested directions have unknown counts. Large frontiers also stage a `frontierDataframe`
@@ -160,7 +162,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 - Filters: `variables`, `variableNames`, `variablePUIs`, `traitClasses`, `ontologies`, `studies`, `methods`, `scales`, `crop`. Multiple distinct studies are unioned by variable ID with `studyDbIds` provenance under one shared page, row and time budget. `studyCoverage` reports complete, partial, failed and unprocessed studies; successful studies remain available when another fails.
 - The BrAPI Community Test Server ignores study scope on variables. A study-only request there returns `all_filters_dropped`. With another supported filter, the finder runs that filter and warns that study membership is unverified.
-- A warning counts skipped rows that lack a usable `observationVariableDbId`. Among the remaining rows, `text` puts matches first and preserves unmatched rows for context. Each matching row carries its own `textMatchRank` in the preview and dataframe, including when two rows share an ID. `textMatchCount` counts these rows. `ontologyCandidates` lists the top 10 with their match source.
+- `textMatchCount` counts ranked matches. When positive, the preview contains only matches. The dataframe keeps all fetched rows when any are omitted, including the unranked context. A zero-match search still previews unranked rows. Each match carries `textMatchRank`, even for repeated IDs. `ontologyCandidates` lists the top ten with the match source. A warning counts rows skipped for unusable variable IDs.
 - Exact PUI matches lead, then exact normalized names. Equally scored name matches favor the shorter normalized name. Matching ignores a trailing pipe-delimited PUI when it matches the record's PUI. Returned names retain the original text.
 - `distributions` summarizes ontology IDs and names separately, including those published under SGN's `ontologyReference`. Trait classes, scale names, and scale data types each have their own counts. Warnings identify missing trait classes and scale names in a nonempty result.
 
@@ -169,7 +171,9 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 ### `brapi_find_observations` <sub>tool</sub>
 
 - Filters: `studies`, `germplasm`, `variables`, `observationUnits`, `observations`, `seasons`, `programs`, `trials`, `observationLevels`, `timestampFrom` / `timestampTo`
-- Study- or germplasm-scoped SGN/Breedbase queries use advertised `/observationunits?includeObservations=true`, preserving zero-valued measurements. Unit totals drive paging; child fields take precedence over inherited unit metadata, and repeated observation IDs are counted once. Observation-level filters are checked after flattening; `appliedFilters` separates upstream requests from client-side criteria on both output surfaces
+- Study- or germplasm-scoped SGN/Breedbase queries use advertised `/observationunits?includeObservations=true`, preserving zero-valued measurements. Unit totals drive paging; child fields take precedence over inherited unit metadata, and repeated observation IDs are counted once. Observation-level filters are checked after flattening; `appliedFilters` separates upstream requests from client-side criteria on both output surfaces.
+- Concurrent reads share the call deadline. A recoverable failure leaves successful studies or accessions available. Check `warnings` for IDs to retry and `dataframe.truncated` for partial rows. Federation carries the source’s partial status.
+- `timestampFrom` and `timestampTo` accept a date or a date-time: `2024-02-29`, `2024-02-29T10:30Z`, `2024-02-29 10:30:00+0200`. Without a zone the time is UTC, and a date includes its whole UTC day. SGN servers compare whole days, so they are sent a wider pair of dates and each row's exact time is checked here. Rows whose time can't be read are then excluded and counted in a warning. Try `seasons` when dates are missing.
 - Outside that embedded-unit route, a GET query with no `studies`, `trials`, `observationUnits`, or `observations` anchor runs a one-row count probe first and skips the bulk pull when the probe fails or reports more than 5,000 matches; `warnings` says so. Germplasm predicates are checked before staging, and counts describe confirmed matches. When collection cannot proceed, `brapi_germplasm_performance` can supply contributing study IDs for a study-scoped retry
 - `distributions` over `observationVariableName`, `studyName`, `germplasmName`, `observationLevel`, `season` (labeled by `seasonDbId`, else name plus year, else name, else year)
 
@@ -187,14 +191,15 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 - Filters: `images`, `observationUnits`, `observations`, `studies`, `imageFileNames`, `mimeTypes`, `descriptiveOntologyTerms`; returns metadata only, with bytes via `brapi_get_image`
 - MIME predicates are checked case-insensitively before staging. Contradictions and rows with missing MIME metadata are excluded and disclosed separately; incomplete scans cannot establish that no upstream match exists
-- With MIME verification, `totalCount` counts confirmed matches in the scan; `upstreamTotalCount` retains the upstream total when available
+- SGN checks `imageFileNames` against the file and display names, `observations` against the image’s observation IDs and ontology terms against its tags. The study comes from the image or a verified observation unit. If a later image page is empty before the reported total, the finder retries page zero once at a larger size within the scan budget, and keeps the first page when that read fails. Check `warnings` for incomplete coverage.
+- With local checks, `totalCount` counts verified matches among scanned rows. `upstreamTotalCount` gives the reported total when available.
 - `distributions` over `mimeType`, `studyName`, `observationUnitName`, `descriptiveOntologyTerms`
 
 ---
 
 ### `brapi_get_image` <sub>tool</sub>
 
-- Supply at least one `imageDbIds` value. The first five distinct IDs are fetched in input order, up to 20 MB each. Pass `deferredImageDbIds` into a follow-up call. `images_unsupported` fires when the server doesn't advertise `/images`.
+- Supply at least one `imageDbIds` value. The first five distinct IDs are fetched in input order, up to 20 MB each. Pass `deferredImageDbIds` into a follow-up call. `images_unsupported` fires when no supported image metadata route is available. Null optional metadata, including dimensions, is omitted.
 - Each image's `source` is `imagecontent` or the `imageURL` fallback. Both sources require an effective `image/*` MIME type (case and parameters normalized; metadata is used when the byte response has no type). Non-image responses and fetch failures land in per-image `errors[]`; successful siblings still return
 - Bytes appear once as `content[]` image blocks. `images[]` carries metadata, MIME, byte size and source only; `format()` renders metadata without repeating base64
 
@@ -202,7 +207,9 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 ### `brapi_find_locations` <sub>tool</sub>
 
-- Filters: `locations`, `locationNames`, `countryCodes` (alphabetic codes uppercased; numeric upstream codes preserved), `countryNames` (English names resolved to alpha-3; on SGN-family servers (CassavaBase, Sweetpotatobase, Breedbase) a name also sends alpha-2, ISO numeric, and the E.164 calling code, and a row matched only by a numeric code is kept when its `countryName` names the requested country, dropped when it names another, and kept with a warning when it doesn't resolve; explicit `countryCodes` are never re-checked, and `totalCount`, distributions, and staging reflect the check), `locationTypes`, `abbreviations`; unresolved names fail unless an effective country-code restriction remains. Optional `bbox` applies before staging; a nonempty box requires all four ordered bounds (`minLat`, `maxLat`, `minLon`, `maxLon`) or fails before location retrieval. An empty box is omitted.
+- Filters: `locations`, `locationNames`, `countryCodes` (alphabetic codes uppercased; numeric upstream codes preserved), `countryNames` (English names resolved to alpha-3; on SGN-family servers (CassavaBase, Sweetpotatobase, Breedbase) a name also sends alpha-2, ISO numeric, and the E.164 calling code, and a row matched only by a numeric code is kept when its `countryName` names the requested country, dropped when it names another, and kept with a warning when it doesn't resolve; this country-name check excludes explicit `countryCodes`, and `totalCount`, distributions, and staging reflect the check), `locationTypes`, `abbreviations`; unresolved names fail unless an effective country-code restriction remains. Optional `bbox` applies before staging; a nonempty box requires all four ordered bounds (`minLat`, `maxLat`, `minLon`, `maxLon`) or fails before location retrieval. An empty box is omitted.
+- A standard server without location search takes no country filter. Rows are then compared here by country, from `countryCode` or `countryName`, so `US` also finds rows stored as `USA`. A warning counts rows that name no country.
+- On SGN, unmatched `locationNames` use the same bounded substring fallback as `studyNames`. Exact matches retain priority.
 - `distributions` over `countryCode`, `locationType`; GeoJSON uses `[longitude, latitude]` by default. The BrAPI test-server dialect declares swapped Point coordinates, reported as `coordinateAxisOrder: "swapped"` with or without a bbox. Axis order never depends on the requested box or preview size
 
 ---
@@ -210,7 +217,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 ### `brapi_find_variants` <sub>tool</sub>
 
 - Filters: `variantSets`, `variants`, `references`, and a genomic region of `referenceName` + `start` (inclusive) / `end` (exclusive), 0-based
-- Reference and overlapping half-open region predicates are verified before staging. Contradictions and records without enough location metadata are excluded and disclosed separately; touching interval endpoints do not overlap
+- Reference and overlapping half-open region predicates are verified before staging. Contradictions and records without enough location metadata are excluded and disclosed separately; touching interval endpoints do not overlap. An identifiable SNP with equal start and end is checked as a single base at `start`. The returned coordinates stay unchanged.
 - Empty or reversed windows return no matches without fetching variant rows. During region verification, `totalCount` counts confirmed matches in the scan and `upstreamTotalCount` retains the upstream total when available
 - `distributions` over `variantType`, `referenceName`, `variantSetDbId`
 
@@ -223,6 +230,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 - `germplasmDbIds` resolves to call sets before the calls search. If you also supply `callSetDbIds`, only their intersection is eligible. A completed lookup with no shared call sets returns an empty result.
 - `distributions` over `callSetName`, `variantName`, `variantSetDbId`, plus the server's `callFormatting`; `search_endpoint_disabled` when the active dialect marks `POST /search/calls` as dead
 - The upstream pull stops at `BRAPI_GENOTYPE_CALLS_MAX_PULL` (default 100,000) and sets `truncated`. When the shared upstream deadline stops a pull after the first page, collected calls remain available, `hasMore` is set, and `warnings` explains the stop. `loadLimit` and the 24,000-byte inline budget bound the preview, with `shown` / `cap` reporting the cut and every collected call staged.
+- With no `totalPages`, call and variant walks use `totalCount` and the served page size, or follow full pages when totals are unknown. A repeated page stops the walk with a warning. Check `upstreamTotalCount` for the reported count when the pull limit binds.
 - Scalar upstream `genotype.values` become single-element arrays in finder results and staged calls. They retain their values; a bare numeric scalar alone does not establish an allele call
 
 ---
@@ -237,6 +245,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 ### `brapi_dataframe_query` <sub>tool</sub>
 
 - `sql` is one read-only statement. Use `SELECT` for rows and aggregation, `DESCRIBE` or `SHOW` for a known table or query, and `SUMMARIZE` for column statistics. SQL refusals carry a specific `data.gateReason` under `sql_rejected`. Qualify a column named `current_schema` with its table alias. Use different column, alias, CTE, or table names for identifiers reserved by the system-catalog gate.
+- `json_serialize_plan` and `json_execute_serialized_sql` are unavailable as functions. For `histogram` and `histogram_values`, pass a static table such as `t`, `'main.t'` or `memory.main.t`. A computed name or a three-part name in a string fails with `sql_rejected`.
 - A query that fails on the data (a cast that does not convert) fails as `sql_execution_error`, a dataframe name that no longer exists as `missing_table`, and a `registerAs` name already in use as `register_as_clash`
 - Returns `rowCount`, typed `columns`, and leading `rows` bounded by `preview`, `rowLimit`, and `BRAPI_CANVAS_MAX_ROWS`, each clamped to the next, then 24,000 bytes on each serialized row array and rendered row section (escaping and markers included). `shown` is the delivered count; `cap` remains the effective row ceiling. An oversized first row returns zero rows: use a narrower projection or aggregation
 - `registerAs` (identifier, ≤63 characters) saves the full result as a new dataframe for chaining
@@ -255,7 +264,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 - `format` is `csv`, `parquet`, or `json`; optional `columns` or `sql` (mutually exclusive) and `filename` (no path separators or `..`; omit for a timestamp-suffixed default); returns the absolute `path`, `sizeBytes`, and `rowCount`
 - Typed errors: `export_dir_unset`, `dataframe_not_found`, `invalid_filename`, `mutually_exclusive_projection`
-- Registered only over stdio with `BRAPI_EXPORT_DIR` set
+- Registered only over stdio with `BRAPI_EXPORT_DIR` set. `expiresAt` describes dataframe provenance. Exported files survive expiry. An explicit dataframe drop can remove unchanged exports associated with the table. The server skips files it cannot identify as those exports.
 
 ---
 
@@ -264,19 +273,20 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 - `studies` required (≥1), optional `variables` / `germplasm` subsets; `shape` `wide` (default) or `long`; `aggregate` `mean` (default), `median`, `first`, or `all` (always long form); `loadLimit` caps matching observations per study, defaulting to 50,000 independently of the finder preview setting
 - Pages each study's observations against the upstream total, preferring embedded observation units on SGN/Breedbase when advertised so zeros are retained; unit totals count raw units, while `loadLimit` counts matching observations. Other servers retain the `/observations` and fallback paths. Study / variable / germplasm subsets are checked on returned rows
 - `extraFilters` are forwarded, then checked against the rows the matrix is built from, as on `brapi_find_observations`: `warnings` names a key the rows contradict and the keys no row can speak to
-- Returns the matrix as a dataframe plus `observationCount`, `germplasmCount`, `variableCount`, and `variableLegend` mapping SQL-safe column names to variable names; `truncated` / `cap` flag a study whose scan stopped before its total (at `loadLimit`, the page cap, a failed, empty, or repeated page, or the call deadline) and the notice names it with the rows examined
-- Long rows retain observation and unit IDs, germplasm name, season and available field design. A season is labeled by its `seasonDbId`, else name plus year, else name, else year. `replicateIndex` is encounter order.
+- Returns the matrix as a dataframe plus `observationCount`, `germplasmCount`, `variableCount`, and `variableLegend` keyed by variable ID in long form or SQL-safe column name in wide form; `truncated` / `cap` flag a study whose scan stopped before its total (at `loadLimit`, the page cap, a failed, empty, or repeated page, or the call deadline) and the notice names it with the rows examined
+- Long rows retain observation and unit IDs, germplasm name, `observationVariableName`, `studyName`, `locationDbId`, `locationName`, season and available field design. Missing labels stay null. A season is labeled by its `seasonDbId`, else name plus year, else name, else year. `replicateIndex` is encounter order.
 - Long rows use positions supplied with observations or units. For standard observations missing a position, the matrix looks up units by study and matches `observationUnitDbId`. Use `designLegend` to map columns to the source's relationship levels. Unresolved values stay null. Check `warnings` for gaps in the unit lookup even when observation coverage is complete.
-- Wide cells pool observations across studies. `countLegend` maps each value column to its count column, which counts numeric values used by `mean` or `median`, one value when `first` has a row, and zero when no value contributes.
-- `studies` retains the requested IDs; `coverage.studies` distinguishes `contributed`, `empty`, `failed`, `partial`, and `unprocessed` outcomes with collected counts. `coverage.partial` and `truncated` disclose failed or incomplete pulls on both output surfaces. A failed study does not prevent the others from building the matrix; the call fails only when every study failed. `no_observation_path` when the server exposes neither observation route
+- Wide cells pool observations across studies. `countLegend` maps each value column to its count column, which counts numeric values used by `mean` or `median`, one value when `first` has a row, and zero when no value contributes. Blank and whitespace-only measurements are excluded from statistics and counts. Long rows keep the original values, including blanks.
+- `studies` lists each requested ID once, in first-seen order; `coverage.studies` distinguishes `contributed`, `empty`, `failed`, `partial`, and `unprocessed` outcomes with collected counts. `coverage.partial` and `truncated` disclose failed or incomplete pulls on both output surfaces. A failed study does not prevent the others from building the matrix; the call fails only when every study failed. `no_observation_path` when the server exposes neither observation route
 
 ---
 
 ### `brapi_germplasm_performance` <sub>tool</sub>
 
 - `germplasmDbId` is required. SGN/Breedbase uses advertised germplasm-scoped embedded units, walking their raw total without the study-discovery cap. Other servers discover up to 200 studies across at most 50 pages. Check `coverage.discoveryLimited` for unavailable or incomplete discovery. Pass `studyDbIds` to skip discovery and restrict collection to those studies. Use `variables` for a subset. A missing germplasm returns `germplasm_not_found`.
-- `perVariable` rows carry `n`, `mean`, `median`, `sd` (omitted when n < 2 or non-numeric), `min`, `max`, `studyCount`, `studyDbIds`, and `seasons` (labeled by `seasonDbId`, else name plus year, else name, else year)
-- `studyCount` / `studyDbIds` remain contributors only. Additive `coverage` distinguishes contributed, empty, failed, partial, and unprocessed studies; scoped-unit scans report raw units, pages, total when known, and completion. An incomplete unit walk cannot establish the unseen study count. Repeated observation IDs are counted once; distinct-ID replicates and zero values remain. Optional `loadLimit` caps matching observations per study, defaulting to 50,000 on explicit and discovered study paths; page, observation, and deadline limits are disclosed, and deadline-skipped studies receive one count warning
+- `perVariable` pools nonblank measurements across studies. It reports `n`, `mean`, `median`, `sd` (omitted for fewer than two measurements or nonnumeric values), `min`, `max`, `studyCount` and `seasons`. When text values such as `NR` are mixed with numbers, `numericCount` says how many values the statistics cover. A measured zero counts. For more than ten contributing studies, use the staged table to retrieve `studyDbId` values when `studyDbIds` is omitted.
+- The per-study table groups by `observationVariableDbId` and `studyDbId`. It carries the labels, site, seasons and statistics for each group. Compare sites for one trait by filtering on its variable ID. An average of study means weights each study equally, while the pooled mean weights measurements.
+- `studyCount` / `studyDbIds` remain contributors only. `coverage.counts` distinguishes contributed, empty, failed, partial and unprocessed studies. Above ten known studies `coverage.studies` lists exceptions only. Scoped-unit scans report raw units, pages, total when known, and completion. An incomplete unit walk cannot establish the unseen study count. Repeated observation IDs are counted once; distinct-ID replicates and zero values remain. Optional `loadLimit` caps matching observations per study, defaulting to 50,000 on explicit and discovered study paths; page, observation, and deadline limits are disclosed, and deadline-skipped studies receive one count warning
 - `truncated: true` identifies incomplete observation scans; `coverage.partial` also covers failed studies
 
 ---
@@ -296,10 +306,12 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 
 ### `brapi_submit_observations` <sub>tool</sub>
 
-- `studyDbId` plus 1–5,000 `observations`; a row with `observationDbId` updates via `PUT`, one without creates via `POST`, and nothing is deleted
-- `mode: "preview"` (default) returns `valid`, `invalid`, `routing` counts, and `perRowWarnings` without writing; `mode: "apply"` asks the caller to confirm (`force: true` skips it) and writes only on the round that redeems the server's record of that prompt, for the same caller, server, study, and rows — a pre-supplied or replayed answer is asked again — and returns `posted`, `updated`, and `studyObservationCount` (omitted with a warning when the server can't scope `/observations` to the study); failures are `observations_unsupported`, `study_not_found`, `post_unsupported`, `put_unsupported`, and `user_declined`
+- Supply `studyDbId` and 1–5,000 `observations`. Every row carries that study ID. Rows with `observationDbId` update via `PUT`, the others create via `POST`. The tool deletes nothing.
+- `mode: "preview"` (default) returns `valid`, `invalid`, `routing` counts, and `perRowWarnings` without writing; `mode: "apply"` asks the caller to confirm (`force: true` skips it) and writes only on the round that redeems the server's record of that prompt, for the same caller, server, study, and rows — a pre-supplied or replayed answer is asked again — and returns `posted`, `updated`, and `studyObservationCount` (omitted with a warning when the server can't scope `/observations` to the study); failures are `observations_unsupported`, `study_not_found`, `study_unverified`, `post_unsupported`, `put_unsupported`, and `user_declined`
+- Creates are sent once. `create_outcome_unknown` or a deadline during a create means the rows might already be stored, so check the study before resubmitting. `update_outcome_unknown` means the same for updates, which are safe to send again. `write_not_sent` means nothing reached the server.
+- `succeeded` lists each request the server answered with success, with the rows `sent` and `returned`. A server can store rows it doesn't return, so a lower `returned` is a reason to check the study, not to resubmit. On mixed success, `failure` names the other request: its `method`, `rowIndexes` (zero-based), and `outcome`, one of `not_sent`, `rejected`, or `unconfirmed`. Resubmit only those rows, never the whole batch.
 - Review `perRowWarnings` for values that conflict with a declared scale and units, or for variables, units, or update targets outside the study. `flagged` counts each warned row once and appears in the apply confirmation. Review scan-level warnings for incomplete checks. Advisory findings leave the existing validity and write routing intact.
-- When a server ignores study filters on variables, as the BrAPI Community Test Server does, the review checks available scales by submitted variable ID. Study membership stays unverified and `knownVariableCount` stays zero. Conflicting scales for the same ID leave that check unavailable. Warnings identify skipped or incomplete checks. Unit and observation checks continue independently.
+- When a server ignores study filters on variables, as the BrAPI Community Test Server does, the review checks available scales by submitted variable ID. Study membership stays unverified and `knownVariableCount` stays zero. Conflicting scales for the same ID leave that check unavailable. Warnings identify skipped or incomplete checks. Unit and observation checks continue independently. When the study variable page fails or is incomplete, the review checks unresolved scales by ID within the remaining budget and reports how many could not be checked.
 - Registered only when `BRAPI_ENABLE_WRITES=true`; requires the `brapi:write:observations` scope
 
 ---
@@ -309,6 +321,7 @@ Identifier filters also accept their BrAPI `*DbId` / `*DbIds` spellings where eq
 - `path` is a relative route such as `/samples` (a full URL fails as `cross_origin_path`); optional `params` and `loadLimit`
 - Returns the envelope (`url`, `metadata`, `result`) plus a `suggestion` when a curated tool covers the endpoint or takes the IDs it lists. List previews (`result` arrays or `result.data`) fit `loadLimit` and 24,000 bytes on each serialized row array and rendered row section, markers and escaping included; non-list results and envelope siblings are preserved. Rows omitted inline stay staged within the walk limits, including an oversized first row that leaves zero inline rows
 - `params.page` / `params.pageSize` fetches only the requested upstream page; a trimmed page is staged without walking more pages. SQL offsets page that staged table independently of upstream pagination: use deterministic `ORDER BY`, advance by actual rows shown, and use a narrower projection when zero rows fit
+- Both raw tools preserve rows that contradict a comparable filter and warn with an example. A missing field, a pattern containing `%` or `*`, and paging or sorting controls provide no such evidence. A smaller final page can complete the walk when the bounds and distinct row identities agree.
 
 ---
 
@@ -380,17 +393,21 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 BrAPI-specific:
 
 - Shared finder contract: the seven filter finders (studies, germplasm, variables, observations, images, locations, variants) take `alias`, `loadLimit`, and `extraFilters` (keys from `brapi_describe_filters`), and return `results`, `hasMore`, `distributions`, and an optional `dataframe` handle; `results` stops at `loadLimit` or 24,000 bytes on either array JSON or serialized escaped row text, whichever binds first, retaining the first matched row even when it alone exceeds the budget. `truncated` / `shown` / `cap` report the cut
+- All eight finders show up to 20 most frequent values per distribution on both output surfaces. `distributionOmitted` counts additional distinct values by field. Aggregate the staged rows for the rest, expanding list-valued fields first. Filter checks and refinement hints use the complete counts.
 - Dataframe spillover: when `results` holds fewer rows than matched, finders stage the matched set (paging the rest of the result, up to 50 pages and 50,000 rows) in a DuckDB `df_<uuid>` table and return its handle
 - Dialect adapters (`spec`, `brapi-test`, `breedbase`, `cassavabase`, `bms`), detected per connection, translate v2.1 plural filters into the form each server family honors, drop filters it ignores, and switch to `POST /search/{noun}` when a `GET` would narrow a multi-value filter; `BRAPI_<ALIAS>_DIALECT` pins one
+- The `spec` dialect selects GET keys and POST bodies per endpoint. For example, one trial uses `trialDbId` on GET and multiple trials use `trialDbIds` in a supported search body.
 - When a compatible POST search is unavailable, finders can split a scalar-only GET into bounded requests and deduplicate their results by resource ID. Alternatives within one filter are ORed and different filters are ANDed. Check the warnings and coverage for combinations the scan could not complete.
 - Several connections at once under named aliases, with three public Breedbase servers built in and credentials resolved per alias from env vars, so they stay out of the LLM context
-- Capability-aware calls: each connection's `/serverinfo` + `/calls` profile is cached and checked before a tool calls an endpoint; a per-connection concurrency cap and exponential-backoff retries cover 429/5xx
+- Capability-aware calls: each connection's `/serverinfo` + `/calls` profile is cached and checked before a tool calls an endpoint; a per-connection concurrency cap and exponential-backoff retries cover eligible reads and idempotent updates on 429/5xx
 
 Agent-friendly output:
 
 - Upstream names, identifiers, and advisory fields render as literal text. Structured values and generated pedigree diagrams retain their original semantics
 - Typed failures: every connection-scoped tool and resource fails with `unknown_alias` for an alias that is neither registered nor configured on the server (a configured alias connects on first use) and with `private_address_blocked`, caching and registering nothing, when its base URL is a private or reserved address the server may not reach; a filter finder fails with `all_filters_dropped` instead of widening to an unfiltered pull when the dialect drops every filter supplied, and `brapi_build_phenotype_matrix` fails with `dialect_all_filters_dropped` when the dialect drops the study filter for every requested study
-- An empty or whitespace-only ID or filter value fails at the input schema instead of reaching the upstream, where a blank filter widens the pull and a blank ID malforms the request path; an empty `text` still means no text filter
+- An empty string in an optional text field is treated as omitted on read-only tools, and for connect `alias` and `baseUrl`, query `registerAs`, and export `filename` and `sql`. Whitespace-only filters, blank required IDs and blank ID array entries remain invalid. Submission stays strict, including `observationDbId`.
+- `service_unsupported` identifies a missing required service or method. Check `brapi_server_info` or switch aliases. BrAPI rejections can carry a safe explanation in `data.upstreamMessage`.
+- Study, germplasm, image and variable reads can recover an exact ID from a list or search when the detail route is unavailable. Incomplete evidence leaves identity unresolved.
 - Query echo on every finder: `totalCount`, `returnedCount`, and `appliedFilters`; embedded observation pulls separate upstream requests from client-side criteria, and `brapi_find_studies` lists client-side `locations` separately. A `refinementHint` points at a complete dataframe or suggests narrower filters when the scan stopped short; empty results carry a `notice`, and `warnings` disclose limitations
 - Negative pagination totals mean the count is unknown. Raw tools preserve the upstream metadata. A missing companion count such as `studyCount` leaves the number of related records unresolved.
 - Graceful partial failure: `brapi_get_image` returns per-image `errors[]` and `warnings[]` rows instead of failing the batch
@@ -399,6 +416,8 @@ Agent-friendly output:
 ### Working with dataframes
 
 When a finder's inline `results` holds fewer rows than matched — `loadLimit` or the 24,000-byte inline budget bound first — the response carries a `dataframe` handle: `tableName`, `rowCount`, `columns`, `createdAt`, and `expiresAt`. `totalCount` is the upstream total for unfiltered walks, the matched total for a complete locally filtered walk, and absent when a locally filtered scan is incomplete. `truncated` and `warnings` disclose a stopped walk, with `maxRows` when the row cap fired. Columns renamed to pass the SQL identifier check map back to their upstream keys in `columnLegend`.
+
+Use `TRY_CAST(value AS DOUBLE)` for numeric comparisons, ordering, and aggregation when a column mixes numbers with text or missing-value markers. On unauthenticated HTTP deployments, a full canvas pool can reclaim a workspace idle for ten minutes before its listed expiry. If a table is missing, rerun the tool that staged it.
 
 Staging notices name the table and the tools to describe or query it. Finder previews stage collected matches when cut, including the merged collection from `brapi_federated_find`. Raw reads and pedigree walks stage rows omitted from their previews within the walk limits. Matrices are staged for SQL. `brapi_dataframe_export` is available on configured stdio deployments.
 
@@ -489,11 +508,11 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 # Server listens at http://localhost:3010/mcp
 ```
 
-No env vars are required: the built-in aliases (`bti-cassava`, `bti-sweetpotato`, `bti-breedbase-demo`) connect as-is, and `brapi_connect` accepts any other BrAPI v2 URL at runtime. For servers that need a login, set credentials as env vars so passwords, tokens, and keys stay out of the LLM context (see [Per-alias credentials](#per-alias-credentials)).
+No env vars are required: the built-in aliases `bti-sweetpotato` and `bti-breedbase-demo` connect as-is, and `brapi_connect` accepts any other BrAPI v2 URL at runtime. For servers that need a login, set credentials as env vars so passwords, tokens, and keys stay out of the LLM context (see [Per-alias credentials](#per-alias-credentials)).
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - [`@duckdb/node-api`](https://www.npmjs.com/package/@duckdb/node-api), installed as a regular dependency, with prebuilt native bindings for macOS, Linux (glibc and musl), and Windows on x64 and arm64. Cloudflare Workers is not supported.
 
 ### Installation
@@ -536,7 +555,7 @@ Every variable is optional.
 | `BRAPI_LOAD_LIMIT` | Default inline row cap for finders; a 24,000-byte budget also bounds the inline rows, and the matched set spills to a dataframe when either cuts them short. | `1000` |
 | `BRAPI_PAGE_SIZE` | Upstream `pageSize` for spillover page walks. The dataframe ceiling is `pageSize × 50`, capped at 50,000 rows. | `1000` |
 | `BRAPI_MAX_CONCURRENT_REQUESTS` | Per-connection concurrency cap. | `4` |
-| `BRAPI_RETRY_MAX_ATTEMPTS` / `BRAPI_RETRY_BASE_DELAY_MS` | Retries on 429/5xx and timeouts, and the exponential-backoff base delay. Eligible timeout retries require room for another attempt in the shared budget. | `3` / `500` |
+| `BRAPI_RETRY_MAX_ATTEMPTS` / `BRAPI_RETRY_BASE_DELAY_MS` | Retries on 429/5xx and timeouts for reads and updates, and the exponential-backoff base delay. Observation creates are sent once. A timeout retries only while the shared budget has room for another attempt. | `3` / `500` |
 | `BRAPI_REQUEST_TIMEOUT_MS` | Default per-request HTTP timeout. Primary embedded observation-unit reads can use the remaining shared call budget. | `30000` |
 | `BRAPI_CALL_DEADLINE_MS` | Shared upstream budget starting at the MCP call's start. Dataframe walks get up to 80% of this budget within the same deadline. Leave headroom under your client's request timeout, which defaults to 60 seconds in the MCP TypeScript SDK. | `50000` |
 | `BRAPI_COMPANION_TIMEOUT_MS` | Timeout for non-critical enrichment calls (FK lookups, count probes), which also skip retries. | `8000` |
@@ -573,21 +592,21 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Per-alias credentials
 
-`brapi_connect` fills `baseUrl` and `auth` from env vars when the agent omits them, in this order:
+Configure one alias per login, even when two logins use the same server. `brapi_connect` resolves the base URL in this order.
 
-1. **Agent input**, within the pairing rules below.
+1. **Caller `baseUrl`**, subject to the pairing rules below.
 2. **Per-alias env vars**: `BRAPI_<ALIAS>_*`, uppercased with hyphens as underscores (`my-server` → `BRAPI_MY_SERVER_*`).
 3. **Built-in aliases**: see [Built-in aliases](#built-in-aliases).
 4. **`BRAPI_DEFAULT_BASE_URL`**, for an alias with no URL or credentials of its own.
 
-Env credentials go only to the server configured with them:
+Env credentials pair with the server they are configured for, and a tool call can't point them at another one:
 
 - An alias's credentials pair with its `BRAPI_<ALIAS>_BASE_URL`, else its enabled built-in URL. A caller `baseUrl` that points elsewhere fails with `auth_base_url_mismatch`. Credentials with no URL of their own, including those left behind by a built-in disabled via `BRAPI_BUILTIN_ALIASES_DISABLED`, fail with `alias_base_url_unset` and are never sent to `BRAPI_DEFAULT_BASE_URL`.
 - `BRAPI_DEFAULT_*` credentials attach only when the resolved URL is `BRAPI_DEFAULT_BASE_URL`; an alias pointed anywhere else connects without auth unless it has credentials of its own. With no `BRAPI_DEFAULT_BASE_URL` set, default credentials fail with `alias_base_url_unset`.
 
-URLs compare after normalizing host case, default ports, and trailing slashes. Caller-supplied `auth` is never mixed with env credentials.
+URLs compare after normalizing host case, default ports, and trailing slashes. A base URL is an absolute `http(s)` URL without credentials, a query string, or a fragment. A token request goes only to the configured host or its HTTPS address, so set `_OAUTH_TOKEN_URL` to the final address. Only the server configuration supplies login credentials.
 
-Each alias carries one credential family, and the auth mode follows from which fields are set. Mixing families within an alias raises a `ValidationError`.
+Each alias carries one login, and the auth mode follows from which fields are set. An alias with more than one fails with `alias_login_invalid`. Capability profiles and cached reference data are kept per login.
 
 | Vars set | Resolved `mode` |
 |:---------|:----------------|
@@ -600,7 +619,7 @@ Each alias carries one credential family, and the auth mode follows from which f
 `BRAPI_<ALIAS>_DIALECT` pins the dialect adapter (`spec`, `brapi-test`, `breedbase`, `cassavabase`, `bms`) when detection picks the wrong one; `auto` or unset detects it.
 
 ```sh
-# .env — attach write credentials to the built-in 'bti-cassava' alias
+# .env — log in to the built-in 'bti-cassava' alias
 BRAPI_BTI_CASSAVA_USERNAME=alice
 BRAPI_BTI_CASSAVA_PASSWORD=...
 # (BASE_URL omitted — the built-in registry covers it)
@@ -611,19 +630,19 @@ BRAPI_PROD_API_KEY=...
 BRAPI_PROD_API_KEY_HEADER=X-API-Key
 ```
 
-The agent then calls `brapi_connect({ alias: 'bti-cassava' })` with no `baseUrl`, no `auth`, and no secrets in the prompt, or skips that call: any tool given `alias: 'bti-cassava'` connects it the same way on first use.
+Call `brapi_connect({ alias: 'bti-cassava' })` or pass that alias to another tool to connect on first use.
 
 ### Built-in aliases
 
-These public BrAPI v2 endpoints connect with no configuration. Their orientation envelope carries license, citation, and homepage in an `attribution` block ([Creative Commons Attribution](https://creativecommons.org/licenses/by/4.0/)).
+The URLs of these BrAPI v2 servers are built in. `bti-cassava` needs a CassavaBase login, and the other two connect with no configuration. Their orientation envelope carries license, citation, and homepage in an `attribution` block ([Creative Commons Attribution](https://creativecommons.org/licenses/by/4.0/)).
 
 | Alias | Upstream | Hosted by | Crop | Notes |
 |:------|:---------|:----------|:-----|:------|
-| `bti-cassava` | [cassavabase.org](https://cassavabase.org/) | Boyce Thompson Institute | Cassava | NextGen Cassava |
+| `bti-cassava` | [cassavabase.org](https://cassavabase.org/) | Boyce Thompson Institute | Cassava | NextGen Cassava. Login required: set `BRAPI_BTI_CASSAVA_USERNAME` and `BRAPI_BTI_CASSAVA_PASSWORD` |
 | `bti-sweetpotato` | [sweetpotatobase.org](https://sweetpotatobase.org/) | Boyce Thompson Institute | Sweet potato | |
 | `bti-breedbase-demo` | [breedbase.org](https://breedbase.org/) | Boyce Thompson Institute | _Demo_ | Sample data only, for onboarding and tests |
 
-The registry holds only servers verified for anonymous reads. Servers that require login, including the Triticeae Toolbox (T3) wheat, oat, and barley hosts, connect through `BRAPI_<ALIAS>_BASE_URL` plus credentials (see [`.env.example`](./.env.example)).
+Other servers that require login, including the Triticeae Toolbox (T3) wheat, oat, and barley hosts, connect through `BRAPI_<ALIAS>_BASE_URL` plus credentials (see [`.env.example`](./.env.example)).
 
 `BRAPI_<ALIAS>_BASE_URL` overrides a built-in URL, e.g. to point `bti-sweetpotato` at a staging mirror via `BRAPI_BTI_SWEETPOTATO_BASE_URL`. `BRAPI_<ALIAS>_USERNAME` and friends attach credentials on top of the built-in URL; each Breedbase instance has its own user table, so write access needs a separate account on each. `BRAPI_BUILTIN_ALIASES_DISABLED=bti-cassava,bti-breedbase-demo` removes entries.
 
@@ -671,7 +690,7 @@ Two kinds of state scope by tenant and, by default, by MCP session: **connection
 
 | Shape | Settings | Isolation | Best for |
 |:------|:---------|:----------|:---------|
-| **Per-session (default)** | `MCP_AUTH_MODE=none` + HTTP stateful + `BRAPI_SESSION_ISOLATION=true` | Each MCP session gets its own connections and canvas. Requests without a session share one tenant-wide namespace, so `brapi_connect` refuses their caller-supplied `auth` with `auth_session_required`; keyless connections and operator env credentials still work. | Multi-user hosting without SSO |
+| **Per-session (default)** | `MCP_AUTH_MODE=none` + HTTP stateful + `BRAPI_SESSION_ISOLATION=true` | Each MCP session gets its own connections and canvas. Requests without a session share one tenant-wide namespace. Authentication to BrAPI comes from the configured alias. | Multi-user hosting without SSO |
 | **Per-user credentials** | `MCP_AUTH_MODE=jwt` or `oauth` (+ HTTP stateful) | Each user's JWT `tid` claim is its own tenant; sessions sub-scope inside it when isolation is on. | Multi-user hosting with institutional SSO; the strongest separation |
 | **Shared workspace** | `MCP_AUTH_MODE=none` + `BRAPI_SESSION_ISOLATION=false` | All callers share one tenant's connections and canvas. | One researcher running parallel agents on shared upstream credentials |
 
@@ -685,7 +704,7 @@ On HTTP without per-user auth, `brapi_dataframe_describe` lists dataframes witho
 |:----------|:--------|
 | `src/index.ts` | `createApp()` entry point: registers tools (behind their feature flags), resources, and prompts, and inits services. |
 | `src/config` | Server env parsing (Zod), per-alias credential resolution, and the built-in alias registry. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and shared helpers. Twenty-five tools across connection, retrieval, analysis, write, and raw passthrough. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and shared helpers. Twenty-six tools across connection, retrieval, analysis, write, and raw passthrough. |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
 | `src/mcp-server/prompts` | Prompt definitions (`*.prompt.ts`). |
 | `src/services` | BrAPI client, dialect adapters, filter catalog, canvas bridge, capability registry, ISO country resolver, ontology resolver, reference-data cache, server registry. |

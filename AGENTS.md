@@ -2,9 +2,9 @@
 
 **Server:** brapi-mcp-server
 **Version:** 0.13.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (protocol revisions 2026-07-28 and 2025-*)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -46,51 +46,11 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ### Tool — connection bootstrap
 
-`brapi_connect` registers a BrAPI server under a named alias, forces a capability refresh, and inlines the full orientation envelope so one call orients the agent. `baseUrl` and `auth` are both `optional()` — when omitted, `resolveConnectInput` fills them from `BRAPI_<ALIAS>_*` then `BRAPI_DEFAULT_*` env vars, so credentials never enter the LLM context. Same envelope is available on-demand via `brapi_server_info`.
+`brapi_connect` accepts an `alias` and optional `baseUrl`. `resolveConnectInput` derives any login from server configuration. Reject unknown input, including `auth`, before making requests. The orientation envelope includes only the authentication mode and can also be read through `brapi_server_info`.
 
-Every other connection-scoped tool and resource resolves its connection through `requireRegisteredConnection` (`tools/shared/find-helpers.ts`). An alias with no registration in the caller's scope but a URL of its own — `BRAPI_<ALIAS>_BASE_URL` (`BRAPI_DEFAULT_BASE_URL` for `default`) or an enabled built-in — is registered on first use as an argument-free `brapi_connect` would register it: token exchange, capability profile (a cached one is reused), then save, with concurrent first calls in one scope sharing a single run (`ServerRegistry.registerOnce`). Any other alias fails `unknown_alias`. The check is deliberately not "`resolveConnectInput` succeeds": that resolver sends an alias with no URL of its own to `BRAPI_DEFAULT_BASE_URL`, so a mistyped alias would silently query the default server. Each caller declares `unknown_alias`, `alias_base_url_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `capability_discovery_unavailable`, `upstream_unauthorized`, and `upstream_forbidden` — the last three also fire on a later call whose cached capability profile expired. A token exchange that stalls fails as a `Timeout` with the upstream-timeout hint, never as `auth_token_exchange_failed`; a base URL or token URL the fetch guard refuses as a private or reserved address fails `private_address_blocked`, caching and registering nothing.
+Every other connection-scoped tool and resource resolves its connection through `requireRegisteredConnection` (`tools/shared/find-helpers.ts`). An alias with no registration in the caller's scope but a URL of its own — `BRAPI_<ALIAS>_BASE_URL` (`BRAPI_DEFAULT_BASE_URL` for `default`) or an enabled built-in — is registered on first use as an argument-free `brapi_connect` would register it: token exchange, capability profile (a cached one is reused), then save, with concurrent first calls in one scope sharing a single run (`ServerRegistry.registerOnce`). An alias with a login but no URL fails `alias_base_url_unset`, since only the operator can complete it. Any other alias fails `unknown_alias`. The check is deliberately not "`resolveConnectInput` succeeds": that resolver sends an alias with no URL of its own to `BRAPI_DEFAULT_BASE_URL`, so a mistyped alias would silently query the default server. Each caller declares `unknown_alias`, `alias_base_url_invalid`, `alias_base_url_unset`, `alias_login_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `capability_discovery_unavailable`, `upstream_unauthorized`, and `upstream_forbidden` — the last three also fire on a later call whose cached capability profile expired. A token exchange that stalls fails as a `Timeout` with the upstream-timeout hint, never as `auth_token_exchange_failed`; a base URL or token URL the fetch guard refuses as a private or reserved address fails `private_address_blocked`, caching and registering nothing.
 
-```ts
-// src/mcp-server/tools/definitions/brapi-connect.tool.ts (abbreviated)
-import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { resolveConnectInput } from '@/config/alias-credentials.js';
-import { ConnectAuthSchema } from '../shared/connect-auth-schema.js';
-
-export const brapiConnect = tool('brapi_connect', {
-  description: 'Connect to a BrAPI v2 server… baseUrl + auth fall back to BRAPI_<ALIAS>_* / BRAPI_DEFAULT_* env vars when omitted.',
-  annotations: { openWorldHint: true, readOnlyHint: false, idempotentHint: true },
-  errors: [
-    { reason: 'auth_token_exchange_failed', code: JsonRpcErrorCode.Forbidden,
-      when: 'SGN or OAuth token exchange against /token failed',
-      recovery: 'Verify the credentials and that the server exposes /token before retrying.' },
-    { reason: 'auth_no_access_token', code: JsonRpcErrorCode.Forbidden,
-      when: 'Token endpoint responded but did not return an access_token',
-      recovery: 'Confirm the credentials are valid and the IdP issues access tokens for this grant.' },
-  ] as const,
-  input: z.object({
-    baseUrl: z.string().optional().describe('Falls back to BRAPI_<ALIAS>_BASE_URL → BRAPI_DEFAULT_BASE_URL.'),
-    auth: ConnectAuthSchema.optional().describe('Falls back to env-derived credentials.'),
-    alias: z.string().regex(/^[a-zA-Z0-9_-]+$/).default('default'),
-  }),
-  output: OrientationEnvelopeSchema,
-  async handler(input, ctx) {
-    // Caller `auth` on session-less shared-tenant HTTP → ctx.fail('auth_session_required') (elided).
-    const resolved = resolveConnectInput(input.alias, { baseUrl: input.baseUrl, auth: input.auth });
-    // Resolve (token exchange) and fetch a fresh profile before saving: a failed
-    // connect leaves the previous registration under the alias intact.
-    const connection = await getServerRegistry().resolve(ctx, {
-      alias: input.alias, baseUrl: resolved.baseUrl, auth: resolved.auth,
-    });
-    await getCapabilityRegistry().profile(connection.baseUrl, ctx, {
-      forceRefresh: true, auth: connection.resolvedAuth,
-    });
-    await getServerRegistry().save(ctx, connection);
-    return buildOrientationEnvelope(ctx, connection, { registry: getCapabilityRegistry(), client: getBrapiClient() });
-  },
-  format: (result) => [{ type: 'text', text: formatOrientationEnvelope(result) }],
-});
-```
+Use `src/mcp-server/tools/definitions/brapi-connect.tool.ts` as the registration pattern. Resolve the connection and refresh its capability profile before saving it. This preserves the previous registration on any failure. A missing URL raises `base_url_required`. Check advertised methods and supported fallbacks before raising `service_unsupported`.
 
 ### Upstream call budgets
 
@@ -101,6 +61,8 @@ export const brapiConnect = tool('brapi_connect', {
 ### Tool — find with dataframe spillover
 
 `find_*` tools share a pattern: pull one page (usually capped at `loadLimit`; germplasm text scans use configured `pageSize`), walk the remaining pages when it shows more exist (the upstream `totalCount` exceeds it, or, with no `totalCount`, it came back full), compute distributions across the full matched set, and return the leading rows within both `loadLimit` and the 24,000-byte inline budget (`INLINE_RESULTS_BUDGET_BYTES`, via `selectInlineRows`). Whenever `results` holds fewer rows than matched, `maybeSpill` materializes the matched set as a canvas dataframe and returns a handle; `discloseInlineTrim` reports the cut as `truncated` / `shown` / `cap` plus one notice naming the bound that fired and, via `stagedDataframeNotice`, the staged table with `brapi_dataframe_describe` / `brapi_dataframe_query`. Every tool that stages a dataframe carries that pointer in its `notice`. `brapi_find_genotype_calls` already uses `truncated` for its pull cap, so it reports the cut through `shown` / `cap` and `inlineTrimNotice`. Spilled rows live in DuckDB only — there is no parallel JSON store. Canvas is mandatory: `src/index.ts` loads `.env` (`parseConfig()`), defaults an unset or empty `CANVAS_PROVIDER_TYPE` to `duckdb`, and startup fails closed when `core.canvas` is undefined (`CANVAS_PROVIDER_TYPE=none`).
+
+Run scope checks and compute hints from complete counts before calling `summarizeDistributions`. The eight finders expose up to 20 entries per field plus `distributionOmitted`. Render all returned labels and omission counts on the text surface.
 
 Treat negative pagination totals as unknown when deriving counts or completion. Preserve the original metadata in raw responses. A smaller reported page size can describe the rows served on a final page. Check the retained bounds and row identities before accepting it.
 
@@ -145,6 +107,8 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
 
 When scalar GET filters need multiple combinations and POST cannot serve the list, the find route runs bounded GETs. Union by resource ID before computing distributions or staging. `appliedFilters` reports the routed filters and expanded dimensions. Use the reported coverage to interpret counts when combinations or pages were skipped. For germplasm `studies`, `trials`, and `programs`, an inconclusive one-scope count control leaves that scope unverified.
 
+Use endpoint-specific BrAPI keys on the default dialect. SGN can ignore image filters and return an empty second page. `sgn-images.ts` handles list recovery and checks study membership against the requested unit scope. Only accept exact IDs in detail reads and their list or search fallbacks. SGN compares observation times as whole days, only as a pair, and fails on a date-time. A dialect with `observationDayBounds` is sent widened days, and `brapi-find-observations.tool.ts` checks each row against the exact bounds.
+
 `brapi_federated_find` collects full matched rows through the studies, germplasm, and observation finders, then builds one merged preview and stages one merged table when needed. Preserve alias-qualified identity and per-alias coverage. Only a nonblank exact germplasm PUI with one record per contributing alias groups records.
 
 ### Raw and SQL previews
@@ -185,7 +149,7 @@ export function getServerConfig() {
 
 `parseEnvConfig` maps Zod schema paths → env var names so validation errors name the actual variable (`BRAPI_LOAD_LIMIT`) rather than the internal path (`loadLimit`). It loads the working directory’s `.env` before reading environment variables on Node. A `ConfigurationError` thrown in `setup()` gets the framework’s startup banner. An import-time call exits with the raw error stack.
 
-**Per-alias credentials** live in `src/config/alias-credentials.ts`. `readAliasCredentials(alias)` reads `BRAPI_<ALIAS>_*` (uppercased, hyphens → underscores), `deriveAuthFromCredentials(creds)` derives the auth mode from which fields are set (USERNAME+PASSWORD → `sgn`; BEARER_TOKEN → `bearer`; API_KEY → `api_key`; OAUTH_CLIENT_ID+SECRET → `oauth2`; mixing families raises `ValidationError`), and `resolveConnectInput(alias, agentInput)` layers agent input → alias env → default env → no-auth fallback. Env credentials only travel to the URL configured alongside them: an alias's credentials pair with its own `BRAPI_<ALIAS>_BASE_URL`, else its enabled built-in URL, and a caller `baseUrl` that differs is refused (`auth_base_url_mismatch`); credentials with neither pair with nothing and the connect is refused (`alias_base_url_unset`, `ConfigurationError`), never falling back to `BRAPI_DEFAULT_BASE_URL`. `BRAPI_DEFAULT_*` credentials attach only when the resolved URL is `BRAPI_DEFAULT_BASE_URL`. `discoverConfiguredAliases` reports each alias's `authMode` by running the same resolver.
+**Per-alias credentials** live in `src/config/alias-credentials.ts`. `readAliasCredentials(alias)` reads `BRAPI_<ALIAS>_*` (uppercased, hyphens → underscores), `deriveAuthFromCredentials(creds)` derives the auth mode from which fields are set (USERNAME+PASSWORD → `sgn`; BEARER_TOKEN → `bearer`; API_KEY → `api_key`; OAUTH_CLIENT_ID+SECRET → `oauth2`; more than one login raises `alias_login_invalid`), and `resolveConnectInput` pairs the requested or configured URL with the matching alias or default login. Credentials come only from configuration. Env credentials only travel to the URL configured alongside them: an alias's credentials pair with its own `BRAPI_<ALIAS>_BASE_URL`, else its enabled built-in URL, and a caller `baseUrl` that differs is refused (`auth_base_url_mismatch`); credentials with neither pair with nothing and the connect is refused (`alias_base_url_unset`, `ConfigurationError`), never falling back to `BRAPI_DEFAULT_BASE_URL`. `BRAPI_DEFAULT_*` credentials attach only when the resolved URL is `BRAPI_DEFAULT_BASE_URL`. `discoverConfiguredAliases` reports each alias's `authMode` by running the same resolver. `baseUrlProblem` checks caller and configured base URLs alike (absolute http(s), no credentials, query string, or fragment) and names the broken rule, never the URL. Token exchanges go through `sendBody(…, 'refuse')`, and no error or log carries any of the response. Anything cached for a connection is keyed with `connectionCacheKey` (`services/server-registry/connection-cache-key.ts`), a digest of the base URL and the login, because two logins can see different records.
 
 ---
 
@@ -201,7 +165,7 @@ Handlers receive a unified `ctx` object. Currently used surface:
 | `ctx.signal` | `AbortSignal` — threaded into every BrAPI HTTP call so client-side cancellation aborts the upstream request. |
 | `ctx.requestId` | Unique request ID — auto-attached to every `ctx.log` entry. |
 | `ctx.tenantId` | Tenant ID from JWT or `'default'` for stdio / HTTP+`auth=none` — outer scope on all `ctx.state` reads/writes. |
-| `ctx.requestInput` / `ctx.inputs` | Multi-round-trip input. `brapi_submit_observations` gates apply-mode writes on a `confirm` elicitation behind a consent record (`api-context` § Consent gates): asking stores `{ operation, clientId, subject, target, contentHash }` in `ctx.state` under `brapi/consent/<uuid>` (600 s TTL) and returns the id as `requestState`; each call first redeems (reads and deletes) the record its `requestState` names. An answer counts only when that record matches this caller, base URL + `studyDbId`, and the SHA-256 of the rows — anything else asks again. On the matching round a declined, cancelled, or unparseable answer is terminal (`user_declined`). `force: true` skips the round. Redemption is single-use against a sequential replay only (no atomic `ctx.state.take` yet), and a multi-instance HTTP deployment needs shared storage (`filesystem`, `supabase`, `cloudflare-d1`) for the record. |
+| `ctx.requestInput` / `ctx.inputs` | Multi-round-trip input. `brapi_submit_observations` gates apply-mode writes on a `confirm` elicitation behind a consent record (`api-context` § Consent gates): asking stores `{ operation, clientId, subject, target, contentHash }` in `ctx.state` under `brapi/consent/<uuid>` (600 s TTL) and returns the id as `requestState`; each call first redeems (reads and deletes) the record its `requestState` names. An answer counts only when that record matches this caller, the alias, base URL and `studyDbId`, and the SHA-256 of the rows — anything else asks again. On the matching round a declined, cancelled, or unparseable answer is terminal (`user_declined`). `force: true` skips the round. Redemption is single-use against a sequential replay only (no atomic `ctx.state.take` yet), and a multi-instance HTTP deployment needs shared storage (`filesystem`, `supabase`, `cloudflare-d1`) for the record. |
 | `ctx.enrich` | Success-path agent context. `brapi_dataframe_query`, `brapi_build_phenotype_matrix`, and the seven filter finders (through `discloseInlineTrim`) disclose capped results with `ctx.enrich.truncated({ shown, cap, guidance })`. |
 
 `ctx.fail(reason, …)` is the typed thrower keyed off declared `errors[]` contracts. All six resources and 24 tools declare one. The exceptions are `brapi_dataframe_drop` and `brapi_federated_find`, which uses the selected finder's contract for each alias. The framework fills the matching contract entry's recovery hint into `data.recovery.hint` on the wire, for service throws carrying `data.reason` too. `brapi_get_image` emits bytes once through `ctx.content.image(data, mimeType)`. Structured output and `format()` carry metadata only. Both byte sources normalize MIME case/parameters and require `image/*`, using metadata only when response MIME is absent. Non-image bytes are per-ID errors, preserving successful siblings.
@@ -214,7 +178,11 @@ Handlers receive a unified `ctx` object. Currently used surface:
 
 Long phenotype matrices retain observation IDs, unit IDs and field design from the observation or its unit. Reuse embedded positions. For standard rows missing positions, match by study and observation unit ID. A failed design lookup leaves observation coverage intact. `designLegend` maps SQL column names to relationship levels. Wide cells pool by germplasm and variable across studies and `countLegend` maps value columns to the count of contributing values. `replicateIndex` preserves encounter order.
 
-Observation submission checks scales independently of study membership. When the server ignores study scope, look up submitted variable IDs within the companion budget. An exact match supplies scale metadata only. Leave membership unverified and `knownVariableCount` at zero. `flagged` counts warned rows once, and the apply confirmation displays it. Review findings are advisory and preserve the existing routing and consent gate.
+Collect distinct studies once. Preserve blank values in long rows but exclude them from aggregates. Keep zero measurements. Long legends use variable IDs, wide legends use SQL-safe column names. Performance stages per-study statistics and reports coverage counts separately from pooled measurements. Keep incomplete studies visible even when they contributed rows.
+
+Observation submission checks scales independently of study membership. When the server ignores study scope, fails or returns an incomplete page, check unresolved scales by ID within the companion budget. An exact match supplies scale metadata only. Derive membership and `knownVariableCount` solely from verified study scope. `flagged` counts warned rows once, and the apply confirmation displays it. Review findings are advisory and preserve the existing routing and consent gate.
+
+Bind the study ID to every submitted row. Never retry observation creates. Preserve successful rows and identify the failed method, its outcome and original row indexes on partial writes. An unknown create outcome requires checking the study before resubmission, an update is safe to send again, and `write_not_sent` stored nothing. Report rows the server left out of a success answer in `succeeded`, never as failures.
 
 The first five distinct image IDs and first twenty distinct pedigree roots are processed in caller order. `deferredImageDbIds` and `deferredRoots` carry the remainder. A positive pedigree depth above ten uses ten and echoes the effective depth as `maxDepth`.
 
@@ -303,13 +271,17 @@ src/
         brapi-dataframe-drop.tool.ts      # Drop a dataframe by name (opt-in via BRAPI_CANVAS_DROP_ENABLED)
         brapi-dataframe-export.tool.ts    # Write CSV/Parquet/JSON to BRAPI_EXPORT_DIR (opt-in, stdio-only)
         brapi-build-phenotype-matrix.tool.ts  # Germplasm × trait matrix from studies; materialized as canvas dataframe
-        brapi-germplasm-performance.tool.ts   # Per-variable aggregates (n, mean, median, sd) for a single germplasm
+        brapi-germplasm-performance.tool.ts   # Pooled and per-study trait statistics for a single germplasm
         brapi-export-genotype-matrix.tool.ts  # Genotype calls → call set × variant dataframe + VCF-lite / PLINK serialization
         brapi-submit-observations.tool.ts # Two-phase observation write — preview / apply (POST + PUT) behind a confirmation round trip
         brapi-raw-get.tool.ts             # Last-resort GET passthrough with routing nudge
         brapi-raw-search.tool.ts          # Last-resort POST /search passthrough with async polling
       shared/
-        connect-auth-schema.ts            # Tagged-union auth input
+        omit-empty-text.ts                # Optional empty text on tools with side effects
+        name-match.ts                     # Accent- and separator-insensitive name comparison, and SGN candidate patterns
+        load-named-rows.ts                # Exact name lookup with a bounded SGN substring fallback
+        record-lookup.ts                  # Exact ID reads across detail, list and search routes
+        sgn-images.ts                     # SGN paging and image study membership
         orientation-envelope.ts           # Shared envelope builder + formatter
         find-helpers.ts                   # Alias / loadLimit / extraFilters fragments, mergeFilters, maybeSpill, DataframeHandleSchema
         pagination.ts                     # Interpret BrAPI totals and page sizes across a walk
@@ -318,6 +290,7 @@ src/
         observations.ts                   # Study-anchored observation pull shared by phenotype-matrix and germplasm-performance
         phenotype-design.ts               # Join field positions to long phenotype rows by study and observation unit
         observation-review.ts             # Advisory scale and study membership checks for observation submission
+        observation-writes.ts             # Create and update outcomes, including partial writes
         genotype-calls.ts                 # Async genotype-call collector shared by find-genotype-calls and export-genotype-matrix
         genotype-germplasm-scope.ts       # Resolve germplasm to verified call-set IDs before a genotype search
         genotype-matrix.ts                # Call set × variant pivot for export-genotype-matrix — identity columns, variantDbIds filter, pull-end notes
@@ -371,7 +344,7 @@ Available skills:
 | `add-app-tool` | Scaffold an MCP App tool + paired UI resource |
 | `add-resource` | Scaffold a new resource definition |
 | `add-prompt` | Scaffold a new prompt definition |
-| `add-skill` | Author a published skill for callers in root `skills/` |
+| `add-skill` | Decide when to publish a skill in root `skills/` and how to structure, validate, and deliver it |
 | `add-service` | Scaffold a new service integration |
 | `add-test` | Scaffold test file for a tool, resource, or service |
 | `field-test` | Exercise tools/resources/prompts with real inputs, verify behavior, report issues |
@@ -423,7 +396,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Check the package author, env-var parity, Dockerfile build platform, MCPB exclusions, plugin manifests, and published skills |
+| `bun run lint:packaging` | Check the package author, env-var parity, Dockerfile build platform, MCPB exclusions, plugin manifests, published skills, and matching OpenTelemetry API versions |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run start` | Production mode — defers transport selection to `MCP_TRANSPORT_TYPE` (stdio default) |
@@ -500,7 +473,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] `ctx.log` for logging, `ctx.state` for storage — no `console`, no direct persistence access
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
 - [ ] `format()` renders all data the LLM needs — different clients forward different surfaces (Claude Code → `structuredContent`, Claude Desktop → `content[]`); both must carry the same data
-- [ ] BrAPI tool: resolves connection via `requireRegisteredConnection(ctx, input.alias)` before touching the client, and declares the reasons that resolution can raise: `unknown_alias`, `alias_base_url_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `capability_discovery_unavailable`, `upstream_unauthorized`, `upstream_forbidden`
+- [ ] BrAPI tool: resolves connection via `requireRegisteredConnection(ctx, input.alias)` before touching the client, and declares the reasons that resolution can raise: `unknown_alias`, `alias_base_url_invalid`, `alias_base_url_unset`, `alias_login_invalid`, `private_address_blocked`, `auth_token_exchange_failed`, `auth_no_access_token`, `capability_discovery_unavailable`, `upstream_unauthorized`, `upstream_forbidden`
 - [ ] BrAPI tool: gates the call with `CapabilityRegistry.ensure(...)` — never fires against an endpoint the server didn't advertise
 - [ ] BrAPI tool: raw / domain / output schemas reviewed against real upstream sparsity (most `/germplasm` and `/studies` fields are optional in the wild)
 - [ ] BrAPI tool: normalization and `format()` preserve uncertainty — never fabricate missing IDs, names, or counts
