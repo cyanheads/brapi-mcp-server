@@ -11,6 +11,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import type { BrapiClient } from '@/services/brapi-client/index.js';
+import { reportedErrors } from '@/services/brapi-client/status-message.js';
 import { resolveDialect } from '@/services/brapi-dialect/index.js';
 import { SERVICE_UNSUPPORTED_ERROR } from '@/services/capability-registry/capability-registry.js';
 import { supportsMethod } from '@/services/capability-registry/supports-method.js';
@@ -62,6 +63,12 @@ function recordId(value: unknown): string | undefined {
   return typeof value === 'number' ? String(value) : asString(value);
 }
 
+/** A server may spell an ID in its own case. A record without one claims no identity. */
+export function namesOtherRecord(value: unknown, id: string): boolean {
+  if (value === undefined || value === null || value === '') return false;
+  return recordId(value)?.toLowerCase() !== id.toLowerCase();
+}
+
 interface Lookup {
   client: BrapiClient;
   connection: RegisteredServer;
@@ -93,14 +100,14 @@ export async function lookupRecord(input: Lookup): Promise<Record<string, unknow
       );
       const returned = result?.[key];
       if (returned === undefined || returned === null || returned === '') return;
-      const found = recordId(returned);
-      // A server may answer with its own spelling of an ID it reads case-insensitively.
-      if (found?.toLowerCase() !== id.toLowerCase())
+      if (namesOtherRecord(returned, id))
         throw inconclusive('the detail response identified a different record');
-      return { ...result, [key]: found };
+      return { ...result, [key]: recordId(returned) };
     } catch (err) {
       ctx.signal.throwIfAborted();
       if (!isUpstreamNotFound(err)) throw err;
+      // Only an unlisted route's 404 can mean that the route itself is missing.
+      if (supportsMethod(profile.supported[`${noun}/{${key}}`], 'GET')) return;
       // Some singleton servers signal an unknown ID with 5xx. Keep that fast miss.
       if (err instanceof McpError && err.data?.upstreamStatus !== undefined) return;
     }
@@ -142,7 +149,7 @@ export async function lookupRecord(input: Lookup): Promise<Record<string, unknow
         break;
       }
       const rows = extractListRows(env.result);
-      if (!rows || env.metadata?.status?.some((s) => s.messageType === 'ERROR'))
+      if (!rows || reportedErrors(env.metadata, undefined))
         throw inconclusive('invalid list response');
       const step = walk.advance(page, rows.length, pageSize, env.metadata?.pagination);
       if (step !== 'last' && step !== 'short_terminal' && step !== 'more')

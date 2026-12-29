@@ -192,7 +192,7 @@ describe('record lookup', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it('moves from absent detail and list to a supported search', async () => {
-    const ctx = await connect('studies/{studyDbId}', 'studies', 'search/studies');
+    const ctx = await connect('studies', 'search/studies');
     fetcher.mockImplementation(async (url, _ms, _ctx, opts) => {
       if (!url.endsWith('/search/studies')) missing();
       expect(JSON.parse(String(opts.body))).toMatchObject({ studyDbIds: ['s'] });
@@ -202,6 +202,53 @@ describe('record lookup', () => {
       record,
     );
     expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+  it('takes a 404 from an advertised detail route as the answer', async () => {
+    const { state } = await connect('studies/{studyDbId}', 'studies', 'observations');
+    fetcher.mockImplementation(async (url) =>
+      url.endsWith('/s')
+        ? missing()
+        : jsonResponse(envelope({ data: [{ studyDbId: 'other' }] }, { totalCount: 9_000 })),
+    );
+    const study = await runWireContract(
+      {
+        ...brapiGetStudy,
+        handler: (args, ctx) => brapiGetStudy.handler(args, { ...ctx, state }),
+      } satisfies typeof brapiGetStudy,
+      { studyDbId: 's' },
+    );
+    expect(study.structuredContent).toMatchObject({
+      error: { data: { reason: 'study_not_found' } },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const preview = await runWireContract(
+      {
+        ...brapiSubmitObservations,
+        handler: (args, ctx) => brapiSubmitObservations.handler(args, { ...ctx, state }),
+      } satisfies typeof brapiSubmitObservations,
+      {
+        studyDbId: 's',
+        observations: [{ observationUnitDbId: 'u', observationVariableDbId: 'v', value: '42' }],
+      },
+    );
+    expect(preview.structuredContent).toMatchObject({
+      error: { data: { reason: 'study_not_found' } },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ['one object', { code: 200 }, 'study_not_found'],
+    ['a lowercase error', [{ messageType: 'error' }], 'record_lookup_inconclusive'],
+  ])('reads a list answer whose status is %s', async (_, status, reason) => {
+    const ctx = await connect('studies');
+    fetcher.mockImplementation(async (url) =>
+      url.endsWith('/s')
+        ? missing()
+        : jsonResponse({ metadata: { status }, result: { data: [{ studyDbId: 'other' }] } }),
+    );
+    await expect(
+      brapiGetStudy.handler({ studyDbId: 's', alias: 'default' }, ctx),
+    ).rejects.toMatchObject({ data: { reason } });
   });
   it('reports an inconclusive lookup after a capped walk', async () => {
     const ctx = await connect('studies');
