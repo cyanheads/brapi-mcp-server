@@ -17,6 +17,18 @@ export default mergeConfig(
   defineConfig({
     resolve: { alias },
     test: {
+      // Empty values take precedence over credentials loaded from a developer's .env.
+      env: {
+        BRAPI_DEFAULT_BASE_URL: '',
+        BRAPI_DEFAULT_USERNAME: '',
+        BRAPI_DEFAULT_PASSWORD: '',
+        BRAPI_DEFAULT_API_KEY: '',
+        BRAPI_DEFAULT_API_KEY_HEADER: '',
+        BRAPI_DEFAULT_BEARER_TOKEN: '',
+        BRAPI_DEFAULT_OAUTH_CLIENT_ID: '',
+        BRAPI_DEFAULT_OAUTH_CLIENT_SECRET: '',
+        BRAPI_DEFAULT_OAUTH_TOKEN_URL: '',
+      },
       projects: [
         {
           extends: true,
