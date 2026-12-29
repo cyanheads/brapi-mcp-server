@@ -90,7 +90,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
 # Installed by default. Omit them for a leaner image at build time
 # with: docker build --build-arg OTEL_ENABLED=false
 # The script reads the list and each range from the installed framework's
-# `peerDependencies` and passes the target flags on to its `bun install`.
+# manifest and passes the target flags on to its `bun install`.
 COPY scripts/install-otel.ts ./scripts/
 ARG OTEL_ENABLED=true
 RUN --mount=type=cache,target=/root/.bun/install/cache \
