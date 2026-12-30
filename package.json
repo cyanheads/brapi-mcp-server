@@ -107,7 +107,7 @@
     "@types/node": "^26.6.12",
     "depcheck": "^1.4.7",
     "ignore": "^7.0.18",
-    "marked": "^18.4.4",
+    "marked": "^18.4.5",
     "tsc-alias": "^1.9.12",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
