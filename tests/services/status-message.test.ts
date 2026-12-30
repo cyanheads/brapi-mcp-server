@@ -3,7 +3,7 @@
  * @module tests/services/status-message.test
  */
 import { describe, expect, it } from 'vitest';
-import { statusMessage } from '@/services/brapi-client/status-message.js';
+import { reportedErrors, statusMessage } from '@/services/brapi-client/status-message.js';
 
 const body = (...messages: unknown[]) =>
   JSON.stringify({ metadata: { status: messages.map((message) => ({ message })) } });
@@ -11,6 +11,18 @@ const read = (message: string, headers: Record<string, string> = {}) =>
   statusMessage(body(message), headers);
 
 describe('statusMessage', () => {
+  it('checks a single status object for explicit errors and filters its message', () => {
+    const status = { message: 'Try later' };
+    expect(statusMessage(JSON.stringify({ metadata: { status } }), {})).toBe('Try later');
+    expect(reportedErrors({ status }, undefined)).toBeUndefined();
+    expect(reportedErrors({ status: { ...status, messageType: 'error' } }, undefined)).toEqual({
+      message: 'Try later',
+    });
+    const unsafe = { message: 'token=hidden', messageType: 'ERROR' };
+    expect(statusMessage(JSON.stringify({ metadata: { status: unsafe } }), {})).toBeUndefined();
+    expect(reportedErrors({ status: unsafe }, undefined)).toEqual({ message: undefined });
+  });
+
   it.each([
     'Duplicate key value violates unique constraint',
     'Unknown foreign key observationUnitDbId',

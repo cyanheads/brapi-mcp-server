@@ -672,6 +672,7 @@ describe('CapabilityRegistry auth rejections over a real socket', () => {
     const rejected = await registry.profile(origin, ctx, { auth }).catch((e: unknown) => e);
     expect.assert(rejected instanceof Error);
     expect(rejected.message).toContain('rejected the configured login');
+    expect(rejected.message).toMatch(/so its capabilities cannot be discovered\.$/);
   });
 
   it('still degrades softly when only /commoncropnames answers 401', async () => {

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { brapiGermplasmResource } from '@/mcp-server/resources/definitions/brapi-germplasm.resource.js';
 import { brapiStudyResource } from '@/mcp-server/resources/definitions/brapi-study.resource.js';
 import { brapiVariableResource } from '@/mcp-server/resources/definitions/brapi-variable.resource.js';
+import { brapiConnect } from '@/mcp-server/tools/definitions/brapi-connect.tool.js';
 import { brapiFindGenotypeCalls } from '@/mcp-server/tools/definitions/brapi-find-genotype-calls.tool.js';
 import { brapiFindGermplasm } from '@/mcp-server/tools/definitions/brapi-find-germplasm.tool.js';
 import { brapiFindVariables } from '@/mcp-server/tools/definitions/brapi-find-variables.tool.js';
@@ -39,6 +40,53 @@ describe('client error contracts', () => {
     initOntologyResolver();
   });
   afterEach(resetTestServices);
+  it.each([
+    ['/serverinfo', 401, 'upstream_unauthorized'],
+    ['/calls', 403, 'upstream_forbidden'],
+  ] as const)(
+    'preserves safe %s rejection messages on both surfaces',
+    async (endpoint, status, reason) => {
+      fetcher.mockImplementation(async (url) => {
+        if (!pathnameOf(url).endsWith(endpoint)) return jsonResponse(envelope({}));
+        throw await httpErrorFromResponse(
+          jsonResponse(
+            {
+              metadata: {
+                status: [
+                  { message: 'Account *expired*' },
+                  { message: 'Bearer private' },
+                  { message: 'Check https://example.org/help?session=secret' },
+                ],
+              },
+              other: 'hidden',
+            },
+            status,
+          ),
+        );
+      });
+      const result = await runWireContract(brapiConnect, {
+        alias: 'wall',
+        baseUrl: 'https://wall.example/brapi/v2',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason,
+            status,
+            endpoint,
+            recovery: { hint: expect.any(String) },
+            upstreamMessage: 'Account *expired*\nCheck https://example.org/help',
+          },
+        },
+      });
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+      expect(text).toContain('Account \\*expired\\*');
+      expect(text).toContain('Check https://example.org/help');
+      expect(text).toContain(endpoint);
+      expect(JSON.stringify(result)).not.toMatch(/private|hidden|session=secret/);
+    },
+  );
+
   it('exposes only validated status messages on the raw GET error wire', async () => {
     const ctx = await connect();
     fetcher.mockImplementation(async () => {

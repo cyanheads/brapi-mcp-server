@@ -6,7 +6,11 @@ import { z } from '@cyanheads/mcp-ts-core';
 import type { ResolvedAuth } from './types.js';
 
 const Status = z.object({ message: z.string().trim().min(1) });
-const Envelope = z.object({ metadata: z.object({ status: z.array(z.unknown()) }) });
+const Envelope = z.object({
+  metadata: z.object({
+    status: z.union([z.array(z.unknown()), Status.transform((item) => [item])]),
+  }),
+});
 
 const LABEL =
   '(?:passw(?:or)?d|passphrase|secret|token|credentials?|authorization|cookie|jwt|session[-_ ]?id|(?:api|access|private)[-_ ]?key)';
@@ -64,7 +68,7 @@ export function reportedErrors(
 ): { message: string | undefined } | undefined {
   const status = (metadata as { status?: unknown } | null | undefined)?.status;
   // SGN also writes the type in lowercase.
-  const errors = (Array.isArray(status) ? status : []).filter(
+  const errors = (Array.isArray(status) ? status : [status]).filter(
     (entry: { messageType?: unknown } | null) =>
       String(entry?.messageType).toUpperCase() === 'ERROR',
   );

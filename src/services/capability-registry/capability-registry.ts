@@ -390,9 +390,10 @@ function throwIfAuthRejected(
       : authSent
         ? 'refused access to the configured login'
         : 'refused anonymous access';
+  const explanation = typeof data.upstreamMessage === 'string' ? ` ${data.upstreamMessage}` : '';
   throw new McpError(
     err.code,
-    `BrAPI server at ${baseUrl} ${verdict} (HTTP ${String(data.status)} on ${endpoint}), so its capabilities cannot be discovered.`,
+    `BrAPI server at ${baseUrl} ${verdict} (HTTP ${String(data.status)} on ${endpoint}), so its capabilities cannot be discovered.${explanation}`,
     { ...data, baseUrl, endpoint },
     { cause: err },
   );
