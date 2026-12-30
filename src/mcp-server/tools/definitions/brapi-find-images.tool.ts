@@ -256,7 +256,7 @@ export const brapiFindImages = tool('brapi_find_images', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_find_images.',
       retryable: false,
@@ -274,7 +274,7 @@ export const brapiFindImages = tool('brapi_find_images', {
     {
       reason: 'all_filters_dropped',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
+      when: 'The unsupported filters leave no scope for the upstream request. Local filters cannot narrow that read.',
       recovery:
         'Rescope by images, observationUnits, observations or descriptiveOntologyTerms. File names require search on standard servers. Named MIME types are verified locally.',
       thrownBy: 'service',
@@ -418,12 +418,20 @@ export const brapiFindImages = tool('brapi_find_images', {
     const observations = localValues('observationDbIds', 'observationDbId');
     const terms = localValues('descriptiveOntologyTerms', 'descriptiveOntologyTerm');
     const localFilters = Object.keys(local).length > 0;
-    const adapted = applyDialectFiltersOrFail(ctx, dialect, 'images', merged, warnings);
+    const adapted = applyDialectFiltersOrFail(
+      ctx,
+      dialect,
+      'images',
+      merged,
+      warnings,
+      SERVER_TO_USER,
+    );
     const filters = adapted.filters;
     const route = resolveFindRoute({
       profile,
       dialect,
       endpoint: 'images',
+      names: SERVER_TO_USER,
       filters,
       searchBody: merged,
       warnings,

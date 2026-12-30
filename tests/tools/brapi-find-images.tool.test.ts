@@ -287,6 +287,58 @@ describe('brapi_find_images inline budget (#66)', () => {
   const images = (n: number, extra: Record<string, unknown> = {}) =>
     Array.from({ length: n }, (_, i) => imgRow({ imageDbId: `img-${i + 1}`, ...extra }));
 
+  it.each(['studies', 'imageFileNames'])(
+    'names the rejected %s scope separately from local MIME',
+    async (key) => {
+      const ctx = await connect(fetcher);
+      const { structured, text } = await call(ctx, { [key]: ['s1'], mimeTypes: ['image/png'] });
+      expect(structured).toMatchObject({
+        error: {
+          message: expect.stringContaining(key),
+          data: {
+            reason: 'all_filters_dropped',
+            dialect: 'spec',
+            dropped: [key === 'studies' ? 'studyDbIds' : key],
+          },
+        },
+      });
+      expect(text).toContain(key);
+      expect(text).toContain('Local filters cannot narrow');
+      expect(text).not.toContain('Every filter');
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
+  it('sends MIME scope to image search even when study scope is unsupported', async () => {
+    const ctx = await connect(fetcher, ['images', 'search/images']);
+    fetcher.mockResolvedValueOnce(jsonResponse(envelope({ data: [imgRow()] })));
+    const { structured, text } = await call(ctx, { studies: ['s1'], mimeTypes: ['image/jpeg'] });
+    expect(structured).toMatchObject({ appliedFilters: { mimeTypes: ['image/jpeg'] } });
+    expect(text).toContain('studyDbIds');
+    expect(pathnameOf(fetcher.mock.calls[0]?.[0])).toBe('/brapi/v2/search/images');
+  });
+
+  it('reports the failed SGN image combination and the safe HTTP reason', async () => {
+    const ctx = await connect(fetcher, ['images'], 'CassavaBase');
+    fetcher.mockImplementation(async (url) => {
+      if (new URL(url).searchParams.get('imageDbId') === 'bad')
+        throw await httpErrorFromResponse(
+          jsonResponse(
+            {
+              metadata: { status: [{ message: 'Offline' }] },
+            },
+            503,
+          ),
+        );
+      return jsonResponse(envelope({ data: [imgRow()] }, { totalCount: 1 }));
+    });
+    const { structured, text } = await call(ctx, { images: ['img-1', 'bad'] });
+    expect(structured.warnings).toContainEqual(
+      expect.stringMatching(/bad.*\. The scan stopped \(page 0.*HTTP 503.*Offline/),
+    );
+    expect(text).toContain('Offline');
+  });
+
   it('reports skipped image combinations even when every requested page succeeded', async () => {
     const ctx = await connect(fetcher, ['images'], 'CassavaBase');
     fetcher.mockImplementation(async (url) => {

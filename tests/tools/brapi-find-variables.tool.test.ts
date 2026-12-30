@@ -489,13 +489,15 @@ describe('brapi_find_variables tool', () => {
       hasMore: true,
       studyCoverage: [
         { id: 'ok', status: 'complete' },
-        { id: 'bad', status: 'failed' },
+        { id: 'bad', status: 'failed', reason: 'upstream_failure' },
         { id: 'empty', status: 'complete' },
       ],
     });
+    expect(result.structuredContent).not.toHaveProperty('studyCoverage.1.detail');
     expect(result.content).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ text: expect.stringContaining('`bad`: failed') }),
+        expect.objectContaining({ text: expect.stringContaining('page 0 failed') }),
       ]),
     );
   });

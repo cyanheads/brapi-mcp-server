@@ -2,6 +2,7 @@
  * @fileoverview Observation tool wiring and additive coverage contracts.
  * @module tests/tools/observation-coverage.test
  */
+import { z } from '@cyanheads/mcp-ts-core';
 import { timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it } from 'vitest';
@@ -53,6 +54,41 @@ const unit = (studyDbId: string, observations = [child(studyDbId)]) => ({
   observationUnitDbId: `u-${studyDbId}`,
   observations,
 });
+
+it.each([
+  { size: 4, value: '1', shown: 2, bound: 'loadLimit (2)' },
+  { size: 2, value: '1'.repeat(13_500), shown: 1, bound: '24,000-byte' },
+  { size: 1, value: '1', shown: 1, bound: undefined },
+])(
+  'keeps retry and dataframe guidance for a partial scan of $size rows',
+  async ({ size, value, shown, bound }) => {
+    const { fetcher, ctx } = await setup();
+    fetcher.mockImplementation(async (url) => {
+      if (new URL(url).searchParams.get('studyDbId') === 'bad') throw timeout('unavailable');
+      const observations = Array.from({ length: size }, (_, i) => child(String(i), value));
+      return jsonResponse(envelope({ data: [unit('a', observations)] }, { totalCount: 1 }));
+    });
+    const run = await runToolContract<typeof find>(
+      { ...find, handler: (input, c) => find.handler(input, { ...c, state: ctx.state }) },
+      { studies: ['a', 'bad'], loadLimit: 2 },
+    );
+    const { dataframe } = find.output.parse(run.structuredContent);
+    expect(dataframe).toMatchObject({ rowCount: size, truncated: true });
+    expect(run.structuredContent).toMatchObject({
+      ...(bound && { shown, cap: 2, truncated: true }),
+      warnings: expect.arrayContaining([expect.stringContaining('bad')]),
+      notice: expect.stringContaining('Retry the IDs'),
+    });
+    const { notice } = z.object({ notice: z.string() }).parse(run.structuredContent);
+    expect.assert(dataframe);
+    expect(notice.split(dataframe.tableName)).toHaveLength(2);
+    expect(notice).toContain(`${size} row`);
+    expect(notice).toContain('brapi_dataframe_describe');
+    expect(notice).toContain('brapi_dataframe_query');
+    if (bound) expect(notice).toContain(bound);
+    expect(JSON.stringify(run.content)).toContain(notice);
+  },
+);
 
 it('finder includes zero-valued embedded measurements and renders inherited metadata', async () => {
   const { fetcher, ctx } = await setup();

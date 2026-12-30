@@ -334,7 +334,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_find_variables.',
       retryable: false,
@@ -352,7 +352,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
     {
       reason: 'all_filters_dropped',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
+      when: 'The unsupported filters leave no scope for the upstream request. Local filters cannot narrow that read.',
       recovery:
         'Omit the unsupported filters. Use variables to filter by ID, or text alone to rank the server catalog.',
       thrownBy: 'service',
@@ -463,7 +463,14 @@ export const brapiFindVariables = tool('brapi_find_variables', {
       warnings,
     );
 
-    const adapted = applyDialectFiltersOrFail(ctx, dialect, 'variables', merged, warnings);
+    const adapted = applyDialectFiltersOrFail(
+      ctx,
+      dialect,
+      'variables',
+      merged,
+      warnings,
+      SERVER_TO_USER,
+    );
     const filters = adapted.filters;
     // Dropped keys are unsupported on both variable routes. Keep the original
     // shapes of supported filters so POST can still honor multi-value inputs.
@@ -501,7 +508,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
     }
     const keepVariable = (row: Record<string, unknown>) => usableVariableId(row) !== undefined;
     const getUnion = route.kind === 'get' && route.fanout !== undefined;
-    const studyCoverage =
+    const collected =
       effectiveStudies.length > 1
         ? await collectFindRoutes<Record<string, unknown>>({
             client,
@@ -516,6 +523,7 @@ export const brapiFindVariables = tool('brapi_find_variables', {
                 'variables',
                 studyFilters,
                 warnings,
+                SERVER_TO_USER,
               );
               return {
                 id,
@@ -549,6 +557,10 @@ export const brapiFindVariables = tool('brapi_find_variables', {
         else union.set(variableId, { ...row, studyDbIds: [id] });
       }
     }
+    const studyCoverage = collected?.map(({ detail, ...coverage }) => {
+      if (detail) warnings.push(`Study '${coverage.id}': ${detail}.`);
+      return coverage;
+    });
     const incomplete = studyCoverage?.some((item) => item.status !== 'complete');
     const appliedFilters = studyCoverage
       ? { ...appliedFindFilters(route), studyDbId: effectiveStudies }

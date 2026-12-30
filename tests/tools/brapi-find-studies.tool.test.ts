@@ -9,6 +9,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { forbidden, JsonRpcErrorCode, timeout, unauthorized } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { brapiFindStudies } from '@/mcp-server/tools/definitions/brapi-find-studies.tool.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/index.js';
@@ -109,6 +110,50 @@ async function callContract(ctx: Context, input: Record<string, unknown>) {
 }
 
 describe('brapi_find_studies tool', () => {
+  it.each([200, 206, 500])('explains the failed GET combination for HTTP %i', async (status) => {
+    const ctx = await connect(fetcher);
+    fetcher.mockImplementation(async (url) => {
+      const p = new URL(url).searchParams;
+      const name = p.get('studyName');
+      if (!p.get('page'))
+        return jsonResponse(
+          envelope(
+            { data: [studyRow(String(name), { studyName: name })] },
+            { pageSize: 1, totalCount: name === 'A' ? 2 : 1 },
+          ),
+        );
+      const response = jsonResponse(
+        {
+          metadata: {
+            status: [
+              { messageType: 'ERROR', message: 'Replica restarting' },
+              { messageType: 'ERROR', message: 'token=hidden' },
+            ],
+          },
+          result: null,
+          debug: 'raw body',
+        },
+        status,
+      );
+      if (!response.ok) throw await httpErrorFromResponse(response);
+      return response;
+    });
+    const { structured, text } = await callContract(ctx, { studyNames: ['A', 'B'] });
+    expect(structured).toMatchObject({
+      results: [{ studyDbId: 'A' }, { studyDbId: 'B' }],
+      warnings: expect.arrayContaining([
+        expect.stringMatching(/"studyName":"A".*page 1.*Replica restarting/),
+      ]),
+    });
+    if (status === 500) expect(text).toContain('HTTP 500');
+    else {
+      expect(text).toContain('server reported an error');
+      expect(text).not.toContain('HTTP 200');
+    }
+    expect(text).toContain('Replica restarting');
+    expect(JSON.stringify([structured, text])).not.toMatch(/hidden|raw body/);
+  });
+
   it('shares the page cap across the exact SGN lookup and the scoped fallback', async () => {
     const ctx = await connect(fetcher, ['studies'], 'CassavaBase');
     fetcher.mockImplementation(async (url) => {
@@ -157,7 +202,7 @@ describe('brapi_find_studies tool', () => {
       w.startsWith('Collection incomplete'),
     );
     expect(incomplete).toEqual([
-      expect.stringContaining('SGN name search incomplete: upstream_failure.'),
+      expect.stringContaining('SGN name search incomplete: page 1 failed'),
     ]);
   });
   it('searches only missing SGN names within each remaining program and local location scope', async () => {

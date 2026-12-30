@@ -271,7 +271,7 @@ describe('brapi_find_observations tool', () => {
     expect(result.results.map((row) => row.observationDbId)).toEqual(['large', 'small']);
     expect(result.hasMore).toBe(true);
     expect(getEnrichment(ctx).warnings).toEqual(
-      expect.arrayContaining([expect.stringContaining('observation_preflight_bulk_limit')]),
+      expect.arrayContaining([expect.stringContaining('exceeded the 5000-row preflight limit')]),
     );
   });
 

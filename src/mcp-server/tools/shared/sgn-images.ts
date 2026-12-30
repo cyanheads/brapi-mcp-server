@@ -18,10 +18,10 @@ import {
   type LoadedRows,
   MAX_SPILLOVER_PAGES,
   noteOnce,
+  pageFailure,
   readFindRoutePage,
   spillWalkCeiling,
 } from './find-helpers.js';
-import { describeError } from './observations.js';
 import { paginationBound } from './pagination.js';
 
 type Row = Record<string, unknown>;
@@ -91,7 +91,7 @@ export async function collectSgnImages(
     const total = part.total;
     let complete = item.status === 'complete' && !part.inconsistent;
     const ms = deadline - Date.now();
-    let failure = '';
+    let failure = item.detail ? ` The scan stopped (${item.detail}).` : '';
     if (
       part.empty &&
       total !== undefined &&
@@ -111,7 +111,7 @@ export async function collectSgnImages(
       }).catch((error: unknown) => {
         // The rows in hand outlive any failure of this read.
         if (ctx.signal.aborted || isPrivateAddressBlocked(error)) throw error;
-        failure = ` Reading the full list failed (${describeError(error)}).`;
+        failure = ` Reading the full list failed: ${pageFailure(0, error)}.`;
       });
       if (retry) {
         const { pagination, rows } = retry;
@@ -210,12 +210,11 @@ export async function collectStudyUnits(
       }
     },
   });
-  const failed = coverage.filter((item) => item.status === 'failed');
+  const failed = coverage.filter((item) => item.status !== 'complete');
   if (failed.length)
     warnings.push(
-      `Study membership could not be checked for ${failed.map((item) => `${item.id} (${item.reason})`).join(', ')}. GET /observationunits failed. Only verified matches are included.`,
+      `Study membership could not be checked completely for ${failed.map((item) => `${item.id} (${item.detail ?? 'not started'})`).join(', ')}. Only verified matches from GET /observationunits are included.`,
     );
-  partial ||= coverage.some((item) => item.status === 'partial' || item.status === 'unprocessed');
   if (partial)
     warnings.push(
       'Study membership lookup was incomplete or returned inconsistent units. Only verified matches are included.',

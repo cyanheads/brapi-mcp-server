@@ -716,6 +716,32 @@ describe('collectFindRoutes — shared operation bounds', () => {
     expect(coverage.every((item) => item.status === 'complete')).toBe(true);
   });
 
+  it('explains a failed nested GET while retaining the structured reason', async () => {
+    const warnings: string[] = [];
+    fetcher.mockImplementation(async (url) =>
+      new URL(url).searchParams.get('season') === 'bad'
+        ? jsonResponse({
+            metadata: { status: [{ messageType: 'ERROR', message: 'Offline' }] },
+            result: null,
+          })
+        : jsonResponse(envelope({ data: [] }, { totalCount: 0 })),
+    );
+    const coverage = await collectFindRoutes({
+      client: getBrapiClient(),
+      connection,
+      ctx: createMockContext(),
+      routes: routes(1).map(({ id, route }) => ({
+        id,
+        route: { ...route, fanout: { warnings, dimensions: [['season', ['ok', 'bad']]] } },
+      })),
+      consume: () => {},
+    });
+    expect(coverage).toMatchObject([{ status: 'partial', reason: 'upstream_error_status' }]);
+    expect(warnings).toEqual([
+      expect.stringMatching(/bad.*page 0.*server reported an error.*Offline/),
+    ]);
+  });
+
   it('keeps rows from a study whose later page fails and reports partial coverage', async () => {
     const kept: unknown[] = [];
     fetcher.mockImplementation(async (url: string) => {
@@ -2683,7 +2709,7 @@ describe('preloaded collections — distinct counts and stop warnings (#123)', (
     expect(spill.dataframe).toMatchObject({ rowCount: 2, truncated: true });
     expect(spill.dataframe?.totalCount).toBeUndefined();
     expect(combinationWarnings).toEqual([
-      'Incomplete GET combinations: {"seasonDbId":"2024"} (upstream_failure).',
+      'Incomplete GET combinations: {"seasonDbId":"2024"} (page 0 failed).',
     ]);
     expect(warnings).toEqual([
       'Collection incomplete at 2 distinct row(s): GET combination collection stopped early (see warnings). The dataframe holds the rows fetched so far and is marked truncated; narrow the filters or retry the call.',

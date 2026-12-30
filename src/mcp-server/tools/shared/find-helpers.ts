@@ -249,13 +249,15 @@ export function discloseInlineTrim(
   ctx: Context,
   spill: { dataframe?: DataframeHandle | undefined; inlineBound?: InlineBound; results: unknown[] },
   loadLimit: number,
+  prefix?: string,
 ): void {
   if (!spill.inlineBound) return;
   const shown = spill.results.length;
+  const notice = inlineTrimNotice(spill.inlineBound, shown, loadLimit, spill.dataframe);
   ctx.enrich.truncated({
     shown,
     cap: loadLimit,
-    guidance: inlineTrimNotice(spill.inlineBound, shown, loadLimit, spill.dataframe),
+    guidance: prefix ? `${prefix} ${notice}` : notice,
   });
 }
 
@@ -451,8 +453,8 @@ export function mergeFilters(
 
 /**
  * Apply the dialect's GET-filter adapter, append warnings, and fail with a
- * typed `all_filters_dropped` error when the dialect dropped every supplied
- * filter — the call would otherwise silently widen to the unfiltered baseline.
+ * typed `all_filters_dropped` error when no upstream scope survives. Local
+ * filters are absent here and cannot reduce how much the server must send.
  * Tools that call this MUST declare `'all_filters_dropped'` in their `errors[]`
  * contract; the framework fills that entry's recovery hint on the wire, so the
  * shape stays consistent across the find_* surface. The bare-baseline call (no
@@ -470,6 +472,7 @@ export function applyDialectFiltersOrFail(
   endpoint: string,
   filters: Readonly<Record<string, unknown>>,
   warnings: string[],
+  names: Readonly<Record<string, string>>,
 ): DialectAdaptation {
   const adapted = dialect.adaptGetFilters(endpoint, filters);
   // A GET-only loss may be recoverable on POST. Decide after discovery,
@@ -482,13 +485,23 @@ export function applyDialectFiltersOrFail(
   }
   warnings.push(...adapted.warnings);
   if (adapted.dropped.length > 0 && !hasScope(adapted.filters)) {
-    throw ctx.fail(
-      'all_filters_dropped',
-      `Every filter you supplied was dropped by the ${dialect.id} dialect (${adapted.dropped.join(', ')}); the call would silently widen to the unfiltered baseline.`,
-      { dropped: adapted.dropped, dialect: dialect.id },
-    );
+    throw ctx.fail('all_filters_dropped', droppedScope(endpoint, adapted.dropped, names), {
+      dropped: adapted.dropped,
+      dialect: dialect.id,
+    });
   }
   return adapted;
+}
+
+function droppedScope(
+  endpoint: string,
+  dropped: readonly string[],
+  names?: Readonly<Record<string, string>>,
+) {
+  const labels = dropped.map((key) =>
+    names && Object.hasOwn(names, key) && names[key] !== key ? `${names[key]} (${key})` : key,
+  );
+  return `No supported route can apply ${labels.join(', ')} on /${endpoint}. Local filters cannot narrow the upstream read, so an unfiltered request was avoided.`;
 }
 
 function hasScope(filters: Record<string, unknown>) {
@@ -523,6 +536,7 @@ export interface ResolveFindRouteInput {
   endpoint: string;
   filters: Record<string, unknown>;
   getFanoutPreflightMaxTotal?: number;
+  names?: Readonly<Record<string, string>>;
   profile: CapabilityProfile;
   /**
    * Set by the dialect adapter when at least one multi-value array filter
@@ -570,10 +584,11 @@ export function resolveFindRoute(input: ResolveFindRouteInput): FindRoute {
   if (restoresScope) {
     const selected = getSupported && !escalate ? get : search;
     if (selected.dropped.length && !hasScope(selected.filters)) {
-      throw validationError(
-        `No supported route can apply the requested filters on ${path} (${selected.dropped.join(', ')}).`,
-        { reason: 'all_filters_dropped', dialect: input.dialect.id, dropped: selected.dropped },
-      );
+      throw validationError(droppedScope(input.endpoint, selected.dropped, input.names), {
+        reason: 'all_filters_dropped',
+        dialect: input.dialect.id,
+        dropped: selected.dropped,
+      });
     }
     input.warnings.push(...selected.warnings);
   }
@@ -1115,6 +1130,8 @@ export async function loadInitialFindPage<T>(
 
 /** Coverage of one route in an operation-wide bounded collection. */
 export interface FindRouteCoverage {
+  /** Safe diagnostic for warnings. The public studyCoverage keeps the stable reason code. */
+  detail?: string;
   id: string;
   pagesFetched: number;
   reason?: string;
@@ -1339,7 +1356,7 @@ async function collectGetUnion<T>(
   if (partial) {
     if (incomplete.length && fanout) {
       warnings?.push(
-        `Incomplete GET combinations: ${incomplete.map(({ id, reason }) => `${JSON.stringify(branchFilters[Number(id)])} (${reason ?? 'not started'})`).join(', ')}.`,
+        `Incomplete GET combinations: ${incomplete.map(({ id, detail }) => `${JSON.stringify(branchFilters[Number(id)])} (${detail ?? 'not started'})`).join(', ')}.`,
       );
     }
     if (skipped > 0n && fanout) {
@@ -1356,11 +1373,23 @@ async function collectGetUnion<T>(
       ? {
           partialReason: fanout
             ? 'GET combination collection stopped early (see warnings)'
-            : (incomplete[0]?.reason ?? 'GET walk budget exhausted'),
+            : (incomplete[0]?.detail ?? 'GET walk budget exhausted'),
           ...(upstreamTotal !== undefined && { totalCount: upstreamTotal }),
         }
       : { totalCount: rows.length }),
   };
+}
+
+/** Quote only status and sanitized BrAPI messages, never a transport exception or response body. */
+export function pageFailure(page: number, error: unknown): string {
+  const data = error instanceof McpError ? error.data : undefined;
+  const http = typeof data?.status === 'number' ? ` (HTTP ${data.status})` : '';
+  const message = typeof data?.upstreamMessage === 'string' ? `: ${data.upstreamMessage}` : '';
+  if (data?.reason === 'upstream_error_status')
+    return `page ${page} failed because the server reported an error${message}`;
+  const failure =
+    error instanceof McpError && error.code === JsonRpcErrorCode.Timeout ? 'timed out' : 'failed';
+  return `page ${page} ${failure}${http}${message}`;
 }
 
 /**
@@ -1415,8 +1444,6 @@ export async function collectFindRoutes<T>(input: {
   let rowsReserved = budget?.rows ?? 0;
   let firstFailure: unknown;
   let anySucceeded = false;
-  const budgetReason = () =>
-    Date.now() >= deadline ? 'deadline' : pages >= MAX_SPILLOVER_PAGES ? 'page_cap' : 'row_cap';
   const collectBranch = async (
     item: FindRouteCoverage,
     route: FindRoute,
@@ -1435,7 +1462,16 @@ export async function collectFindRoutes<T>(input: {
         pages >= MAX_SPILLOVER_PAGES ||
         rowsReserved + requestedSize > MAX_SPILLOVER_ROWS
       ) {
-        item.reason = budgetReason();
+        if (remaining <= 0) {
+          item.reason = 'deadline';
+          item.detail = 'the shared time limit expired';
+        } else if (pages >= MAX_SPILLOVER_PAGES) {
+          item.reason = 'page_cap';
+          item.detail = `the shared ${MAX_SPILLOVER_PAGES}-page limit was reached`;
+        } else {
+          item.reason = 'row_cap';
+          item.detail = `the next page would exceed the shared ${MAX_SPILLOVER_ROWS}-row limit`;
+        }
         break;
       }
       const first = pages === 0;
@@ -1465,6 +1501,7 @@ export async function collectFindRoutes<T>(input: {
         if (input.ctx.signal.aborted || isPrivateAddressBlocked(error)) throw error;
         if (!preflight) firstFailure ??= error;
         item.status = item.pagesFetched === 0 ? 'failed' : 'partial';
+        item.detail = pageFailure(Math.max(page, 0), error);
         item.reason =
           error instanceof McpError && typeof error.data?.reason === 'string'
             ? error.data.reason
@@ -1488,6 +1525,7 @@ export async function collectFindRoutes<T>(input: {
           item.rowsScanned = rows.length;
           input.consume(item.id, input.normalizeRow ? rows.map(input.normalizeRow) : rows);
           item.reason = 'observation_preflight_bulk_limit';
+          item.detail = `the reported total exceeded the ${input.preflightMaxTotal}-row preflight limit`;
           break;
         }
         continue;
@@ -1495,6 +1533,7 @@ export async function collectFindRoutes<T>(input: {
       const key = firstRowKey(rawRows);
       if (rawRows.length > 0 && key === previous) {
         item.reason = 'repeated_page';
+        item.detail = `page ${page} repeated the previous page`;
         break;
       }
       previous = key;
@@ -1505,6 +1544,7 @@ export async function collectFindRoutes<T>(input: {
       input.consume(item.id, normalized, total);
       if (rawRows.length > pageSize) {
         item.reason = 'oversized_page';
+        item.detail = `page ${page} exceeded the requested size of ${pageSize} rows`;
         break;
       }
       if (
@@ -1525,18 +1565,22 @@ export async function collectFindRoutes<T>(input: {
             item.rowsScanned += child.rowsScanned;
             if (child.status !== 'complete')
               input.collection.warnings.push(
-                `Candidate search ${JSON.stringify(candidate.filters)} incomplete (${child.reason ?? 'not started'}).`,
+                `Candidate search ${JSON.stringify(candidate.filters)} incomplete (${child.detail ?? 'not started'}).`,
               );
           }
           if (plan.stop) {
             item.reason = 'partial text scan above the walk ceiling';
+            item.detail = item.reason;
             break;
           }
         }
       }
       if (step === 'more') continue;
       if (step === 'last') item.status = 'complete';
-      else item.reason = step;
+      else {
+        item.reason = step;
+        item.detail = pageWarning(page, step);
+      }
       break;
     }
   };
@@ -1557,6 +1601,7 @@ export async function collectFindRoutes<T>(input: {
         await collectBranch(item, branch);
         if (item.status === 'unprocessed') {
           coverage.reason ??= item.reason ?? 'not_started';
+          coverage.detail ??= item.detail ?? 'not started';
           break;
         }
         attempted++;
@@ -1566,7 +1611,7 @@ export async function collectFindRoutes<T>(input: {
         else {
           coverage.reason ??= item.reason ?? 'incomplete';
           route.fanout.warnings.push(
-            `Incomplete GET combination ${JSON.stringify(appliedFindFilters(branch))}: ${item.reason ?? 'incomplete'}.`,
+            `Incomplete GET combination ${JSON.stringify(appliedFindFilters(branch))}: ${item.detail ?? 'incomplete'}.`,
           );
         }
       }
@@ -2449,7 +2494,7 @@ export function readList<T>(
     return page;
   }
   throw serviceUnavailable(
-    `${request} answered HTTP 200 with an error and no result${upstreamMessage ? ` — ${upstreamMessage}` : '.'}`,
+    `${request} reported an error without a list${upstreamMessage ? ` — ${upstreamMessage}` : '.'}`,
     {
       reason: 'upstream_error_status',
       ...(upstreamMessage && { upstreamMessage }),

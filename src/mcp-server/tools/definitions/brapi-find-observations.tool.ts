@@ -377,7 +377,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_find_observations.',
       retryable: false,
@@ -395,7 +395,7 @@ export const brapiFindObservations = tool('brapi_find_observations', {
     {
       reason: 'all_filters_dropped',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
+      when: 'The unsupported filters leave no scope for the upstream request. Local filters cannot narrow that read.',
       recovery:
         'Drop the unsupported filters and rescope by germplasm, variables, observationUnits, observations, seasons, programs, or trials — these filter paths are honored on the active dialect.',
       thrownBy: 'service',
@@ -568,7 +568,7 @@ export async function findObservations(
     !embeddedRoute && germplasmIds.length ? new Set(germplasmIds) : undefined;
   const adapted = embeddedRoute
     ? { filters: requested, requiresEscalation: false }
-    : applyDialectFiltersOrFail(ctx, dialect, 'observations', requested, warnings);
+    : applyDialectFiltersOrFail(ctx, dialect, 'observations', requested, warnings, SERVER_TO_USER);
   const filters = adapted.filters;
   const hasAnchor = [
     'studyDbId',
@@ -902,12 +902,14 @@ export async function findObservations(
           : 'No observations matched the applied filters. Try broadening your filters.',
     );
   }
-  discloseInlineTrim(ctx, spill, loadLimit);
-  if (embeddedPartial) {
+  const partialNotice = embeddedPartial
+    ? 'Embedded observation coverage is partial. Retry the IDs in warnings.'
+    : undefined;
+  if (partialNotice && !spill.inlineBound)
     ctx.enrich.notice(
-      `Embedded observation coverage is partial. Retry the IDs in warnings.${dataframe && !spill.inlineBound ? ` ${stagedDataframeNotice([dataframe])}` : ''}`,
+      dataframe ? `${partialNotice} ${stagedDataframeNotice([dataframe])}` : partialNotice,
     );
-  }
+  else discloseInlineTrim(ctx, spill, loadLimit, partialNotice);
 
   const result: Output = {
     alias: connection.alias,

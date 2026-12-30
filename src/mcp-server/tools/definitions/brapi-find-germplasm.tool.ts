@@ -296,7 +296,7 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_find_germplasm.',
       retryable: false,
@@ -314,7 +314,7 @@ export const brapiFindGermplasm = tool('brapi_find_germplasm', {
     {
       reason: 'all_filters_dropped',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The active dialect dropped every filter the agent supplied — the upstream server does not honor any of the requested scope filters on this endpoint, so the call would silently widen to the unfiltered baseline.',
+      when: 'The unsupported filters leave no scope for the upstream request. Local filters cannot narrow that read.',
       recovery:
         'Drop the unsupported filters and rescope by names, germplasmDbIds, germplasmPUIs, accessionNumbers, crops, synonyms, genus, or species — these filter paths are honored on the active dialect.',
       thrownBy: 'service',
@@ -436,7 +436,14 @@ export async function findGermplasm(
     warnings,
   );
 
-  const adapted = applyDialectFiltersOrFail(ctx, dialect, 'germplasm', merged, warnings);
+  const adapted = applyDialectFiltersOrFail(
+    ctx,
+    dialect,
+    'germplasm',
+    merged,
+    warnings,
+    SERVER_TO_USER,
+  );
   const filters = adapted.filters;
   const route = resolveFindRoute({
     profile,
