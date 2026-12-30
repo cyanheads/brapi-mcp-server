@@ -89,7 +89,7 @@ export const brapiServerInfoResource = resource('brapi://server/info', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      when: 'The default alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,

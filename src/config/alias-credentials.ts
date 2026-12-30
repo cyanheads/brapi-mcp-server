@@ -10,7 +10,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
-import { configurationError, forbidden, validationError } from '@cyanheads/mcp-ts-core/errors';
+import {
+  configurationError,
+  forbidden,
+  McpError,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { findBuiltinAlias, listBuiltinAliases } from '@/config/builtin-aliases.js';
 import {
   type AuthMode,
@@ -86,13 +91,13 @@ export function readAliasCredentials(
   return result;
 }
 
-/** The complete logins a credential bundle holds, by kind. */
+/** Include partial pairs so first use checks them even when the alias has no URL. */
 function configuredLogins(creds: AliasCredentials): string[] {
   const kinds: Array<[name: string, present: boolean]> = [
-    ['username and password', !!(creds.username && creds.password)],
+    ['username and password', !!(creds.username || creds.password)],
     ['bearer token', !!creds.bearerToken],
     ['API key', !!creds.apiKey],
-    ['OAuth client', !!(creds.oauthClientId && creds.oauthClientSecret)],
+    ['OAuth client', !!(creds.oauthClientId || creds.oauthClientSecret)],
   ];
   return kinds.filter(([, present]) => present).map(([name]) => name);
 }
@@ -100,7 +105,7 @@ function configuredLogins(creds: AliasCredentials): string[] {
 /**
  * Pick a `ConnectAuth` from the credential bundle. Returns `undefined` when no
  * credentials are present so callers can fall through to the next layer.
- * Throws `alias_login_invalid` when more than one login is set.
+ * Throws `alias_login_invalid` for incomplete or competing logins.
  */
 export function deriveAuthFromCredentials(
   creds: AliasCredentials,
@@ -108,6 +113,31 @@ export function deriveAuthFromCredentials(
 ): ConnectAuth | undefined {
   const logins = configuredLogins(creds);
   if (logins.length === 0) return;
+  const missing = new Set<keyof AliasCredentials>();
+  for (const [left, right] of [
+    ['username', 'password'],
+    ['oauthClientId', 'oauthClientSecret'],
+  ] as const) {
+    if (Boolean(creds[left]) !== Boolean(creds[right])) missing.add(creds[left] ? right : left);
+  }
+  if (missing.size) {
+    const missingVars = FIELD_SUFFIXES.filter(([field]) => missing.has(field)).map(
+      ([, suffix]) => `${aliasEnvPrefix(alias)}${suffix}`,
+    );
+    const variables = missingVars.join(', ');
+    throw configurationError(
+      `Alias '${alias}' has an incomplete login. Missing ${variables}. No request was made.`,
+      {
+        reason: 'alias_login_invalid',
+        alias,
+        missingVars,
+        retryable: false,
+        recovery: {
+          hint: `Ask the operator to set ${variables} or remove the incomplete login. Keep only one complete login for this alias.`,
+        },
+      },
+    );
+  }
   if (logins.length > 1) {
     throw configurationError(
       `Alias '${alias}' has more than one login configured on the server (${logins.join(', ')}), so none was used. The operator must keep one. No request was made.`,
@@ -315,8 +345,8 @@ function comparableBaseUrl(value: string): string | undefined {
  */
 export interface DiscoveredAlias {
   alias: string;
-  /** What connecting the alias logs in with; `invalid` when its configuration is refused. */
-  authMode: AuthMode | 'invalid';
+  /** Login used on connect, or the configuration problem preventing it. */
+  authMode: AuthMode | 'incomplete' | 'invalid';
   baseUrl: string;
   origin: 'env' | 'builtin';
   /** A built-in server that answers data reads only to its registered users. */
@@ -331,7 +361,7 @@ const ALIAS_BASE_URL_PATTERN = /^BRAPI_([A-Z0-9_]+)_BASE_URL$/;
  * known-server registry. Env-set aliases win when both are present, since the
  * resolver gives env precedence; their `origin` reflects that. `authMode` is
  * what an argument-free `brapi_connect` for the alias resolves to, so the
- * pairing rules apply: a builtin with `BRAPI_<ALIAS>_USERNAME` set reports
+ * pairing rules apply: a builtin with both username and password reports
  * `sgn`, and default credentials count only on `BRAPI_DEFAULT_BASE_URL`.
  * Credentials with no URL of their own have nothing to connect to, so they
  * never surface an alias.
@@ -390,10 +420,13 @@ function deriveModeForDiscovery(
 ): DiscoveredAlias['authMode'] {
   try {
     return resolveConnectInput(alias, {}, env).auth.mode;
-  } catch {
-    // An unusable URL or more than one login: the alias stays listed, and
-    // connecting it raises the same configuration error with its next step.
-    return 'invalid';
+  } catch (error) {
+    if (
+      !(error instanceof McpError) ||
+      !['alias_base_url_invalid', 'alias_login_invalid'].includes(String(error.data?.reason))
+    )
+      throw error;
+    return error.data?.missingVars ? 'incomplete' : 'invalid';
   }
 }
 
@@ -404,6 +437,7 @@ export function formatConfiguredAliasesHint(aliases: DiscoveredAlias[]): string 
     const entries = aliases
       .filter((item) => item.origin === origin)
       .map(({ alias, baseUrl, authMode, requiresLogin }) => {
+        if (authMode === 'incomplete') return `\`${alias}\` (incomplete login)`;
         if (authMode === 'invalid') return `\`${alias}\` (check configuration)`;
         const noLogin = requiresLogin ? 'login required, none configured' : 'no login';
         const login = authMode === 'none' ? noLogin : `${authMode} login`;

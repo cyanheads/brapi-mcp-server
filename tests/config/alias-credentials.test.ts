@@ -15,6 +15,7 @@ import {
   discoverConfiguredAliases,
   formatConfiguredAliasesHint,
   readAliasCredentials,
+  resolveConfiguredAlias,
   resolveConnectInput,
 } from '@/config/alias-credentials.js';
 import { BUILTIN_ALIASES } from '@/config/builtin-aliases.js';
@@ -107,6 +108,16 @@ describe('deriveAuthFromCredentials', () => {
     expect(deriveAuthFromCredentials({ baseUrl: 'x' }, 'a')).toBeUndefined();
   });
 
+  it('does not treat an optional header or token URL as a login', () => {
+    const env = {
+      BRAPI_DEFAULT_BASE_URL: 'https://public.example/brapi/v2',
+      BRAPI_DEFAULT_API_KEY_HEADER: 'X-Key',
+      BRAPI_DEFAULT_OAUTH_TOKEN_URL: 'https://id.example/token',
+    };
+    expect(resolveConfiguredAlias('default', env)?.auth).toEqual({ mode: 'none' });
+    expect(resolveConfiguredAlias('unknown', env)).toBeUndefined();
+  });
+
   it('picks sgn from username + password', () => {
     expect(deriveAuthFromCredentials({ username: 'u', password: 'p' }, 'a')).toEqual({
       mode: 'sgn',
@@ -181,16 +192,52 @@ describe('deriveAuthFromCredentials', () => {
     expect(surface).not.toMatch(/SYNTH|env var|environment|BRAPI_/);
   });
 
-  it('treats partial sgn (username only) as no auth', () => {
-    expect(deriveAuthFromCredentials({ username: 'u' }, 'a')).toBeUndefined();
-  });
-
-  it('treats partial oauth2 as no auth', () => {
-    expect(deriveAuthFromCredentials({ oauthClientId: 'c' }, 'a')).toBeUndefined();
-  });
+  it.each([
+    [{ username: 'SYNTH' }, 'PASSWORD'],
+    [{ password: 'SYNTH' }, 'USERNAME'],
+    [{ oauthClientId: 'SYNTH' }, 'OAUTH_CLIENT_SECRET'],
+    [{ oauthClientSecret: 'SYNTH', oauthTokenUrl: 'https://id.example/token' }, 'OAUTH_CLIENT_ID'],
+    [{ bearerToken: 'SYNTH', username: 'SYNTH' }, 'PASSWORD'],
+    [{ apiKey: 'SYNTH', oauthClientId: 'SYNTH' }, 'OAUTH_CLIENT_SECRET'],
+  ] as const)(
+    'identifies the missing half of login %# without exposing values',
+    (creds, missing) => {
+      let error: unknown;
+      try {
+        deriveAuthFromCredentials(creds, 'my-field');
+      } catch (caught) {
+        error = caught;
+      }
+      expect.assert(error instanceof McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ConfigurationError,
+        message: expect.stringContaining(`BRAPI_MY_FIELD_${missing}`),
+        data: { reason: 'alias_login_invalid', retryable: false },
+      });
+      expect(JSON.stringify([error.message, error.data])).not.toContain('SYNTH');
+    },
+  );
 });
 
 describe('resolveConnectInput', () => {
+  it('checks partial configurations before URL fallback, and only checks defaults when used', () => {
+    const env = {
+      BRAPI_DEFAULT_BASE_URL: 'https://public.example/brapi/v2',
+      BRAPI_DEFAULT_USERNAME: 'SYNTH',
+      BRAPI_DEFAULT_PASSWORD: `\${user_config.password}`,
+      BRAPI_FIELD_OAUTH_CLIENT_SECRET: 'SYNTH',
+      BRAPI_OTHER_BASE_URL: 'https://other.example/brapi/v2',
+    };
+    expect(() => resolveConfiguredAlias('field', env)).toThrow(/BRAPI_FIELD_OAUTH_CLIENT_ID/);
+    expect(() => resolveConnectInput('field', {}, env)).toThrow(/BRAPI_FIELD_OAUTH_CLIENT_ID/);
+    expect(() => resolveConnectInput('same', {}, env)).toThrow(/BRAPI_DEFAULT_PASSWORD/);
+    expect(resolveConfiguredAlias('other', env)?.auth).toEqual({ mode: 'none' });
+    expect(resolveConfiguredAlias('typo', env)).toBeUndefined();
+    const hint = formatConfiguredAliasesHint(discoverConfiguredAliases(env));
+    expect(hint).toContain('`default` (incomplete login)');
+    expect(hint).not.toMatch(/SYNTH|user_config/);
+  });
+
   const ENV = {
     ...NO_BUILTINS,
     BRAPI_DEFAULT_BASE_URL: 'https://test-server.brapi.org/brapi/v2',

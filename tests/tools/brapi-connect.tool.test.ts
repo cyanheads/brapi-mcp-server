@@ -118,6 +118,26 @@ describe('brapi_connect tool', () => {
     vi.unstubAllGlobals();
   });
 
+  it('rejects incomplete logins on explicit connect and first use before any request', async () => {
+    vi.stubEnv('BRAPI_CASSAVA_BASE_URL', BASE_URL);
+    vi.stubEnv('BRAPI_CASSAVA_USERNAME', 'SYNTHUSER');
+    for (const tool of [brapiConnect, brapiServerInfo]) {
+      const result = await runWireContract(tool, { alias: 'cassava' });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ConfigurationError,
+          data: {
+            reason: 'alias_login_invalid',
+            recovery: { hint: expect.stringContaining('BRAPI_CASSAVA_PASSWORD') },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('BRAPI_CASSAVA_PASSWORD');
+      expect(JSON.stringify(result)).not.toContain('SYNTHUSER');
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+  });
+
   it('registers the connection, loads the capability profile, and composes the orientation envelope', async () => {
     fetcher.mockImplementation(async (url: string) => {
       const u = new URL(url);
