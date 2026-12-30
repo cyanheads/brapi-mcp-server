@@ -27,14 +27,14 @@ const BREEDBASE_HOSTS = [
  * Where the resolved dialect id came from. Surfaced in the orientation
  * envelope so agents (and operators reading logs) can tell whether the
  * dialect was pinned, inferred from `/serverinfo`, or fell through to the
- * spec passthrough.
+ * `spec` dialect.
  *
  * - `env-override` — the operator pinned `BRAPI_<ALIAS>_DIALECT`.
  * - `url-pattern` — matched on the registered base URL host.
  * - `server-name` — matched on `serverInfo.serverName`.
  * - `organization-name` — matched on `serverInfo.organizationName` (used when
  *   the server name is generic but the host is a known SGN deployment).
- * - `fallback` — nothing matched; defaulted to the `spec` passthrough.
+ * - `fallback` — nothing matched; defaulted to the `spec` dialect.
  */
 export type DialectDetectionSource =
   'env-override' | 'url-pattern' | 'server-name' | 'organization-name' | 'fallback';

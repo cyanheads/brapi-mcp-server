@@ -73,7 +73,7 @@ export const ServerConfigSchema = z.object({
     .positive()
     .default(1_000)
     .describe(
-      'Default in-context row cap for find_* tools. A 24,000-byte budget also bounds the inline rows, whichever binds first; when either cuts them short of the matched set, the matched rows land in a canvas dataframe — query with brapi_dataframe_query (SQL). Also the default per-study cap on matching observations collected by brapi_build_phenotype_matrix and brapi_germplasm_performance.',
+      'Default in-context row cap for find_* tools. A 24,000-byte budget also bounds the inline rows, whichever binds first; when either cuts them short of the matched set, the matched rows land in a canvas dataframe — query with brapi_dataframe_query (SQL).',
     ),
   pageSize: z.coerce
     .number()

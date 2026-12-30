@@ -1,6 +1,6 @@
 # brapi-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 18:02:29
+Generated on: 2026-12-30 04:02:19
 
 ```text
 brapi-mcp-server/
@@ -211,6 +211,7 @@ brapi-mcp-server/
 │   │           ├── markdown-literals.ts
 │   │           ├── name-match.ts
 │   │           ├── observation-review.ts
+│   │           ├── observation-statistics.ts
 │   │           ├── observation-writes.ts
 │   │           ├── observations.ts
 │   │           ├── omit-empty-text.ts

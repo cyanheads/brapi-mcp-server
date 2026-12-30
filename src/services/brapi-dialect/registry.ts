@@ -22,7 +22,7 @@ export function registerDialect(dialect: BrapiDialect): void {
 }
 
 /**
- * Look up a registered dialect by id. Falls back to the `spec` (passthrough)
+ * Look up a registered dialect by id. Falls back to the `spec` (BrAPI v2.1)
  * dialect when the id is unknown — keeps misconfiguration loud (the dialect
  * still adapts its translations) while avoiding hard failures.
  */

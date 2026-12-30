@@ -4,7 +4,7 @@ description: Use brapi_* tools to compare plant-breeding phenotypes across studi
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -27,7 +27,7 @@ Keep every BrAPI ID with the upstream connection that produced it. If comparing 
 
 - Before concluding that a study or measurement is absent, check the scan and its filters. A limited discovery, ignored filter, failed study, or incomplete scan leaves coverage unresolved. Treat a completed empty result as evidence only within the scope actually checked. A warning on a raw read leaves the original rows intact. Check their IDs before using them as a cohort.
 - Before pooling values, compare the variables' scales, units, and methods. Convert compatible units explicitly and keep incompatible measurements separate.
-- Check the available tools before planning file export, cleanup, or observation submission. Dataframe file export requires a configured stdio server, while drop and observation submission are opt-in. Preview observations first. Review the `flagged` count, each `perRowWarnings` item, and warnings about incomplete checks with the user before asking for apply confirmation. A scale check can succeed with study membership still unverified. In that case, check the study's variable list before treating a variable as assigned. On a mixed write failure, resubmit only the rows in `failure.rowIndexes`, and read `failure.outcome` first: `not_sent` stored nothing, `unconfirmed` may have. Check the study for any create whose outcome is unknown before resubmitting it. An update is safe to send again. When `succeeded` shows fewer rows `returned` than `sent`, check the study instead of resubmitting.
+- Check the available tools before planning file export, cleanup, or observation submission. Dataframe file export requires a configured stdio server, while drop and observation submission are opt-in. Preview observations first. Review the `flagged` count, each `perRowWarnings` item, and warnings about incomplete checks with the user before asking for apply confirmation. A scale check can succeed with study membership still unverified. In that case, check the study's variable list before treating a variable as assigned. On a mixed write failure, resubmit only the rows in `failure.rowIndexes`, and read `failure.outcome` first: `not_sent` stored nothing, `unconfirmed` may have. Check the study for any create whose outcome is unknown before resubmitting it. An update is safe to send again. Read each `succeeded` entry’s `note`. If the server returned fewer rows than it received or omitted observation IDs, check the study before resubmitting.
 
 ## Workflows
 
@@ -35,11 +35,11 @@ Keep every BrAPI ID with the upstream connection that produced it. If comparing 
 
 Start with `brapi_find_studies { variables }` to find candidate studies that recorded the variable, and read its warnings: the filter is checked by count, and a warning means narrowing is unverified. On SGN/Breedbase, scope `brapi_find_observations` to a study or germplasm to use embedded observations when the upstream advertises that route. If an observation search skips collection, get contributing study IDs from `brapi_germplasm_performance`, then retry against those studies or other known study IDs. A germplasm filter on study discovery can be ignored upstream. Verify study membership from matching observations, and use `brapi_get_study` for trial, location, and season context. For a partial observation pull, retry the IDs in the warnings and merge by observation ID. A missing timestamp cannot establish when a measurement was taken. Use `seasons` for growing-season comparisons.
 
-Read `coverage` in the performance or matrix result. Contributing studies have collected measurements. Empty, failed, partial, and unprocessed studies have distinct outcomes. An incomplete scoped-unit scan can leave additional studies unseen. For `brapi_germplasm_performance`, inspect `coverage.counts` first. On larger collections `coverage.studies` lists exceptions. Query the per-study dataframe by variable ID for membership and site means. Averaging those means gives each study equal weight.
+Read `coverage` in the performance or matrix result. Contributing studies have collected measurements. Empty, failed, partial, and unprocessed studies have distinct outcomes. An incomplete scoped-unit scan can leave additional studies unseen. For `brapi_germplasm_performance`, inspect `coverage.counts` first. On larger collections `coverage.studies` lists exceptions. Query the per-study dataframe by variable ID for membership and site means. Averaging those means gives each study equal weight. Rank studies using numeric `min` and `max`. When a group has no finite measurements, use `minText` and `maxText` for lexical bounds. Check `provenance.query.partial` before treating a staged matrix as complete.
 
 Use `brapi_build_phenotype_matrix` with long form and `aggregate: "all"` to preserve study IDs, observation and unit IDs, categorical values, and replicate rows. Keep `studyDbId` and `observationUnitDbId` together to distinguish plots of the same germplasm. Find blocks and field replicates through `designLegend`. The `replicateIndex` column records encounter order. Check unit lookup warnings before excluding plots with null design values, even when all observations were collected. Join the long `variableLegend` by `observationVariableDbId`. Leave missing study and location labels unresolved.
 
-A wide matrix pools across studies by germplasm and variable. Use `countLegend` to read the number of values used in each pooled cell. To compare studies separately, group long rows by study, germplasm, and variable. Preserve measured zeros. Empty values do not contribute to the statistics.
+A wide matrix pools across studies by germplasm and variable. Use `countLegend` to read the number of values used in each pooled cell. To compare studies separately, group long rows by study, germplasm, and variable. Preserve measured zeros. Only finite measurements contribute to means, medians and their counts.
 
 ### Find germplasm and select variables
 
