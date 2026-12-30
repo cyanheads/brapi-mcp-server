@@ -185,9 +185,14 @@ it.each(['standard', 'embedded'])(
         studyDbId: 's',
         warnings: [],
       });
-      expect(result?.observations.length).toBe(
-        mode === 'empty' || mode === 'zero' ? 0 : route === 'embedded' ? 1 : 5,
-      );
+      if (route === 'standard' && mode === 'overlap') {
+        expect(result?.observations.map((o) => o.observationDbId)).toEqual(['0', '1', '2', '3']);
+        expect(result?.truncation?.scanned).toBe(5);
+      } else {
+        expect(result?.observations.length).toBe(
+          mode === 'empty' || mode === 'zero' ? 0 : route === 'embedded' ? 1 : 5,
+        );
+      }
       expect.soft(Boolean(result?.truncation), mode).toBe(mode !== 'complete' && mode !== 'zero');
     }
   },

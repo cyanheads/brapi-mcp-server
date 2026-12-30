@@ -50,6 +50,7 @@ import {
   isDialectAllDropped,
 } from '@/services/brapi-client/index.js';
 import { type BrapiDialect, prefersEmbeddedObservations } from '@/services/brapi-dialect/index.js';
+import { specGetKey } from '@/services/brapi-dialect/spec-dialect.js';
 import { supportsMethod } from '@/services/capability-registry/supports-method.js';
 import type { CallDescriptor } from '@/services/capability-registry/types.js';
 import type { RegisteredServer } from '@/services/server-registry/index.js';
@@ -228,15 +229,24 @@ export async function pullStudyObservations(
   if (input.variables?.length) namedFilters.observationVariableDbIds = input.variables;
   if (input.germplasm?.length) namedFilters.germplasmDbIds = input.germplasm;
   const merged = mergeFilters(namedFilters, input.extraFilters, warnings);
+  for (const key of Object.keys(namedFilters)) {
+    const alias = key.slice(0, -1);
+    if (Object.hasOwn(merged, alias)) {
+      delete merged[alias];
+      warnings.push(
+        `extraFilters.${alias} was overridden by the named param (named params take precedence).`,
+      );
+    }
+  }
+  const keep = matcher(args, merged, namedFilters);
 
   if (prefersEmbeddedObservations(dialect, args.profile)) {
-    const keep = matcher(input, studyDbId);
     const pulled = await collectEmbeddedObservations({
       ...args,
       filters: merged,
       keep: (row) => {
         const norm = normalizeObsRow(row);
-        return norm !== null && keep(norm);
+        return norm !== null && keep(norm, row);
       },
     });
     return {
@@ -248,26 +258,6 @@ export async function pullStudyObservations(
     };
   }
 
-  // The study remains anchored. The scan matcher applies both lists before
-  // counting rows, so a scalar GET cannot silently narrow either to its first ID.
-  const lists = new Map<string, Set<string>>();
-  if (dialect.id === 'spec') {
-    if (input.variables && input.variables.length > 1) {
-      delete merged.observationVariableDbIds;
-      delete merged.observationVariableDbId;
-    }
-    if (input.germplasm && input.germplasm.length > 1) {
-      delete merged.germplasmDbIds;
-      delete merged.germplasmDbId;
-    }
-    // The GET takes one value per filter. A longer list is checked row by row instead.
-    for (const [key, value] of Object.entries(merged)) {
-      if (!Array.isArray(value)) continue;
-      if (!dialect.adaptGetFilters('observations', { [key]: value }).requiresEscalation) continue;
-      lists.set(key.replace(/s$/, ''), new Set(value.map((item) => String(item).toLowerCase())));
-      delete merged[key];
-    }
-  }
   const adapted = dialect.adaptGetFilters('observations', merged);
   warnings.push(...adapted.warnings);
 
@@ -291,7 +281,7 @@ export async function pullStudyObservations(
       const { observations, rawRows, scanned, otherStudyRows, truncation } = await scanObservations(
         args,
         adapted.filters,
-        lists,
+        keep,
       );
       if (otherStudyRows > 0) {
         warnings.push(
@@ -349,11 +339,7 @@ export async function pullStudyObservations(
         return { observations: [], rawRows: [], ...(emptyScan && { truncation: emptyScan }) };
       }
 
-      const { embeddedCount, ...embedded } = extractEmbeddedObservations(
-        units,
-        studyDbId,
-        matcher(input, studyDbId),
-      );
+      const { embeddedCount, ...embedded } = extractEmbeddedObservations(units, studyDbId, keep);
       if (embeddedCount > 0) {
         warnings.push(
           `Study '${studyDbId}': Using /observationunits embedded observations[] fallback${obsFailure}.`,
@@ -386,7 +372,7 @@ export async function pullStudyObservations(
         germplasmIds = germplasmIds.filter((g) => want.has(g));
       }
       if (germplasmIds.length > 0) {
-        germPull = await fetchObservationsByGermplasm(args, germplasmIds);
+        germPull = await fetchObservationsByGermplasm(args, germplasmIds, keep);
         germPull.designSource = units;
       }
       if (truncation && !germPull.truncation) germPull.truncation = truncation;
@@ -599,7 +585,7 @@ export async function collectEmbeddedObservations(args: {
     Object.entries(args.filters).filter(([key, value]) => {
       if (!Array.isArray(value) || value.length <= 1) return true;
       warnings.push(
-        `Filter '${key}' has multiple values; omitted from the singular units request and checked against returned observations.`,
+        `Filter '${key}' has multiple values and was omitted from the singular units request.`,
       );
       return false;
     }),
@@ -608,7 +594,7 @@ export async function collectEmbeddedObservations(args: {
   warnings.push(...adapted.warnings);
   const rawRows: RawObservationRow[] = [];
   const studies = new Set<string>();
-  const seen = new Set<string>();
+  const seen = new Map<string | undefined, Set<string>>();
   const studyCounts = new Map<string, number>();
   const cappedStudies = new Set<string>();
   let scanned = 0;
@@ -713,9 +699,16 @@ export async function collectEmbeddedObservations(args: {
         if (!args.keep(row)) continue;
         if (typeof row.studyDbId === 'string') studies.add(row.studyDbId);
         const id = row.observationDbId;
-        if (typeof id === 'string' && id.length > 0) {
-          if (seen.has(id)) continue;
-          seen.add(id);
+        if (typeof id === 'string' && id.trim()) {
+          // A germplasm-scoped performance walk spans studies. Finder identity stays global.
+          const scope = args.perStudyLimit === undefined ? undefined : (row.studyDbId ?? undefined);
+          let ids = seen.get(scope);
+          if (!ids) {
+            ids = new Set();
+            seen.set(scope, ids);
+          }
+          if (ids.has(id)) continue;
+          ids.add(id);
         }
         if (args.perStudyLimit !== undefined && typeof row.studyDbId === 'string') {
           const count = studyCounts.get(row.studyDbId) ?? 0;
@@ -885,32 +878,113 @@ type QueryParams = Record<
   string | number | boolean | readonly (string | number)[] | undefined
 >;
 
-/**
- * Keeps the study's rows matching the caller's germplasm / variable subsets —
- * servers may ignore any of those filters, `studyDbId` included.
- */
-function matcher(input: ObservationPullFilters, studyDbId: string): (o: NormObs) => boolean {
-  const germplasm = input.germplasm?.length ? new Set(input.germplasm) : undefined;
-  const variables = input.variables?.length ? new Set(input.variables) : undefined;
-  return (o) =>
-    o.studyDbId === studyDbId &&
-    (!germplasm || germplasm.has(o.germplasmDbId)) &&
-    (!variables || variables.has(o.observationVariableDbId));
+/** Only forwarded scalar and custom filters need post-hoc verification on matrix rows. */
+export function observationFiltersToVerify(input: ObservationPullFilters) {
+  if (!input.extraFilters) return;
+  return Object.fromEntries(
+    Object.entries(input.extraFilters).filter(([key, value]) => {
+      if (observationList(key, value)) return false;
+      switch (specGetKey('observations', key)) {
+        case 'studyDbId':
+          return false;
+        case 'germplasmDbId':
+          return !input.germplasm?.length;
+        case 'observationVariableDbId':
+          return !input.variables?.length;
+        default:
+          return true;
+      }
+    }),
+  );
 }
 
-/** Whether a row carries a value outside a requested list. One without the field stays, unverified. */
-function outsideLists(row: RawObservationRow, lists: ReadonlyMap<string, ReadonlySet<string>>) {
-  for (const [field, values] of lists) {
-    const label = field === 'seasonDbId' ? seasonLabel(row) : undefined;
-    const value = label ?? row[field];
-    if (value != null && value !== '' && !values.has(String(value).toLowerCase())) return true;
+function observationList(key: string, value: unknown) {
+  if (
+    !Array.isArray(value) ||
+    value.length < 2 ||
+    !value.every((item) => typeof item === 'string' || typeof item === 'number')
+  )
+    return;
+  const field = specGetKey('observations', key);
+  if (field) return { field, value };
+  return;
+}
+
+type MatchObservation = (observation: NormObs, row: RawObservationRow) => boolean;
+
+/** A season name or year can label a long row but does not establish its ID. */
+function observationField(field: string, o: NormObs, row: RawObservationRow) {
+  if (field === 'seasonDbId') {
+    const season = row.season;
+    if (season && typeof season === 'object' && 'seasonDbId' in season) {
+      const id = season.seasonDbId;
+      if (typeof id === 'number' || (typeof id === 'string' && id.trim())) return id;
+    }
+    return row.seasonDbId;
   }
+  if (field === 'observationUnitDbId') return o.observationUnitDbId;
+  if (field === 'observationUnitLevelName') return row.observationLevel ?? row[field];
+  return row[field];
+}
+
+/** Check lists before deduplication and loadLimit. Suppress only lossy GET adaptations. */
+function matcher(
+  { input, studyDbId, warnings, dialect, profile }: PullStudyObservationsArgs,
+  merged: Record<string, unknown>,
+  named: Record<string, unknown>,
+): MatchObservation {
+  const germplasm = input.germplasm?.length ? new Set(input.germplasm) : undefined;
+  const variables = input.variables?.length ? new Set(input.variables) : undefined;
+  const lists: { key: string; field: string; values: Set<string> }[] = [];
+  for (const [key, value] of Object.entries(merged)) {
+    const list = observationList(key, value);
+    if (!list) continue;
+    if (
+      prefersEmbeddedObservations(dialect, profile) ||
+      dialect.adaptGetFilters('observations', { [key]: value }).requiresEscalation
+    ) {
+      delete merged[key];
+    }
+    if (!Object.hasOwn(named, key)) {
+      lists.push({
+        key,
+        field: list.field,
+        values: new Set(list.value.map((item) => String(item).toLowerCase())),
+      });
+    }
+  }
+  return (o, row) => {
+    if (
+      o.studyDbId !== studyDbId ||
+      (germplasm && !germplasm.has(o.germplasmDbId)) ||
+      (variables && !variables.has(o.observationVariableDbId))
+    )
+      return false;
+    for (const { key, field, values } of lists) {
+      const value = observationField(field, o, row);
+      if ((typeof value !== 'string' && typeof value !== 'number') || !String(value).trim()) {
+        noteOnce(
+          warnings,
+          `Could not verify extraFilters.${key} for observations missing ${field}. Missing values do not rule out a match.`,
+        );
+      } else if (!values.has(String(value).toLowerCase())) return false;
+    }
+    return true;
+  };
+}
+
+/** Only actual observation IDs establish identity. Equal readings can be separate replicates. */
+function repeatedObservation(seen: Set<string>, observation: NormObs): boolean {
+  const id = observation.observationDbId;
+  if (!id?.trim()) return false;
+  if (seen.has(id)) return true;
+  seen.add(id);
   return false;
 }
 
 /**
  * Walk `/observations` for the study against `totalCount`, keeping rows that
- * match the study, the caller's subsets and `lists`, until the study is exhausted or
+ * match the study and the caller's filters until the study is exhausted or
  * `loadLimit` matching rows are collected. `scanned` counts the rows examined,
  * so a stop mid-page never reads as a full page scanned. A first-page error is
  * thrown (the study's failure); a later stop — including a page that repeats
@@ -920,11 +994,12 @@ function outsideLists(row: RawObservationRow, lists: ReadonlyMap<string, Readonl
 async function scanObservations(
   args: PullStudyObservationsArgs,
   filters: Record<string, unknown>,
-  lists: ReadonlyMap<string, ReadonlySet<string>>,
+  keep: MatchObservation,
 ): Promise<StudyPull & { otherStudyRows: number; scanned: number }> {
   const { client, connection, config, loadLimit, ctx, studyDbId } = args;
   const pageSize = config.pageSize;
-  const keep = matcher(args.input, studyDbId);
+  const matched = new Set<string>();
+  let overlap = false;
   const observations: NormObs[] = [];
   const rawRows: RawObservationRow[] = [];
   let scanned = 0;
@@ -932,13 +1007,17 @@ async function scanObservations(
   const ids = new Set<string>();
   const walk = new PageWalk();
   let totalCount: number | undefined;
-  let previousFirstRow: string | undefined;
+  let previous: RawObservationRow[] | undefined;
   const stopped = (reason: string) => ({
     observations,
     rawRows,
     scanned,
     otherStudyRows,
-    truncation: { reason, scanned, ...(totalCount !== undefined && { totalCount }) },
+    truncation: {
+      reason: overlap ? `${reason} with repeated observation IDs` : reason,
+      scanned,
+      ...(totalCount !== undefined && { totalCount }),
+    },
   });
 
   for (let page = 0; page < MAX_SPILLOVER_PAGES; page++) {
@@ -962,20 +1041,29 @@ async function scanObservations(
     const { rows, pagination } = read;
     noteOnce(args.warnings, read.note);
     if (page === 0) totalCount = paginationBound(pagination?.totalCount);
-    const firstRow = firstRowKey(rows);
-    if (page > 0 && firstRow !== undefined && firstRow === previousFirstRow) {
+    if (
+      previous &&
+      rows.length &&
+      rows.length === previous.length &&
+      firstRowKey(rows) === firstRowKey(previous) &&
+      JSON.stringify(rows) === JSON.stringify(previous)
+    ) {
       return stopped(
         `page ${page + 1} repeated page ${page} — the server is not paging /observations`,
       );
     }
-    previousFirstRow = firstRow;
+    previous = rows;
     for (const row of rows) {
       scanned++;
       if (typeof row.observationDbId === 'string' && row.observationDbId.trim())
         ids.add(row.observationDbId.trim());
       const norm = normalizeObsRow(row);
       if (norm && norm.studyDbId !== studyDbId) otherStudyRows++;
-      if (!norm || !keep(norm) || outsideLists(row, lists)) continue;
+      if (!norm || !keep(norm, row)) continue;
+      if (repeatedObservation(matched, norm)) {
+        overlap = true;
+        continue;
+      }
       if (observations.length >= loadLimit) {
         return stopped(`reached loadLimit (${loadLimit}) matching rows`);
       }
@@ -998,6 +1086,7 @@ async function scanObservations(
       return stopped(`reached the ${MAX_SPILLOVER_PAGES}-page cap`);
     }
   }
+  if (overlap) return stopped('finished the scan');
   return { observations, rawRows, scanned, otherStudyRows };
 }
 
@@ -1048,11 +1137,12 @@ async function fetchObservationUnits(
 function extractEmbeddedObservations(
   units: Record<string, unknown>[],
   studyDbId: string,
-  keep: (o: NormObs) => boolean,
+  keep: MatchObservation,
 ): Omit<StudyPull, 'truncation'> & { embeddedCount: number } {
   const observations: NormObs[] = [];
   const rawRows: RawObservationRow[] = [];
   let embeddedCount = 0;
+  const seen = new Set<string>();
   for (const unit of units) {
     const unitStudyDbId = (unit.studyDbId as string | null | undefined) ?? studyDbId;
     const unitGermplasmDbId = (unit.germplasmDbId as string | null | undefined) ?? 'unknown';
@@ -1086,7 +1176,7 @@ function extractEmbeddedObservations(
         value: String(val),
         ...(season ? { season } : {}),
       };
-      if (!keep(norm)) continue;
+      if (!keep(norm, r) || repeatedObservation(seen, norm)) continue;
       observations.push(norm);
       rawRows.push(r);
     }
@@ -1105,9 +1195,10 @@ function extractEmbeddedObservations(
 async function fetchObservationsByGermplasm(
   args: PullStudyObservationsArgs,
   germplasmIds: string[],
+  keep: MatchObservation,
 ): Promise<StudyPull> {
-  const { client, connection, dialect, studyDbId, loadLimit, ctx } = args;
-  const keep = matcher(args.input, studyDbId);
+  const { client, connection, dialect, loadLimit, ctx } = args;
+  const seen = new Set<string>();
   const observations: NormObs[] = [];
   const rawRows: RawObservationRow[] = [];
   let truncation: StudyTruncation | undefined;
@@ -1152,7 +1243,7 @@ async function fetchObservationsByGermplasm(
     for (const row of rows) {
       scanned++;
       const norm = normalizeObsRow(row);
-      if (!norm || !keep(norm)) continue;
+      if (!norm || !keep(norm, row) || repeatedObservation(seen, norm)) continue;
       if (observations.length >= loadLimit) return stoppedAtLimit();
       observations.push(norm);
       rawRows.push(row);

@@ -106,8 +106,187 @@ describe('record lookup', () => {
         observations: [{ observationUnitDbId: 'u', observationVariableDbId: 'v', value: '42' }],
       },
     );
-    expect(preview.structuredContent).toMatchObject({ result: { studyName: 'Seven' } });
+    expect(preview.structuredContent).toMatchObject({
+      result: { studyDbId: returned, studyName: 'Seven' },
+    });
+    expect(JSON.stringify(preview.content)).toContain(returned);
   });
+  it.each([null, record])(
+    'surfaces detail ERROR with result %j and stops writes',
+    async (result) => {
+      const { state } = await connect('studies', 'observations');
+      const status = [
+        { messageType: 'error', message: 'Sign in again' },
+        { messageType: 'ERROR', message: 'token=private' },
+        { messageType: 'INFO', message: 'Not an error' },
+      ];
+      fetcher.mockImplementation(async () => jsonResponse({ metadata: { status }, result }));
+      const study = await runWireContract(
+        {
+          ...brapiGetStudy,
+          handler: (args, ctx) => brapiGetStudy.handler(args, { ...ctx, state }),
+        } satisfies typeof brapiGetStudy,
+        { studyDbId: 's' },
+      );
+      const submission = await runWireContract(
+        {
+          ...brapiSubmitObservations,
+          handler: (args, ctx) => brapiSubmitObservations.handler(args, { ...ctx, state }),
+        } satisfies typeof brapiSubmitObservations,
+        {
+          studyDbId: 's',
+          mode: 'apply',
+          force: true,
+          observations: [{ observationUnitDbId: 'u', observationVariableDbId: 'v', value: '1' }],
+        },
+      );
+      for (const output of [study, submission]) {
+        expect(output.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'upstream_error_status',
+              upstreamMessage: 'Sign in again',
+              recovery: { hint: expect.stringContaining('access') },
+            },
+          },
+        });
+        expect(JSON.stringify(output.content)).toContain('Sign in again');
+        expect(JSON.stringify(output)).not.toMatch(/private|Not an error/);
+      }
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    ['studies', { currentPage: 1, totalPages: 1 }],
+    ['search/studies', { totalCount: 0 }],
+  ] as const)(
+    'trusts an exact ID in %s despite inconsistent paging',
+    async (service, pagination) => {
+      const ctx = await connect(service);
+      fetcher.mockImplementation(async (url) =>
+        url.endsWith('/s') || url.endsWith('/absent')
+          ? missing()
+          : jsonResponse(envelope({ data: [{ studyDbId: 'S' }, record] }, pagination)),
+      );
+      expect(
+        (await brapiGetStudy.handler({ alias: 'default', studyDbId: 's' }, ctx)).study,
+      ).toEqual(record);
+      await expect(
+        brapiGetStudy.handler({ alias: 'default', studyDbId: 'absent' }, ctx),
+      ).rejects.toMatchObject({ data: { reason: 'record_lookup_inconclusive' } });
+    },
+  );
+
+  it.each([
+    [['ABC', 'abc'], 'abc'],
+    [['ABC'], undefined],
+  ] as const)('matches collection IDs exactly in %j', async (ids, expected) => {
+    const { state } = await connect('studies');
+    fetcher.mockImplementation(async (url) =>
+      url.endsWith('/abc')
+        ? missing()
+        : jsonResponse(envelope({ data: ids.map((studyDbId) => ({ studyDbId })) })),
+    );
+    const result = await runWireContract(
+      {
+        ...brapiGetStudy,
+        handler: (args, ctx) => brapiGetStudy.handler(args, { ...ctx, state }),
+      } satisfies typeof brapiGetStudy,
+      { studyDbId: 'abc' },
+    );
+    expect(result.structuredContent).toMatchObject(
+      expected
+        ? { study: { studyDbId: expected } }
+        : { error: { data: { reason: 'study_not_found' } } },
+    );
+  });
+
+  it('scopes companion counts to the resolved study', async () => {
+    const ctx = await connect('studies', 'observationunits');
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/s')) return jsonResponse(envelope({ studyDbId: 'S' }));
+      const match = Array.from(new URL(url).searchParams.values()).includes('S');
+      return jsonResponse(envelope({ data: [] }, { totalCount: match ? 4 : 0 }));
+    });
+    expect(await brapiGetStudy.handler({ alias: 'default', studyDbId: 's' }, ctx)).toMatchObject({
+      study: { studyDbId: 'S' },
+      observationUnitCount: 4,
+    });
+  });
+
+  it('reads pedigree for the resolved germplasm', async () => {
+    const { state } = await connect('germplasm', 'germplasm/{germplasmDbId}/pedigree');
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/g')) return jsonResponse(envelope({ germplasmDbId: 'G' }));
+      if (!url.endsWith('/G/pedigree')) missing();
+      return jsonResponse(envelope({ parents: [{ germplasmDbId: 'p' }] }));
+    });
+    const result = await brapiGermplasmResource.handler(
+      { germplasmDbId: 'g' },
+      { ...createMockContext({ errors: brapiGermplasmResource.errors }), state },
+    );
+    expect(result).toMatchObject({ parents: [{ germplasmDbId: 'p' }] });
+  });
+
+  it('keeps observations for the resolved germplasm', async () => {
+    const { state } = await connect('germplasm', 'observations');
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/g')) return jsonResponse(envelope({ germplasmDbId: 'G' }));
+      return jsonResponse(
+        envelope(
+          {
+            data: [
+              {
+                studyDbId: 's',
+                germplasmDbId: 'G',
+                observationVariableDbId: 'v',
+                value: '1',
+              },
+            ],
+          },
+          { totalCount: 1 },
+        ),
+      );
+    });
+    const result = await runWireContract(
+      {
+        ...brapiGermplasmPerformance,
+        handler: (args, ctx) => brapiGermplasmPerformance.handler(args, { ...ctx, state }),
+      } satisfies typeof brapiGermplasmPerformance,
+      { germplasmDbId: 'g', studyDbIds: ['s'] },
+    );
+    expect(result.structuredContent).toMatchObject({ germplasmDbId: 'G', studyCount: 1 });
+    expect(JSON.stringify(result.content)).toContain('G');
+  });
+
+  it('fetches only verified image bytes and keeps detail errors per image', async () => {
+    const { state } = await connect('images', 'images/{imageDbId}/imagecontent');
+    fetcher.mockImplementation(async (url) => {
+      if (url.endsWith('/x')) return jsonResponse(envelope({ imageDbId: 'X' }));
+      if (url.endsWith('/y'))
+        return jsonResponse({
+          metadata: { status: [{ messageType: 'ERROR', message: 'Denied' }] },
+          result: { imageDbId: 'y' },
+        });
+      if (!url.endsWith('/X/imagecontent')) missing();
+      return new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'image/jpeg' } });
+    });
+    const result = await runToolContract(
+      {
+        ...brapiGetImage,
+        handler: (args, ctx) => brapiGetImage.handler(args, { ...ctx, state }),
+      } satisfies typeof brapiGetImage,
+      { imageDbIds: ['x', 'y'] },
+    );
+    expect(result.structuredContent).toMatchObject({
+      images: [{ metadata: { imageDbId: 'X' } }],
+      errors: [{ imageDbId: 'y', error: expect.stringContaining('Denied') }],
+    });
+    expect(result.content.filter((c) => c.type === 'image')).toHaveLength(1);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
   it('finds a numeric DbId through the list route', async () => {
     const ctx = await connect('studies');
     fetcher.mockImplementation(async (url) =>

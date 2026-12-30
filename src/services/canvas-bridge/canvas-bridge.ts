@@ -70,6 +70,8 @@ const DATAFRAME_TABLE_PREFIX = 'df_';
 export interface RegisterDataframeInput {
   /** Originating BrAPI baseUrl. */
   baseUrl: string;
+  /** SQL types fixed by the producer even when a column contains only nulls or integers. */
+  columnTypes?: ReadonlyMap<string, ColumnSchema['type']>;
   /** Known columns to register when this result has no rows to infer from. */
   emptySchema?: ColumnSchema[];
   /** Cap that fired before the upstream was exhausted. Omit when no cap fired. */
@@ -175,6 +177,12 @@ export class CanvasBridge {
     // Infer over every row so columns first seen beyond the sniff window survive.
     const schema =
       safeRows.length === 0 ? (input.emptySchema ?? []) : inferSchemaFromRows(safeRows);
+    if (input.columnTypes) {
+      for (const column of schema) {
+        const type = input.columnTypes.get(column.name);
+        if (type) column.type = type;
+      }
+    }
     const registered = await instance.registerTable(tableName, safeRows, {
       schema,
       signal: ctx.signal,

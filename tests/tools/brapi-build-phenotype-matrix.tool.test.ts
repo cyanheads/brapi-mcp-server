@@ -116,7 +116,70 @@ describe('brapi_build_phenotype_matrix tool', () => {
 
   /** Variable v1 ('Height') observations, one per [germplasmDbId, value] pair. */
   const heights = (pairs: readonly (readonly [string, string])[]) =>
-    pairs.map(([g, value]) => obsRow(g, g.toUpperCase(), 'v1', 'Height', value));
+    pairs.map(([g, value], i) => ({
+      ...obsRow(g, g.toUpperCase(), 'v1', 'Height', value),
+      observationDbId: String(i),
+    }));
+
+  it.each(['mean', 'median'])(
+    'keeps the %s finite when the intermediate sum overflows',
+    async (aggregate) => {
+      const ctx = await connect(fetcher);
+      const { staged } = await build(
+        ctx,
+        heights([
+          ['a', '1e308'],
+          ['a', '1e308'],
+          ['b', '-1e308'],
+          ['b', '1e308'],
+        ]),
+        { aggregate },
+      );
+      expect(staged).toMatchObject([
+        { v1: 1e308, n_v1: 2 },
+        { v1: 0, n_v1: 2 },
+      ]);
+    },
+  );
+
+  it('preserves a literal non-finite label in first and all', async () => {
+    const ctx = await connect(fetcher);
+    const rows = heights([
+      ['g', ' '],
+      ['g', 'Infinity'],
+      ['g', '0'],
+    ]);
+    const first = await build(ctx, rows, { aggregate: 'first' });
+    expect(first.staged).toMatchObject([{ v1: 'Infinity', n_v1: 1 }]);
+    vi.restoreAllMocks();
+    const all = await build(ctx, rows, { aggregate: 'all' });
+    expect(all.staged.map((row) => row.value)).toEqual([' ', 'Infinity', '0']);
+  });
+
+  it.each([
+    ['mean', 20 / 3],
+    ['median', 3],
+  ] as const)('uses only finite values for %s and its count', async (aggregate, expected) => {
+    const ctx = await connect(fetcher);
+    const rows = heights([
+      ['a', 'Infinity'],
+      ['a', '1'],
+      ['a', '3'],
+      ['a', '16'],
+      ['b', '-Infinity'],
+      ['b', '1e999'],
+      ['c', '0'],
+      ['c', ' '],
+    ]);
+    const { result, staged } = await build(ctx, rows, { aggregate });
+    expect(result.observationCount).toBe(8);
+    expect(staged).toMatchObject([
+      { v1: expected, n_v1: 3 },
+      { v1: null, n_v1: 0 },
+      { v1: 0, n_v1: 1 },
+    ]);
+    expect(firstText(brapiBuildPhenotypeMatrix.format?.(result))).toContain('cannot compute');
+  });
 
   it('exposes the observation identity and leaves absent design metadata null', async () => {
     const ctx = await connect(fetcher);
@@ -211,8 +274,8 @@ describe('brapi_build_phenotype_matrix tool', () => {
         },
         observations: [
           { ...obsRow('g1', 'G1', 'v1', 'Height', '10'), seasonDbId: 's1' },
-          obsRow('g1', 'G1', 'v1', 'Height', '20'),
-          obsRow('g1', 'G1', 'v1', 'Height', 'bad'),
+          { ...obsRow('g1', 'G1', 'v1', 'Height', '20'), observationDbId: 'second' },
+          { ...obsRow('g1', 'G1', 'v1', 'Height', 'bad'), observationDbId: 'third' },
         ],
       };
       return jsonResponse(envelope({ data: [unit] }, { totalCount: 1 }));
@@ -578,14 +641,10 @@ function study139Rows() {
   return Array.from({ length: 1427 }, (_, i) => {
     const t = target[i + 1 - 1392];
     if (t) return obsRow('38884', 'TMEB419', t[0], t[1], t[2], '139');
-    return obsRow(
-      `g${i % 300}`,
-      `G${i % 300}`,
-      '70666',
-      'dry matter content percentage',
-      '1',
-      '139',
-    );
+    return {
+      ...obsRow(`g${i % 300}`, `G${i % 300}`, '70666', 'dry matter content percentage', '1', '139'),
+      observationDbId: `o${i}`,
+    };
   });
 }
 
@@ -711,7 +770,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       /^Observation scans stopped early for 139 \(stopped after 51 of 1427 rows: reached loadLimit \(50\) matching rows\)/,
     );
     expect(notice).toContain(
-      `Staged dataframe \`${result.dataframe?.tableName}\` (50 rows): list its columns with brapi_dataframe_describe, then query it with brapi_dataframe_query (SQL).`,
+      `Staged dataframe \`${result.dataframe?.tableName}\` (50 rows, truncated — warnings says why): list its columns with brapi_dataframe_describe, then query it with brapi_dataframe_query (SQL).`,
     );
   });
 
@@ -740,6 +799,70 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
   });
 
   describe('extraFilters verification', () => {
+    it('reports an unknown season ID only once across studies and honors named filters', async () => {
+      const ctx = await connect(fetcher);
+      fetcher.mockImplementation(async (url) => {
+        const u = assertHost(url);
+        const study = u.searchParams.get('studyDbId') ?? '';
+        return pageOf(u, [{ ...obsRow('g1', 'G', 'v1', 'H', '5', study), season: { year: 2019 } }]);
+      });
+      const result = await brapiBuildPhenotypeMatrix.handler(
+        brapiBuildPhenotypeMatrix.input.parse({
+          studies: ['a', 'b'],
+          germplasm: ['g1'],
+          extraFilters: { seasonDbIds: ['2022', '2023'], germplasmDbId: 'g2' },
+        }),
+        ctx,
+      );
+      expect(result.observationCount).toBe(2);
+      expect(result.warnings.filter((w) => w.includes('seasonDbIds'))).toHaveLength(1);
+      expect(result.warnings.filter((w) => w.includes('germplasmDbId'))).toEqual([
+        expect.stringContaining('overridden'),
+      ]);
+      expect(result.dataframe?.truncated).toBeUndefined();
+    });
+
+    it('checks SGN lists before the cap and discloses only unresolved filters', async () => {
+      vi.stubEnv('BRAPI_DEFAULT_DIALECT', 'breedbase');
+      const ctx = await connect(fetcher);
+      const observations = [
+        { season: { seasonDbId: '2021' } },
+        { seasonDbId: 2022 },
+        {},
+        { season: { seasonDbId: '2023' } },
+      ].map((season, i) => ({
+        ...obsRow('g1', 'G1', 'v1', 'Height', String(i)),
+        ...season,
+        observationDbId: String(i),
+      }));
+      fetcher.mockImplementation(async (url) =>
+        pageOf(assertHost(url), [{ observationUnitDbId: 'u1', studyDbId: 'study1', observations }]),
+      );
+      const register = vi.spyOn(getCanvasBridge(), 'registerDataframe');
+      const result = await brapiBuildPhenotypeMatrix.handler(
+        brapiBuildPhenotypeMatrix.input.parse({
+          studies: ['study1'],
+          loadLimit: 2,
+          shape: 'long',
+          extraFilters: { seasonDbIds: ['2022', '2023'], observationUnitDbIds: ['U1', 'u2'] },
+        }),
+        ctx,
+      );
+      expect(result.coverage.partial).toBe(true);
+      expect(register.mock.calls[0]?.[1].rows.map((r) => r.value)).toEqual(['1', '2']);
+      expect(result.warnings.join()).toMatch(/unverified|could not verify/i);
+      expect(result.warnings.join()).toContain('seasonDbIds');
+      expect(result.warnings.join()).not.toContain('observationUnitDbIds');
+      expect(result.dataframe?.truncated).toBe(true);
+      const bridge = getCanvasBridge();
+      expect.assert(result.dataframe);
+      const tableName = result.dataframe.tableName;
+      expect((await bridge.describe(ctx, { tableName }))[0]?.provenance?.query).toMatchObject({
+        partial: true,
+      });
+      expect(firstText(brapiBuildPhenotypeMatrix.format?.(result))).toContain('truncated: true');
+    });
+
     /** Rows of study1, each on its own observation unit. */
     const unitRows = () => [
       { ...obsRow('g1', 'G1', 'v1', 'Height', '10'), observationUnitDbId: 'u1' },
@@ -803,6 +926,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
       const sent = observationRequests(fetcher)[0]?.url.searchParams;
       expect([...(sent?.keys() ?? [])].filter((key) => key.startsWith('season'))).toEqual([]);
       expect(result.warnings.join()).not.toContain('only the first value');
+      expect(result.warnings.join()).not.toContain('Could not verify');
     });
 
     it('drops rows that carry another value of a listed ID, whatever its case', async () => {
@@ -877,6 +1001,7 @@ describe('brapi_build_phenotype_matrix observation pull', () => {
 
     expect(result.observationCount).toBe(1);
     expect(result.warnings.some((w) => /^Study 'bad'.*failed/.test(w))).toBe(true);
+    expect(result.dataframe?.truncated).toBe(true);
   });
 
   it('fails only when every requested study failed, naming each — first-page timeouts at the request timeout, with no fallback', async () => {

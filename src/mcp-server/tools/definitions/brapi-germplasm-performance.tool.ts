@@ -47,12 +47,14 @@ import {
   MAX_SPILLOVER_PAGES,
   MAX_SPILLOVER_ROWS,
   NonBlankString,
+  noteOnce,
   renderAdvisoryTrailer,
   renderDataframeHandle,
   requireRegisteredConnection,
   stagedDataframeNotice,
 } from '../shared/find-helpers.js';
 import { code, literal, prose } from '../shared/markdown-literals.js';
+import { mean, median } from '../shared/observation-statistics.js';
 import {
   collectEmbeddedObservations,
   describeError,
@@ -65,7 +67,11 @@ import {
   studyCoverage,
 } from '../shared/observations.js';
 import { PageWalk, paginationBound } from '../shared/pagination.js';
-import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
+import {
+  lookupRecord,
+  RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
+} from '../shared/record-lookup.js';
 
 /** Upper bound on studies discovered per germplasm (guards the filter-ignored case). */
 const STUDY_DISCOVERY_CAP = 200;
@@ -103,7 +109,7 @@ const PerVariableSchema = z
       .number()
       .optional()
       .describe(
-        'Sample standard deviation (n−1) of numeric values; omitted when n < 2 or non-numeric.',
+        'Sample standard deviation for at least two finite values, omitted if out of range.',
       ),
     min: z
       .string()
@@ -166,7 +172,7 @@ const OutputSchema = z.object({
       .describe('Study counts by collection outcome, before excluding blank values.'),
   }).describe('Observation coverage and study discovery limits.'),
   dataframe: DataframeHandleSchema.optional().describe(
-    'One row per variable and study with measurements. Includes trait, study and site labels, seasons as a JSON array and the same statistics as perVariable. Absent without measurements.',
+    'One row per variable and study with measurements. Includes trait, study and site labels, seasons as a JSON array and study statistics. min and max are numeric. Groups without finite values use minText and maxText instead. Absent without measurements.',
   ),
   truncated: z
     .boolean()
@@ -237,6 +243,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     },
     DISCOVERY_NOT_FOUND_ERROR,
     RECORD_LOOKUP_INCONCLUSIVE,
+    UPSTREAM_ERROR_STATUS,
     SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
@@ -284,7 +291,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_germplasm_performance.',
       retryable: false,
@@ -363,6 +370,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
         `Germplasm '${input.germplasmDbId}' not found on ${connection.baseUrl}.`,
         { germplasmDbId: input.germplasmDbId, baseUrl: connection.baseUrl },
       );
+    const germplasmDbId = String(record.germplasmDbId);
     const germplasmName = asString(record.germplasmName);
     const dialect = await resolveDialect(connection, ctx, capabilityLookup);
     const loadLimit = input.loadLimit ?? MAX_SPILLOVER_ROWS;
@@ -382,7 +390,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
         ctx,
         config,
         dialect,
-        filters: { germplasmDbIds: [input.germplasmDbId] },
+        filters: { germplasmDbIds: [germplasmDbId] },
         warnings,
         loadLimit: Number.MAX_SAFE_INTEGER,
         perStudyLimit: loadLimit,
@@ -390,7 +398,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
           const norm = normalizeObsRow(row);
           return (
             norm !== null &&
-            norm.germplasmDbId === input.germplasmDbId &&
+            norm.germplasmDbId === germplasmDbId &&
             (!input.variables?.length || input.variables.includes(norm.observationVariableDbId))
           );
         },
@@ -436,7 +444,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
         client,
         connection,
         dialect,
-        germplasmDbId: input.germplasmDbId,
+        germplasmDbId,
         ctx,
         warnings,
       });
@@ -444,12 +452,12 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       discoveryLimited = discovery.limited;
       if (studyDbIds.length === 0) {
         warnings.push(
-          `No studies discovered for germplasm '${input.germplasmDbId}'. It may not be associated with any study on this server, or /studies does not support a germplasm filter — use brapi_build_phenotype_matrix with explicit studies instead.`,
+          `No studies discovered for germplasm '${germplasmDbId}'. It may not be associated with any study on this server, or /studies does not support a germplasm filter — use brapi_build_phenotype_matrix with explicit studies instead.`,
         );
       } else if (studyDbIds.length >= STUDY_DISCOVERY_CAP) {
         discoveryLimited = true;
         warnings.push(
-          `Study discovery capped at ${STUDY_DISCOVERY_CAP} studies — aggregates may be incomplete. Use brapi_find_studies with extraFilters.germplasmDbIds set to ['${input.germplasmDbId}'] only when this server honors that filter; inspect its warnings before trusting the study set. Pass known studyDbIds in smaller sets, or use brapi_build_phenotype_matrix on specific studies.`,
+          `Study discovery capped at ${STUDY_DISCOVERY_CAP} studies — aggregates may be incomplete. Use brapi_find_studies with extraFilters.germplasmDbIds set to ['${germplasmDbId}'] only when this server honors that filter; inspect its warnings before trusting the study set. Pass known studyDbIds in smaller sets, or use brapi_build_phenotype_matrix on specific studies.`,
         );
       }
     }
@@ -465,8 +473,8 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       : await pullObservationsForStudies({
           studyDbIds,
           input: input.variables
-            ? { germplasm: [input.germplasmDbId], variables: input.variables }
-            : { germplasm: [input.germplasmDbId] },
+            ? { germplasm: [germplasmDbId], variables: input.variables }
+            : { germplasm: [germplasmDbId] },
           client,
           connection,
           profile: profile.supported,
@@ -509,7 +517,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
       );
 
     // 4. Aggregate per variable.
-    const { perVariable, table, blanks } = aggregatePerVariable(collected);
+    const { perVariable, table, blanks } = aggregatePerVariable(collected, warnings);
     if (blanks) warnings.push(`Excluded ${blanks} blank values from performance statistics.`);
     const allStudyDbIds = [...new Set(collected.map((o) => o.studyDbId))].sort();
     const counts = { contributed: 0, empty: 0, partial: 0, failed: 0, unprocessed: 0 };
@@ -521,7 +529,7 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
 
     const result: Output = {
       alias: connection.alias,
-      germplasmDbId: input.germplasmDbId,
+      germplasmDbId,
       studyCount: allStudyDbIds.length,
       studyDbIds: allStudyDbIds,
       coverage: {
@@ -545,9 +553,13 @@ export const brapiGermplasmPerformance = tool('brapi_germplasm_performance', {
     if (table.length) {
       const dataframe = await getCanvasBridge().registerDataframe(ctx, {
         source: 'germplasm_performance',
+        columnTypes: new Map([
+          ['min', 'DOUBLE'],
+          ['max', 'DOUBLE'],
+        ]),
         baseUrl: connection.baseUrl,
         query: {
-          germplasmDbId: input.germplasmDbId,
+          germplasmDbId,
           studyDbIds,
           variables: input.variables,
           loadLimit,
@@ -765,7 +777,7 @@ async function discoverStudiesForGermplasm(
 // Aggregation
 // ---------------------------------------------------------------------------
 
-function aggregatePerVariable(obs: NormObs[]) {
+function aggregatePerVariable(obs: NormObs[], warnings: string[]) {
   const measurements = obs.filter((row) => row.value.trim());
   const perVariable: PerVariable[] = [];
   const table: Record<string, unknown>[] = [];
@@ -774,7 +786,7 @@ function aggregatePerVariable(obs: NormObs[]) {
     (row) => row.observationVariableDbId,
   )) {
     const byStudy = Map.groupBy(rows, (row) => row.studyDbId);
-    const { numericCount, ...pooled } = statistics(rows);
+    const { numericCount, ...pooled } = statistics(rows, warnings);
     perVariable.push({
       observationVariableDbId,
       observationVariableName: rows[0]?.observationVariableName ?? observationVariableDbId,
@@ -784,7 +796,7 @@ function aggregatePerVariable(obs: NormObs[]) {
       ...(numericCount > 0 && numericCount < pooled.n && { numericCount }),
     });
     for (const [studyDbId, group] of byStudy) {
-      const stats = statistics(group);
+      const stats = statistics(group, warnings);
       table.push({
         observationVariableDbId,
         studyDbId,
@@ -793,6 +805,10 @@ function aggregatePerVariable(obs: NormObs[]) {
         locationDbId: consistent(group, 'locationDbId'),
         locationName: consistent(group, 'locationName'),
         ...stats,
+        min: stats.numericCount ? Number(stats.min) : null,
+        max: stats.numericCount ? Number(stats.max) : null,
+        minText: stats.numericCount ? null : stats.min,
+        maxText: stats.numericCount ? null : stats.max,
         mean: stats.mean ?? null,
         median: stats.median ?? null,
         sd: stats.sd ?? null,
@@ -818,10 +834,10 @@ function consistent(
   return label;
 }
 
-function statistics(rows: NormObs[]): Pick<
-  PerVariable,
-  'n' | 'seasons' | 'mean' | 'median' | 'sd' | 'min' | 'max'
-> & {
+function statistics(
+  rows: NormObs[],
+  warnings: string[],
+): Pick<PerVariable, 'n' | 'seasons' | 'mean' | 'median' | 'sd' | 'min' | 'max'> & {
   numericCount: number;
 } {
   const values = rows.map((row) => row.value);
@@ -833,33 +849,30 @@ function statistics(rows: NormObs[]): Pick<
     return { ...stats, min: values[0], max: values.at(-1) };
   }
   nums.sort((a, b) => a - b);
+  const average = mean(nums);
+  const sd = nums.length > 1 ? sampleStdDev(nums, average) : undefined;
+  if (sd !== undefined && !Number.isFinite(sd)) {
+    noteOnce(warnings, 'A sample standard deviation exceeded the numeric range and was omitted.');
+  }
   return {
     ...stats,
-    mean: mean(nums),
+    mean: average,
     median: median(nums),
     min: String(nums[0]),
     max: String(nums.at(-1)),
-    ...(nums.length > 1 && { sd: sampleStdDev(nums) }),
+    ...(sd !== undefined && Number.isFinite(sd) && { sd }),
   };
 }
 
-function mean(nums: number[]): number {
-  return nums.reduce((a, b) => a + b, 0) / nums.length;
-}
-
-function median(s: number[]): number {
-  const mid = Math.floor(s.length / 2);
-  const hi = s[mid];
-  if (hi === undefined) throw new Error('median of empty array');
-  if (s.length % 2 !== 0) return hi;
-  const lo = s[mid - 1];
-  return lo === undefined ? hi : (lo + hi) / 2;
-}
-
-function sampleStdDev(nums: number[]): number {
-  const m = mean(nums);
-  const variance = nums.reduce((a, b) => a + (b - m) ** 2, 0) / (nums.length - 1);
-  return Math.sqrt(variance);
+/** Rescale only when squaring lost the spread or overflowed. */
+function sampleStdDev(nums: number[], average: number): number {
+  const variance = nums.reduce((sum, n) => sum + (n - average) ** 2, 0) / (nums.length - 1);
+  if (Number.isFinite(variance) && (variance > 0 || nums[0] === nums.at(-1)))
+    return Math.sqrt(variance);
+  const scale = nums.reduce((max, n) => Math.max(max, Math.abs(n)), 0);
+  const center = average / scale;
+  const squares = nums.reduce((sum, n) => sum + (n / scale - center) ** 2, 0);
+  return scale * Math.sqrt(squares / (nums.length - 1));
 }
 
 /** Render a number compactly — integers bare, else rounded to 3 decimals. */

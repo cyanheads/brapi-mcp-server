@@ -184,6 +184,39 @@ describe('brapi_germplasm_performance tool', () => {
     expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('Excluded 4 blank');
   });
 
+  it('keeps finite statistics when sums or squared deviations exceed the numeric range', async () => {
+    const ctx = await connect(fetcher);
+    mockServer(fetcher, {
+      obs: ['1e308', '1e308', '-1e308', '1e308', '-1.5e308', '1.5e308', '-1e-200', '1e-200'].map(
+        (value, index) => ({
+          ...GERMPLASM1_OBS[0],
+          observationDbId: String(index),
+          value,
+          observationVariableDbId: ['a', 'b', 'c', 'd'][Math.floor(index / 2)],
+        }),
+      ),
+    });
+    const result = await brapiGermplasmPerformance.handler(
+      brapiGermplasmPerformance.input.parse({
+        germplasmDbId: 'germplasm1',
+        studyDbIds: ['study1'],
+      }),
+      ctx,
+    );
+    expect(result.perVariable).toMatchObject([
+      { mean: 1e308, median: 1e308, sd: 0 },
+      { mean: 0, median: 0 },
+      { mean: 0, median: 0 },
+      { mean: 0, median: 0 },
+    ]);
+    const [, large, outsideRange, small] = result.perVariable;
+    expect.assert(large?.sd !== undefined && small?.sd !== undefined);
+    expect(large.sd / 1e308).toBeCloseTo(Math.SQRT2, 12);
+    expect(small.sd / 1e-200).toBeCloseTo(Math.SQRT2, 12);
+    expect(outsideRange).not.toHaveProperty('sd');
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('standard deviation');
+  });
+
   it('counts the numeric values behind the statistics when text is mixed in', async () => {
     const ctx = await connect(fetcher);
     mockServer(fetcher, {
@@ -498,6 +531,39 @@ describe('brapi_germplasm_performance observation pull', () => {
     afterEach(async () => {
       await canvas.shutdown(ctx);
     });
+    it.each([
+      ['8', '10', 8, 10],
+      ['8.8394', '10.2427', 8.8394, 10.2427],
+      ['red', 'blue', null, null],
+    ] as const)('stages DOUBLE extrema for %s and %s', async (a, b, min, max) => {
+      mockPagedServer(
+        fetcher,
+        [a, b].map((value, i) => ({
+          germplasmDbId: '38884',
+          observationVariableDbId: 'v',
+          studyDbId: String(i),
+          value,
+        })),
+      );
+      const result = await brapiGermplasmPerformance.handler(
+        brapiGermplasmPerformance.input.parse({
+          germplasmDbId: '38884',
+          studyDbIds: ['0', '1'],
+        }),
+        ctx,
+      );
+      expect.assert(result.dataframe);
+      const table = result.dataframe.tableName;
+      const sql = `SELECT typeof(min) AS tmin, typeof(max) AS tmax, min(min) OVER () AS lo, max(max) OVER () AS hi, studyDbId FROM ${table} ORDER BY max DESC, studyDbId LIMIT 1`;
+      const query = await brapiDataframeQuery.handler(brapiDataframeQuery.input.parse({ sql }), {
+        ...createMockContext({ tenantId: 't1', errors: brapiDataframeQuery.errors }),
+        state: ctx.state,
+      });
+      expect(query.rows).toEqual([
+        { tmin: 'DOUBLE', tmax: 'DOUBLE', lo: min, hi: max, studyDbId: max === null ? '0' : '1' },
+      ]);
+    });
+
     it('retrieves study IDs, multiple seasons and per-site statistics through DuckDB', async () => {
       const ids = Array.from({ length: 11 }, (_, i) => String(i + 10));
       const base = {
@@ -583,8 +649,10 @@ describe('brapi_germplasm_performance observation pull', () => {
         n: '2',
         numericCount: '2',
         median: '6',
-        min: '0',
-        max: '12',
+        min: 0,
+        max: 12,
+        minText: null,
+        maxText: null,
         seasons: '["Fall","Spring"]',
       });
       expect(Number(rows[0]?.sd)).toBeCloseTo(8.485);
@@ -592,10 +660,43 @@ describe('brapi_germplasm_performance observation pull', () => {
       expect(await query(`${sql} LIMIT 1 OFFSET 11`)).toEqual([]);
       expect(
         await query(
-          `SELECT mean, min, numericCount, observationVariableName FROM ${table} WHERE observationVariableDbId='color' LIMIT 1`,
+          `SELECT mean, min, minText, maxText, numericCount, observationVariableName FROM ${table} WHERE observationVariableDbId='color' LIMIT 1`,
         ),
-      ).toEqual([{ mean: null, min: 'red', numericCount: '0', observationVariableName: null }]);
+      ).toEqual([
+        {
+          mean: null,
+          min: null,
+          minText: 'red',
+          maxText: 'red',
+          numericCount: '0',
+          observationVariableName: null,
+        },
+      ]);
     });
+  });
+
+  it('reports partial coverage and counts repeated IDs only once', async () => {
+    const ctx = await connect(fetcher);
+    mockPagedServer(
+      fetcher,
+      ['a', 'b', 'b', 'c'].map((observationDbId, i) => ({
+        observationDbId,
+        germplasmDbId: '38884',
+        observationVariableDbId: 'v',
+        studyDbId: 's',
+        value: String(i),
+      })),
+    );
+    const result = await brapiGermplasmPerformance.handler(
+      brapiGermplasmPerformance.input.parse({
+        germplasmDbId: '38884',
+        studyDbIds: ['s'],
+      }),
+      ctx,
+    );
+    expect(result.perVariable).toMatchObject([{ n: 3, mean: 4 / 3 }]);
+    expect(result.dataframe?.truncated).toBe(true);
+    expect(firstText(brapiGermplasmPerformance.format?.(result))).toContain('repeated observation');
   });
 
   it('retains raw study membership without materializing all-blank measurements', async () => {

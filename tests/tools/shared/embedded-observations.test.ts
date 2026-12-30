@@ -243,6 +243,21 @@ it('reports an empty first page with a positive total as partial, and authoritat
   expect(empty.truncation).toBeUndefined();
 });
 
+it('keeps unidentified replicates and distinct studies during a scoped walk', async () => {
+  const result = await scan(
+    () =>
+      unitPage(0, 1, [
+        observation('id'),
+        observation('id'),
+        observation(' '),
+        observation(' '),
+        { ...observation('id'), studyDbId: 's2' },
+      ]),
+    { perStudyLimit: 5 },
+  ).run();
+  expect(result.rawRows.map((row) => row.studyDbId)).toEqual(['s1', 's1', 's1', 's2']);
+});
+
 it('caps matching observations inside a unit, rather than raw units or unmatched children', async () => {
   const { run } = scan(
     () =>

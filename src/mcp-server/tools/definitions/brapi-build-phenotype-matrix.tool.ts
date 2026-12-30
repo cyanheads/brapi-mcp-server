@@ -35,17 +35,20 @@ import {
   LoadLimitInput,
   MAX_SPILLOVER_ROWS,
   NonBlankString,
+  noteOnce,
   renderAdvisoryTrailer,
   renderDataframeHandle,
   requireRegisteredConnection,
   stagedDataframeNotice,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
+import { mean, median } from '../shared/observation-statistics.js';
 import {
   describeError,
   describeTruncation,
   type NormObs,
   ObservationCoverageSchema,
+  observationFiltersToVerify,
   pullObservationsForStudies,
   type RawObservationRow,
   renderObservationCoverage,
@@ -211,7 +214,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_build_phenotype_matrix.',
       retryable: false,
@@ -272,7 +275,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
       .enum(['mean', 'median', 'first', 'all'])
       .default('mean')
       .describe(
-        'Wide mean and median use numeric measurements. First keeps the first nonblank value. All produces long rows, including blanks, even for shape wide.',
+        'Wide mean and median use finite numeric measurements. First keeps the first nonblank value. All produces long rows, including blanks, even for shape wide.',
       ),
     loadLimit: LoadLimitInput.describe(
       `Cap on matching observations collected per study. Defaults to ${MAX_SPILLOVER_ROWS.toLocaleString('en-US')}. A study that stops at it is reported as truncated.`,
@@ -359,7 +362,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     const truncatedStudies: string[] = [];
     const rawRows: RawObservationRow[] = [];
     for (const outcome of outcomes) {
-      warnings.push(...outcome.warnings);
+      for (const warning of outcome.warnings) noteOnce(warnings, warning);
       if (outcome.error !== undefined) {
         failed.push(outcome);
         warnings.push(
@@ -382,12 +385,11 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     }
     if (failed.length === outcomes.length) throw everyStudyFailed(failed);
 
-    // A server can ignore an extraFilters key and answer unfiltered: check the
-    // keys against the rows the matrix is built from, as brapi_find_observations does.
+    // Local lists already checked nested seasons and inherited unit fields during collection.
     checkFilterMatchRates(
       warnings,
       rawRows.length,
-      buildExtraFilterChecks(input.extraFilters, rawRows, warnings),
+      buildExtraFilterChecks(observationFiltersToVerify(input), rawRows, warnings),
     );
 
     if (filteredObs.length === 0) {
@@ -484,7 +486,7 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
     // Only materialize when there are actual rows — DuckDB rejects an empty
     // schema (no columns), and an empty dataframe handle is misleading.
     if (matrixRows.length > 0) {
-      const dataframe = await bridge.registerDataframe(ctx, {
+      result.dataframe = await bridge.registerDataframe(ctx, {
         source: 'build_phenotype_matrix',
         baseUrl: connection.baseUrl,
         query: {
@@ -493,16 +495,12 @@ export const brapiBuildPhenotypeMatrix = tool('brapi_build_phenotype_matrix', {
           germplasm: input.germplasm,
           shape: input.shape,
           aggregate: input.aggregate,
+          extraFilters: input.extraFilters,
+          partial: result.coverage.partial,
         },
         rows: matrixRows,
+        truncated: result.coverage.partial,
       });
-      result.dataframe = {
-        tableName: dataframe.tableName,
-        rowCount: dataframe.rowCount,
-        columns: dataframe.columns,
-        createdAt: dataframe.createdAt,
-        expiresAt: dataframe.expiresAt,
-      };
     }
 
     // One notice: the truncation guidance (when a scan stopped early), then the
@@ -752,7 +750,7 @@ function aggregateValues(
   }
 
   // numeric aggregation
-  const nums = values.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+  const nums = values.map(Number).filter(Number.isFinite);
   if (nums.length === 0) {
     if (!nonNumericWarned.has(varId)) {
       nonNumericWarned.add(varId);
@@ -763,16 +761,6 @@ function aggregateValues(
     return [null, 0];
   }
 
-  if (aggregate === 'mean') {
-    return [nums.reduce((a, b) => a + b, 0) / nums.length, nums.length];
-  }
-
-  // median (nums is non-empty here — guarded above)
-  const sorted = [...nums].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  const hi = sorted[mid];
-  if (hi === undefined) return [null, 0];
-  if (sorted.length % 2 !== 0) return [hi, nums.length];
-  const lo = sorted[mid - 1];
-  return [lo === undefined ? hi : (lo + hi) / 2, nums.length];
+  const value = aggregate === 'mean' ? mean(nums) : median(nums.sort((a, b) => a - b));
+  return [value, nums.length];
 }

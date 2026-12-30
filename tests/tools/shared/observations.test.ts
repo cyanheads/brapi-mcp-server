@@ -308,6 +308,81 @@ describe('pullStudyObservations', () => {
   });
 
   describe('/observations page walk', () => {
+    it('does not mistake a projected season label for an ID', async () => {
+      upstream((url) =>
+        pageOf(url, [
+          { ...row(1), season: { seasonName: 'Wet', year: 2020 } },
+          { ...row(2), season: { seasonDbId: 44 } },
+          { ...row(3), season: { seasonDbId: 42 } },
+        ]),
+      );
+      const args = studyArgs({ input: { extraFilters: { seasonDbId: ['42', '43'] } } });
+      const result = await pullStudyObservations(args);
+      expect(result?.observations.map((r) => r.value)).toEqual(['1', '3']);
+      expect(args.warnings.join()).toContain('Could not verify');
+    });
+
+    it('keeps an upstream list on a dialect with array GET support', async () => {
+      const requests = upstream((url) => pageOf(url, [row(1)]));
+      await pullStudyObservations(
+        studyArgs({
+          dialect: {
+            id: 'arrays',
+            adaptGetFilters: (_, filters) => ({ filters, warnings: [], dropped: [] }),
+          },
+          input: { variables: ['v1', 'v2'], extraFilters: { seasonDbIds: ['2022', '2023'] } },
+        }),
+      );
+      expect(requests[0]?.searchParams.getAll('seasonDbIds')).toEqual(['2022', '2023']);
+      expect(requests[0]?.searchParams.getAll('observationVariableDbIds')).toEqual(['v1', 'v2']);
+    });
+
+    it('keeps named subsets authoritative over both ID spellings', async () => {
+      const requests = upstream((url) => pageOf(url, [row(1), row(2), row(3)]));
+      const args = studyArgs({
+        input: {
+          germplasm: ['g1', 'g3'],
+          variables: ['v1', 'v2'],
+          extraFilters: { germplasmDbId: 'g2', observationVariableDbIds: ['v3', 'v4'] },
+        },
+      });
+      const result = await pullStudyObservations(args);
+      expect(result?.observations.map((r) => r.value)).toEqual(['1', '3']);
+      expect(requests[0]?.searchParams.has('germplasmDbId')).toBe(false);
+      expect(args.warnings.join()).toContain('germplasmDbId');
+    });
+
+    it.each([2, 3])('retains later matches past overlap with page size %i', async (pageSize) => {
+      const rows = [1, 2, 2, 3, 4, 5].map((i) => row(i));
+      upstream((url) => pageOf(url, rows));
+      const args = studyArgs({ config: { pageSize }, loadLimit: 5 });
+      const result = await pullStudyObservations(args);
+      expect(result?.rawRows.map((r) => r.observationDbId)).toEqual(['o1', 'o2', 'o3', 'o4', 'o5']);
+      expect(result?.observations.map((r) => r.value)).toEqual(['1', '2', '3', '4', '5']);
+      expect(result?.truncation).toMatchObject({
+        scanned: 6,
+        totalCount: 6,
+        reason: expect.stringContaining('repeated observation'),
+      });
+    });
+
+    it('processes a different page that starts with the same observation', async () => {
+      upstream((url) => pageOf(url, [row(1), row(2), row(1), row(3)]));
+      const result = await pullStudyObservations(studyArgs({ config: { pageSize: 2 } }));
+      expect(result?.observations.map((r) => r.value)).toEqual(['1', '2', '3']);
+      expect(result?.truncation?.scanned).toBe(4);
+    });
+
+    it('keeps equal measurements with distinct IDs or without usable IDs', async () => {
+      const rows = ['a', 'b', undefined, undefined, ' ', ' '].map((observationDbId) => ({
+        ...row(1),
+        observationDbId,
+      }));
+      upstream((url) => pageOf(url, rows));
+      const result = await pullStudyObservations(studyArgs());
+      expect(result?.observations).toHaveLength(6);
+      expect(result?.truncation).toBeUndefined();
+    });
     it('keeps multiple requested variables and germplasm on a scalar GET route', async () => {
       const requests = upstream((u) =>
         pageOf(
@@ -596,6 +671,38 @@ describe('pullStudyObservations', () => {
   });
 
   describe('fallback chain and failure contract', () => {
+    it.each(['embedded', 'germplasm'])(
+      'checks lists before identity on %s fallback',
+      async (mode) => {
+        const rows = [
+          { ...row(1), seasonDbId: '2021' },
+          { ...row(1), seasonDbId: '2022', value: '20' },
+          { ...row(1), seasonDbId: '2022', value: '99' },
+          { ...row(2, 'g1'), season: { seasonDbId: '2023' } },
+        ];
+        upstream((url) => {
+          if (url.pathname.endsWith('/observationunits')) {
+            return pageOf(url, [
+              {
+                observationUnitDbId: 'u',
+                studyDbId: 's1',
+                germplasmDbId: 'g1',
+                observations: mode === 'embedded' ? rows : [],
+              },
+            ]);
+          }
+          return url.searchParams.has('studyDbId') ? emptyPage() : pageOf(url, rows);
+        });
+        const result = await pullStudyObservations(
+          studyArgs({
+            input: { extraFilters: { seasonDbIds: ['2022', '2023'] } },
+          }),
+        );
+        expect(result?.observations.map((o) => o.value)).toEqual(['20', '2']);
+        expect(result?.rawRows.map((o) => o.value)).toEqual(['20', '2']);
+      },
+    );
+
     it.each([
       ['embedded', 1],
       ['embedded', 2],
