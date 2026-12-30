@@ -106,16 +106,16 @@ export async function settleObservationWrites(
 
   const postAnswer = created.status === 'fulfilled' ? created.value : undefined;
   const putAnswer = updated.status === 'fulfilled' ? updated.value : undefined;
-  const posted = echoedRows(postAnswer?.result);
-  const put2xx = echoedRows(putAnswer?.result);
+  const createdRows = echoedRows(postAnswer?.result);
+  const updatedRows = echoedRows(putAnswer?.result);
   return {
-    posted,
-    updated: put2xx.filter(
+    posted: createdRows.rows,
+    updated: updatedRows.rows.filter(
       (row): row is EchoedRow & { observationDbId: string } => row.observationDbId !== undefined,
     ),
     succeeded: [
-      ...(post && postAnswer ? [success('POST', postAnswer, post.rows, posted.length, login)] : []),
-      ...(put && putAnswer ? [success('PUT', putAnswer, put.rows, put2xx.length, login)] : []),
+      ...(post && postAnswer ? [success('POST', postAnswer, post.rows, createdRows, login)] : []),
+      ...(put && putAnswer ? [success('PUT', putAnswer, put.rows, updatedRows, login)] : []),
     ],
     failure:
       created.status === 'rejected'
@@ -143,37 +143,48 @@ function success(
   method: Method,
   envelope: BrapiEnvelope<unknown>,
   sent: number,
-  returned: number,
+  { rows, missingIds }: ReturnType<typeof echoedRows>,
   login: ResolvedAuth | undefined,
 ) {
   const reported = reportedErrors(envelope.metadata, login);
-  const fewer = returned < sent;
-  const note = fewer
-    ? `The server answered with success but returned ${returned} of the ${sent} sent ${sent === 1 ? 'row' : 'rows'}${reported ? ' and reported an error' : ''}. Rows that did not come back may still be stored. Check the study before resubmitting them.`
-    : reported
-      ? 'The server answered with success but also reported an error. Check the study before resubmitting any rows.'
-      : undefined;
+  const returned = rows.length;
+  const notes: string[] = [];
+  if (returned < sent) {
+    notes.push(
+      `The server answered with success but returned ${returned} of the ${sent} sent ${sent === 1 ? 'row' : 'rows'}${reported ? ' and reported an error' : ''}. Rows that did not come back may still be stored.`,
+    );
+  } else if (reported) {
+    notes.push('The server answered with success but also reported an error.');
+  }
+  if (missingIds) {
+    notes.push(
+      `${missingIds} returned ${missingIds === 1 ? 'row lacks' : 'rows lack'} an observationDbId. Storage of those rows is unconfirmed.`,
+    );
+  }
+  if (notes.length) notes.push('Check the study before resubmitting any rows.');
   return {
     method,
     sent,
     returned,
-    ...(note && { note }),
+    ...(notes.length > 0 && { note: notes.join(' ') }),
     ...(reported?.message && { upstreamMessage: reported.message }),
   };
 }
 
 /** Records in a write's answer: a list, a `data` list, or one bare observation. */
-function echoedRows(result: unknown): EchoedRow[] {
-  if (typeof result !== 'object' || result === null) return [];
-  const rows: unknown[] = Array.isArray(result)
+function echoedRows(result: unknown) {
+  const rows: EchoedRow[] = [];
+  let missingIds = 0;
+  if (typeof result !== 'object' || result === null) return { rows, missingIds };
+  const records: unknown[] = Array.isArray(result)
     ? result
     : 'data' in result && Array.isArray(result.data)
       ? result.data
       : 'observationDbId' in result
         ? [result]
         : [];
-  return rows.flatMap((row) => {
-    if (typeof row !== 'object' || row === null) return [];
+  for (const row of records) {
+    if (typeof row !== 'object' || row === null) continue;
     const echoed: EchoedRow = {};
     for (const key of [
       'observationDbId',
@@ -184,6 +195,11 @@ function echoedRows(result: unknown): EchoedRow[] {
       const value = (row as Record<string, unknown>)[key];
       if (typeof value === 'string' || typeof value === 'number') echoed[key] = String(value);
     }
-    return [echoed];
-  });
+    if (!echoed.observationDbId?.trim()) {
+      delete echoed.observationDbId;
+      missingIds++;
+    }
+    rows.push(echoed);
+  }
+  return { rows, missingIds };
 }

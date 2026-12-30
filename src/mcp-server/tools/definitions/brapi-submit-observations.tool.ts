@@ -25,6 +25,7 @@ import {
   CHECK_STUDY_HINT,
   NOT_SENT_HINT,
   RESEND_UPDATES_HINT,
+  TOO_EARLY_HINT,
 } from '@/services/brapi-client/brapi-client.js';
 import { type BrapiClient, getBrapiClient } from '@/services/brapi-client/index.js';
 import { type BrapiDialect, resolveDialect } from '@/services/brapi-dialect/index.js';
@@ -42,7 +43,11 @@ import {
 import { code, literal, prose } from '../shared/markdown-literals.js';
 import { reviewStudyRows } from '../shared/observation-review.js';
 import { settleObservationWrites } from '../shared/observation-writes.js';
-import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
+import {
+  lookupRecord,
+  RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
+} from '../shared/record-lookup.js';
 
 const ObservationRowSchema = z
   .object({
@@ -233,7 +238,9 @@ const ApplyBranchSchema = z
             note: z
               .string()
               .optional()
-              .describe('What to check first when rows are missing or an error was reported.'),
+              .describe(
+                'What to check when rows or observation IDs are missing or an error was reported.',
+              ),
             upstreamMessage: z
               .string()
               .optional()
@@ -257,10 +264,10 @@ const ApplyBranchSchema = z
             observationVariableDbId: z.string().optional().describe('FK echoed from the server.'),
             value: z.string().optional().describe('Value echoed from the server.'),
           })
-          .describe('One created observation as echoed by the server.'),
+          .describe('One create response row. Without an observationDbId, storage is unconfirmed.'),
       )
       .describe(
-        'Created rows the server returned. It can store rows it does not return, see `succeeded`.',
+        'Rows returned by POST. Check `succeeded` for missing rows or IDs before resubmitting.',
       ),
     updated: z
       .array(
@@ -310,6 +317,14 @@ const OutputSchema = z.object({
 type Output = z.infer<typeof OutputSchema>;
 
 const SUBMIT_ERRORS = [
+  UPSTREAM_ERROR_STATUS,
+  {
+    reason: 'upstream_too_early',
+    code: JsonRpcErrorCode.Timeout,
+    when: 'The BrAPI server refused the write with HTTP 425',
+    recovery: TOO_EARLY_HINT,
+    thrownBy: 'service',
+  },
   {
     reason: 'create_outcome_unknown',
     code: JsonRpcErrorCode.ServiceUnavailable,
@@ -433,7 +448,7 @@ const SUBMIT_ERRORS = [
   {
     reason: 'alias_login_invalid',
     code: JsonRpcErrorCode.ConfigurationError,
-    when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+    when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
     recovery:
       'Ask the operator to keep one valid login for this alias, then retry brapi_submit_observations.',
     retryable: false,
@@ -500,7 +515,7 @@ const ConsentRecordSchema = z.object({
   operation: z.string().describe('Tool the record was minted for.'),
   clientId: z.string().describe('Authenticated client that was asked; empty without auth.'),
   subject: z.string().describe('Authenticated subject that was asked; empty without auth.'),
-  target: z.string().describe('Alias, BrAPI base URL and studyDbId the write targets.'),
+  target: z.string().describe('Alias, BrAPI base URL and requested and resolved study IDs.'),
   contentHash: z.string().describe('SHA-256 of the observation rows the user confirmed.'),
 });
 
@@ -583,8 +598,16 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
         { studyDbId: input.studyDbId, baseUrl: connection.baseUrl },
       );
     }
-    const studyName = studyLookup.studyName;
-    const review = await reviewStudyRows(input, connection, profile, dialect, config, client, ctx);
+    const { studyName, studyDbId } = studyLookup;
+    const review = await reviewStudyRows(
+      { ...input, studyDbId },
+      connection,
+      profile,
+      dialect,
+      config,
+      client,
+      ctx,
+    );
     companionWarnings.push(...review.notes);
     const { flagged, perRowWarnings } = review;
     const valid = input.observations.length;
@@ -596,7 +619,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
     if (input.mode === 'preview') {
       const branch: z.infer<typeof PreviewBranchSchema> = {
         mode: 'preview',
-        studyDbId: input.studyDbId,
+        studyDbId,
         valid,
         invalid: 0,
         flagged,
@@ -630,7 +653,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
         clientId: ctx.auth?.clientId ?? '',
         subject: ctx.auth?.sub ?? '',
         // Two aliases can hold different logins on one URL.
-        target: `${connection.alias} ${connection.baseUrl}#${input.studyDbId}`,
+        target: JSON.stringify([connection.alias, connection.baseUrl, input.studyDbId, studyDbId]),
         contentHash: hashRows(input.observations),
       };
       const answered = ctx.inputs.view('confirm');
@@ -643,7 +666,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
           inputRequests: {
             confirm: inputRequired.elicit({
               message: [
-                `Apply ${valid} observation row(s) to study \`${input.studyDbId}\`${studyName ? ` (${studyName})` : ''}?`,
+                `Apply ${valid} observation row(s) to study \`${studyDbId}\`${studyName ? ` (${studyName})` : ''}?`,
                 `POST ${postCount} new · PUT ${putCount} update · ${flagged} flagged for review.`,
                 ...(review.replaced.size > 0
                   ? [
@@ -663,7 +686,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       const answer = ctx.inputs.accepted('confirm', ConfirmSchema);
       if (!answer?.confirm) {
         throw ctx.fail('user_declined', 'User declined to apply observation writes.', {
-          studyDbId: input.studyDbId,
+          studyDbId,
           action: answered.kind === 'elicit' ? answered.action : answered.kind,
         });
       }
@@ -676,7 +699,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
             answer: client.post<unknown>(
               connection.baseUrl,
               '/observations',
-              postRows.map((row) => ({ ...row, studyDbId: input.studyDbId })),
+              postRows.map((row) => ({ ...row, studyDbId })),
               ctx,
               buildRequestOptions(connection),
             ),
@@ -688,7 +711,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
             answer: client.put<unknown>(
               connection.baseUrl,
               '/observations',
-              buildPutBody(putRows, input.studyDbId),
+              buildPutBody(putRows, studyDbId),
               ctx,
               buildRequestOptions(connection),
             ),
@@ -700,7 +723,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
     );
 
     const studyObservationCount = await fetchStudyObservationCount(
-      input.studyDbId,
+      studyDbId,
       connection,
       dialect,
       companionWarnings,
@@ -712,7 +735,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
 
     const branch: z.infer<typeof ApplyBranchSchema> = {
       mode: 'apply',
-      studyDbId: input.studyDbId,
+      studyDbId,
       posted,
       updated,
       succeeded,
@@ -792,7 +815,7 @@ export const brapiSubmitObservations = tool('brapi_submit_observations', {
       lines.push('- mode: apply');
       if (r.posted.length > 0) {
         lines.push('');
-        lines.push('## Posted (new observations)');
+        lines.push('## Rows returned by POST');
         for (const p of r.posted) {
           const parts: string[] = [];
           if (p.observationDbId) parts.push(literal`id=\`${p.observationDbId}\``);
@@ -861,7 +884,11 @@ async function fetchStudyExistence(
   client: BrapiClient,
   ctx: Context,
   profile: CapabilityProfile,
-): Promise<{ exists: true; studyName?: string } | { exists: false } | { exists: 'unknown' }> {
+): Promise<
+  | { exists: true; studyDbId: string; studyName?: string }
+  | { exists: false }
+  | { exists: 'unknown' }
+> {
   try {
     const study = await lookupRecord({
       client,
@@ -874,9 +901,11 @@ async function fetchStudyExistence(
     });
     if (!study) return { exists: false };
     const name = study.studyName;
-    return typeof name === 'string' && name.length > 0
-      ? { exists: true, studyName: name }
-      : { exists: true };
+    return {
+      exists: true,
+      studyDbId: String(study.studyDbId),
+      ...(typeof name === 'string' && name.length > 0 && { studyName: name }),
+    };
   } catch (err) {
     if (err instanceof McpError && err.data?.reason === RECORD_LOOKUP_INCONCLUSIVE.reason)
       return { exists: 'unknown' };

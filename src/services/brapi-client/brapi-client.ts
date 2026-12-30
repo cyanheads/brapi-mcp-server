@@ -72,7 +72,7 @@ const defaultFetcher: Fetcher = (url, timeoutMs, context, options) => {
 /**
  * What is known about the rows of a write that failed, as `data.outcome` on the
  * error: `not_sent` stored nothing, `unconfirmed` may have stored them. A write
- * the server refused (4xx) carries none.
+ * the server definitively refused carries none.
  */
 export type WriteOutcome = 'not_sent' | 'unconfirmed';
 
@@ -86,6 +86,10 @@ export const RESEND_UPDATES_HINT =
 
 export const NOT_SENT_HINT =
   'Nothing was stored. Submit these rows again once the server can be reached, or ask the operator to check the base URL configured for this alias.';
+
+/** HTTP 425 refuses the request before processing it. */
+export const TOO_EARLY_HINT =
+  'The server refused early data. Retry only the refused rows after the connection is established.';
 
 export class BrapiClient {
   constructor(
@@ -235,7 +239,8 @@ export class BrapiClient {
   /**
    * A create is sent once and an update may be retried. A 2xx envelope is
    * success for an update whatever it holds, while a create has to return rows.
-   * Any other end but a refusal (4xx) or a cancellation rejects with
+   * Except for cancellation or a definitive refusal (4xx other than 408,
+   * with no earlier ambiguous attempt), failures carry
    * `data.outcome` ({@link WriteOutcome}), since the caller has to know whether
    * the rows can have been stored.
    */
@@ -255,8 +260,9 @@ export class BrapiClient {
       body: JSON.stringify(body),
       redirect: 'manual' as const,
     };
-    /** Whether any attempt may have reached the server, not just the last one. */
-    let sent = false;
+    // A later refusal cannot rule out a commit on an earlier attempt.
+    let unconfirmed = false;
+    let refusal: McpError | undefined;
     try {
       return await this.withBudget(
         operation,
@@ -267,10 +273,12 @@ export class BrapiClient {
           try {
             response = await this.doFetch(url, ctx, { ...init, signal }, options.timeoutMs);
           } catch (error) {
-            sent ||= !(error instanceof McpError && error.data?.sent === false);
+            if (error instanceof McpError && writeRefused(error)) refusal = error;
+            else if (!(error instanceof McpError && error.data?.sent === false)) unconfirmed = true;
             throw error;
           }
-          sent = true;
+          // A failure while reading the response leaves the write uncertain too.
+          unconfirmed = true;
           if (response.redirected) {
             // Read by a later GET, which only a 303 leads to. It says nothing about the rows.
             await response.body?.cancel();
@@ -291,9 +299,25 @@ export class BrapiClient {
         (error instanceof Error && error.name === 'AbortError') ||
         (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled);
       if (cancelled) throw error;
-      throw sent
-        ? sentWriteFailure(method, error)
-        : unsentWriteFailure(operation, error, this.serverConfig.callDeadlineMs);
+      if (unconfirmed) throw sentWriteFailure(method, error);
+      // A retry that never connected cannot erase an earlier refusal.
+      if (refusal) {
+        const rejected = error instanceof McpError && writeRefused(error) ? error : refusal;
+        if (rejected.data?.status === 425) {
+          throw new McpError(
+            rejected.code,
+            rejected.message,
+            {
+              ...rejected.data,
+              reason: 'upstream_too_early',
+              recovery: { hint: TOO_EARLY_HINT },
+            },
+            { cause: rejected },
+          );
+        }
+        throw rejected;
+      }
+      throw unsentWriteFailure(operation, error, this.serverConfig.callDeadlineMs);
     }
   }
 
@@ -604,18 +628,19 @@ function unsentWriteFailure(operation: string, error: unknown, callDeadlineMs: n
   );
 }
 
-/** A refusal passes through. Anything else leaves open whether the rows were stored. */
-function sentWriteFailure(method: 'POST' | 'PUT', error: unknown): unknown {
+/** A 408 leaves the outcome open. A 425 explicitly refuses early data. */
+function writeRefused(error: McpError): boolean {
+  if (error.data?.sent === false) return false;
+  const status = extractHttpStatus(error);
+  if (status !== undefined) return status >= 400 && status < 500 && status !== 408;
+  return error.code === JsonRpcErrorCode.Forbidden || error.code === JsonRpcErrorCode.Unauthorized;
+}
+
+/** At least one attempt may have stored the rows. */
+function sentWriteFailure(method: 'POST' | 'PUT', error: unknown): McpError {
   const known = error instanceof McpError ? error : undefined;
   const data = known?.data ?? {};
   const status = typeof data.status === 'number' ? data.status : undefined;
-  if (
-    (status !== undefined && status >= 400 && status < 500) ||
-    known?.code === JsonRpcErrorCode.Forbidden ||
-    known?.code === JsonRpcErrorCode.Unauthorized
-  )
-    return error;
-
   const create = method === 'POST';
   const deadline = data.reason === CALL_DEADLINE_REASON;
   const upstreamMessage =

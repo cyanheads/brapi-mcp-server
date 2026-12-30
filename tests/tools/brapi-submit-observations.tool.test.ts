@@ -70,7 +70,12 @@ async function connect(fetcher: MockFetcher, options: ConnectOptions = {}) {
 
 function setupReadCalls(
   fetcher: MockFetcher,
-  options: { variables?: string[]; studyName?: string; studyObservationCount?: number } = {},
+  options: {
+    variables?: string[];
+    studyDbId?: string;
+    studyName?: string;
+    studyObservationCount?: number;
+  } = {},
 ) {
   fetcher.mockImplementation(async (url: string, _t, _c, init: RequestInit) => {
     const path = pathnameOf(url);
@@ -82,7 +87,12 @@ function setupReadCalls(
       return jsonResponse(envelope({ data }, { totalCount: data.length }));
     }
     if (path.endsWith('/studies/study-1') && (init?.method ?? 'GET') === 'GET') {
-      return jsonResponse(envelope({ studyDbId: 'study-1', studyName: options.studyName ?? 'S' }));
+      return jsonResponse(
+        envelope({
+          studyDbId: options.studyDbId ?? 'study-1',
+          studyName: options.studyName ?? 'S',
+        }),
+      );
     }
     if (
       path.endsWith('/observations') &&
@@ -197,6 +207,25 @@ describe('brapi_submit_observations tool', () => {
     expect(bodies).toEqual([
       [{ ...before[0], studyDbId: 'study-1' }],
       { 'obs-existing': { ...before[1], studyDbId: 'study-1' } },
+    ]);
+  });
+
+  it('uses the resolved spelling in review, both writes, count and output', async () => {
+    const ctx = await connect(fetcher);
+    setupReadCalls(fetcher, { studyDbId: 'STUDY-1' });
+    const result = await brapiSubmitObservations.handler({ ...applyInput(), force: true }, ctx);
+    expect(result.result.studyDbId).toBe('STUDY-1');
+    expect(renderText(result)).toContain('study `STUDY-1`');
+    const scopes = fetcher.mock.calls.flatMap(([url]) =>
+      new URL(url).searchParams.getAll('studyDbId'),
+    );
+    expect(scopes).toEqual(['STUDY-1', 'STUDY-1', 'STUDY-1']);
+    const bodies = fetcher.mock.calls
+      .filter(([, , , init]) => init.method !== 'GET')
+      .map(([, , , init]) => JSON.parse(String(init.body)));
+    expect(bodies).toMatchObject([
+      [{ studyDbId: 'STUDY-1' }],
+      { 'obs-existing': { studyDbId: 'STUDY-1' } },
     ]);
   });
 
@@ -609,6 +638,16 @@ describe('brapi_submit_observations tool', () => {
   });
 
   describe('consent gate', () => {
+    it('asks again if the resolved study changes between rounds', async () => {
+      const { requestState, record } = await askForConsent(applyInput());
+      const ctx = await answeringContext(requestState, record, ACCEPT, { studyDbId: 'STUDY-1' });
+      const asked = await expectInputRequired(() =>
+        brapiSubmitObservations.handler(applyInput(), ctx),
+      );
+      expect(JSON.stringify(asked.inputRequests)).toContain('STUDY-1');
+      expect(writeMethods(fetcher)).toEqual([]);
+    });
+
     it('re-asks when a pre-answered confirm has no redeemable record', async () => {
       const ctx = await answeringContext(undefined, undefined);
 
@@ -1094,6 +1133,50 @@ describe('what brapi_submit_observations reports about each row', () => {
 
   describe('when a success answer reports an error', () => {
     const rejected = { message: 'Row 0 *rejected*: unit locked', messageType: 'ERROR' };
+    it('counts returned rows without usable IDs separately for each method', async () => {
+      const { result, text } = await submit([...NEW, UPDATE], {
+        POST: () => answer([{ observationDbId: 0 }, { value: '2' }]),
+        PUT: () => answer({ data: [{ observationDbId: ' ' }] }, [rejected]),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          posted: [{ observationDbId: '0' }, { value: '2' }],
+          updated: [],
+          succeeded: [
+            { method: 'POST', returned: 2, note: expect.stringContaining('1 returned row lacks') },
+            {
+              method: 'PUT',
+              returned: 1,
+              note: expect.stringContaining('1 returned row lacks'),
+              upstreamMessage: 'Row 0 *rejected*: unit locked',
+            },
+          ],
+        },
+      });
+      expect(text.match(/1 returned row lacks/g)).toHaveLength(2);
+      expect(text).toContain('Check the study before resubmitting');
+      expect(text).toContain('value=2');
+    });
+
+    it('combines missing echoes, absent IDs and safe errors on partial success', async () => {
+      const { result, text } = await submit([...NEW, row(), UPDATE], {
+        POST: () => answer({ data: [{ error: 'skipped' }, { observationDbId: null }] }, [rejected]),
+        PUT: failWith(400, 'Refused'),
+      });
+      expect(result.structuredContent).toMatchObject({
+        result: {
+          failure: { method: 'PUT', outcome: 'rejected' },
+          succeeded: [
+            { sent: 3, returned: 2, note: expect.stringContaining('2 returned rows lack') },
+          ],
+        },
+      });
+      expect(text).toContain('2 returned rows lack');
+      expect(text).toContain('returned 2 of the 3 sent rows');
+      expect(text).toContain('reported an error');
+      expect(text).not.toContain('skipped');
+    });
+
     it('shows the message beside the counts', async () => {
       const { result, text } = await submit(NEW, {
         POST: () => answer({ data: [] }, [{ message: 'Read ok', messageType: 'INFO' }, rejected]),
@@ -1138,6 +1221,20 @@ describe('what brapi_submit_observations reports about each row', () => {
   });
 
   describe('when a method fails', () => {
+    it.each([false, true])('keeps HTTP 408 uncertain with failed PUT = %s', async (both) => {
+      const { result, text } = await submit([...NEW, UPDATE], {
+        POST: failWith(408, 'Timeout'),
+        ...(both && { PUT: failWith(408, 'Timeout') }),
+      });
+      const post = { reason: 'create_outcome_unknown', outcome: 'unconfirmed', rowIndexes: [0, 1] };
+      const put = { reason: 'update_outcome_unknown', outcome: 'unconfirmed', rowIndexes: [2] };
+      expect(result.structuredContent).toMatchObject(
+        both ? { error: { data: { failures: [post, put] } } } : { result: { failure: post } },
+      );
+      expect(text).toContain('Check the study');
+      expect(text).toContain('[0, 1]');
+    });
+
     it('joins both refusals as full sentences', async () => {
       const { text } = await submit([...NEW, UPDATE], {
         POST: failWith(400, 'Unit u1 does not exist'),

@@ -215,7 +215,7 @@ describe('BrapiClient', () => {
       expect(hits).toHaveLength(2);
     });
 
-    it.each([503, 504, 303, 'disconnect', 'empty', 'html', 'invalid', 'wrong shape'])(
+    it.each([408, 503, 504, 303, 'disconnect', 'empty', 'html', 'invalid', 'wrong shape'])(
       'does not replay a create after %s',
       async (outcome) => {
         respond = (_req, res) => {
@@ -351,6 +351,62 @@ describe('BrapiClient', () => {
           expect(hits).toHaveLength(1);
         },
       );
+
+      it.each([
+        [503, 429, 400],
+        [408, 503, 403],
+        [429, 408, 401],
+        [503, 425, 425],
+        [503, 429, 429],
+        [408, 408, 408],
+      ])('keeps PUT uncertainty across %i, %i and %i', async (first, second, last) => {
+        respond = (_req, res) => {
+          res
+            .writeHead(hits.length === 1 ? first : hits.length === 2 ? second : last)
+            .end(status(`Response ${hits.length}`));
+        };
+        expect(await write('put')).toMatchObject({
+          data: {
+            reason: 'update_outcome_unknown',
+            outcome: 'unconfirmed',
+            status: last,
+            upstreamMessage: 'Response 3',
+          },
+          message: expect.stringContaining('Response 3'),
+        });
+        expect(hits).toHaveLength(3);
+      });
+
+      it('reports a refused create on HTTP 425 without replaying it', async () => {
+        respond = (_req, res) => {
+          res.writeHead(425).end(status('Too early'));
+        };
+        expect(await write('post')).toMatchObject({
+          data: { reason: 'upstream_too_early', status: 425, upstreamMessage: 'Too early' },
+        });
+        expect(hits).toHaveLength(1);
+      });
+
+      it('retains a prior refusal when the retry never left', async () => {
+        fetcher
+          .mockRejectedValueOnce(httpError(429, status('Wait')))
+          .mockRejectedValueOnce(timeout('Not connected', { sent: false }));
+        const retrying = new BrapiClient({ ...baseConfig, retryMaxAttempts: 1 }, fetcher);
+        expect(await write('put', retrying)).toMatchObject({
+          data: { reason: 'upstream_rate_limited', status: 429, upstreamMessage: 'Wait' },
+        });
+        expect(fetcher).toHaveBeenCalledTimes(2);
+      });
+
+      it.each([425, 429])('treats HTTP %i then 400 as two refusals', async (first) => {
+        respond = (_req, res) => {
+          res.writeHead(hits.length === 1 ? first : 400).end(status('Refused'));
+        };
+        expect(await write('put')).toMatchObject({
+          data: { reason: 'upstream_bad_request', status: 400, upstreamMessage: 'Refused' },
+        });
+        expect(hits).toHaveLength(2);
+      });
 
       it('keeps the retries, message and wait of an update the server kept failing', async () => {
         respond = (_req, res) => {
