@@ -36,6 +36,7 @@ import {
   lookupRecord,
   namesOtherRecord,
   RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
 } from '../shared/record-lookup.js';
 
 const GermplasmSchema = z
@@ -180,6 +181,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     },
     DISCOVERY_NOT_FOUND_ERROR,
     RECORD_LOOKUP_INCONCLUSIVE,
+    UPSTREAM_ERROR_STATUS,
     SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
@@ -227,7 +229,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_get_germplasm.',
       retryable: false,
@@ -282,7 +284,8 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       );
     }
 
-    const id = encodeURIComponent(input.germplasmDbId);
+    const germplasmDbId = String(germplasm.germplasmDbId);
+    const id = encodeURIComponent(germplasmDbId);
     const supportsProgeny = supportsMethod(
       profile.supported['germplasm/{germplasmDbId}/progeny'],
       'GET',
@@ -321,7 +324,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
         );
       }
       const result = env.result;
-      if (namesOtherRecord(result?.germplasmDbId, input.germplasmDbId))
+      if (namesOtherRecord(result?.germplasmDbId, germplasmDbId))
         return incomplete('the response identified a different germplasm');
       const raw: unknown =
         route === 'pedigree' ? result?.parents : Array.isArray(result) ? result : result?.data;
@@ -329,10 +332,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
       for (const row of raw) {
         const parsed = schema.safeParse(row);
         if (!parsed.success || Object.keys(parsed.data).length === 0) continue;
-        if (
-          route === 'attributes' &&
-          namesOtherRecord(parsed.data.germplasmDbId, input.germplasmDbId)
-        )
+        if (route === 'attributes' && namesOtherRecord(parsed.data.germplasmDbId, germplasmDbId))
           continue;
         rows.push(parsed.data);
       }
@@ -371,7 +371,7 @@ export const brapiGetGermplasm = tool('brapi_get_germplasm', {
             label: 'studyCount',
             path: '/studies',
             scopeDescription: 'germplasm filter',
-            scopeFilter: { germplasmDbIds: [input.germplasmDbId] },
+            scopeFilter: { germplasmDbIds: [germplasmDbId] },
             service: 'studies',
             warnings,
           }).catch((err) => recordWarning(warnings, 'study count probe failed', err))

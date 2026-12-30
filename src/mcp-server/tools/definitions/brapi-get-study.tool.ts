@@ -34,7 +34,11 @@ import {
   requireRegisteredConnection,
 } from '../shared/find-helpers.js';
 import { literal } from '../shared/markdown-literals.js';
-import { lookupRecord, RECORD_LOOKUP_INCONCLUSIVE } from '../shared/record-lookup.js';
+import {
+  lookupRecord,
+  RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
+} from '../shared/record-lookup.js';
 
 const StudySchema = z
   .object({
@@ -204,6 +208,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
     },
     DISCOVERY_NOT_FOUND_ERROR,
     RECORD_LOOKUP_INCONCLUSIVE,
+    UPSTREAM_ERROR_STATUS,
     SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
@@ -250,7 +255,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_get_study.',
       retryable: false,
@@ -321,6 +326,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
     const supportsObservationUnits = supportsMethod(profile.supported.observationunits, 'GET');
     const supportsVariables = supportsMethod(profile.supported.variables, 'GET');
 
+    const studyDbId = String(study.studyDbId);
     const programDbId = asString(study.programDbId);
     const trialDbId = asString(study.trialDbId);
     const locationDbId = asString(study.locationDbId);
@@ -351,7 +357,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
               label: 'observationCount',
               path: '/observations',
               scopeDescription: 'study filter',
-              scopeFilter: { studyDbIds: [input.studyDbId] },
+              scopeFilter: { studyDbIds: [studyDbId] },
               service: 'observations',
               warnings,
             }).catch((err) =>
@@ -369,7 +375,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
               '/observationunits',
               ctx,
               companionRequestOptions(connection, dialect, config, warnings, {
-                studyDbIds: [input.studyDbId],
+                studyDbIds: [studyDbId],
                 pageSize: 1,
               }),
             ).catch((err) =>
@@ -390,7 +396,7 @@ export const brapiGetStudy = tool('brapi_get_study', {
               // no `variables.studyDbIds → studyDbId` entry) passes it through
               // rather than dropping it; the baseline cross-check still catches
               // servers (e.g. the BrAPI test server) that accept but ignore it.
-              scopeFilter: { studyDbId: input.studyDbId },
+              scopeFilter: { studyDbId },
               service: 'variables',
               warnings,
             }).catch((err) =>

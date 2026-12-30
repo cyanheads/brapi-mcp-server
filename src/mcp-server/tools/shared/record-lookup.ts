@@ -38,6 +38,15 @@ export const RECORD_LOOKUP_INCONCLUSIVE = {
   thrownBy: 'service',
 } as const;
 
+/** A BrAPI error on a successful HTTP detail response cannot establish identity. */
+export const UPSTREAM_ERROR_STATUS = {
+  reason: 'upstream_error_status',
+  code: JsonRpcErrorCode.ServiceUnavailable,
+  when: 'The server reported an error with the requested record',
+  recovery: 'Check access to the record and verify its ID before retrying.',
+  thrownBy: 'service',
+} as const;
+
 const keys = {
   studies: 'studyDbId',
   germplasm: 'germplasmDbId',
@@ -92,12 +101,23 @@ export async function lookupRecord(input: Lookup): Promise<Record<string, unknow
   const options = buildRequestOptions(connection);
   if (detail || (preflight && !list && !search)) {
     try {
-      const { result } = await client.get<Record<string, unknown>>(
+      const { result, metadata } = await client.get<Record<string, unknown>>(
         connection.baseUrl,
         `/${noun}/${encodeURIComponent(id)}`,
         ctx,
         { ...options, singleton: !preflight && noun !== 'images' },
       );
+      const reported = reportedErrors(metadata, connection.resolvedAuth);
+      if (reported) {
+        const upstreamMessage = reported.message;
+        throw serviceUnavailable(
+          `The server reported an error looking up ${key}${upstreamMessage ? ` — ${upstreamMessage}` : '.'}`,
+          {
+            reason: UPSTREAM_ERROR_STATUS.reason,
+            ...(upstreamMessage && { upstreamMessage }),
+          },
+        );
+      }
       const returned = result?.[key];
       if (returned === undefined || returned === null || returned === '') return;
       if (namesOtherRecord(returned, id))
@@ -151,9 +171,7 @@ export async function lookupRecord(input: Lookup): Promise<Record<string, unknow
       const rows = extractListRows(env.result);
       if (!rows || reportedErrors(env.metadata, undefined))
         throw inconclusive('invalid list response');
-      const step = walk.advance(page, rows.length, pageSize, env.metadata?.pagination);
-      if (step !== 'last' && step !== 'short_terminal' && step !== 'more')
-        throw inconclusive('inconsistent pagination');
+      // Pagination establishes completeness only when the requested row is absent.
       for (const row of rows) {
         const candidate = recordId(row[key]);
         if (!candidate || seen.has(candidate))
@@ -161,6 +179,9 @@ export async function lookupRecord(input: Lookup): Promise<Record<string, unknow
         if (candidate === id) return { ...row, [key]: candidate };
         seen.add(candidate);
       }
+      const step = walk.advance(page, rows.length, pageSize, env.metadata?.pagination);
+      if (step !== 'last' && step !== 'short_terminal' && step !== 'more')
+        throw inconclusive('inconsistent pagination');
       if (step !== 'more') return;
     }
   }

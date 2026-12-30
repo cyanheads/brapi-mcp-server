@@ -177,7 +177,7 @@ export const brapiGetImage = tool('brapi_get_image', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_get_image.',
       retryable: false,
@@ -360,7 +360,6 @@ async function fetchOne(
   profile: CapabilityProfile,
 ): Promise<FetchResult> {
   try {
-    const id = encodeURIComponent(imageDbId);
     const rawMetadata = await lookupRecord({
       client,
       connection,
@@ -388,7 +387,7 @@ async function fetchOne(
       client,
       connection,
       ctx,
-      imageDbId: id,
+      imageDbId: encodeURIComponent(metadata.imageDbId),
       hasImageContent,
       imageUrl: typeof metadata.imageURL === 'string' ? metadata.imageURL : undefined,
     });

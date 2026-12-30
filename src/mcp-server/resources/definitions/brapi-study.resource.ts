@@ -9,7 +9,10 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { brapiGetStudy } from '@/mcp-server/tools/definitions/brapi-get-study.tool.js';
-import { RECORD_LOOKUP_INCONCLUSIVE } from '@/mcp-server/tools/shared/record-lookup.js';
+import {
+  RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
+} from '@/mcp-server/tools/shared/record-lookup.js';
 import {
   DISCOVERY_NOT_FOUND_ERROR,
   SERVICE_UNSUPPORTED_ERROR,
@@ -57,6 +60,7 @@ export const brapiStudyResource = resource('brapi://study/{studyDbId}', {
     },
     DISCOVERY_NOT_FOUND_ERROR,
     RECORD_LOOKUP_INCONCLUSIVE,
+    UPSTREAM_ERROR_STATUS,
     SERVICE_UNSUPPORTED_ERROR,
     {
       reason: 'capability_discovery_unavailable',
@@ -104,7 +108,7 @@ export const brapiStudyResource = resource('brapi://study/{studyDbId}', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      when: 'The default alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,

@@ -16,6 +16,7 @@ import { requireRegisteredConnection } from '@/mcp-server/tools/shared/find-help
 import {
   lookupRecord,
   RECORD_LOOKUP_INCONCLUSIVE,
+  UPSTREAM_ERROR_STATUS,
 } from '@/mcp-server/tools/shared/record-lookup.js';
 import { getBrapiClient } from '@/services/brapi-client/index.js';
 import { DISCOVERY_NOT_FOUND_ERROR } from '@/services/capability-registry/capability-registry.js';
@@ -63,6 +64,7 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
     },
     DISCOVERY_NOT_FOUND_ERROR,
     RECORD_LOOKUP_INCONCLUSIVE,
+    UPSTREAM_ERROR_STATUS,
     {
       reason: 'capability_discovery_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -109,7 +111,7 @@ export const brapiVariableResource = resource('brapi://variable/{observationVari
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for the default alias, or one that a header cannot carry',
+      when: 'The default alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for the default alias, then read this resource again.',
       retryable: false,
