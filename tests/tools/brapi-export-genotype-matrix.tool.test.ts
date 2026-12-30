@@ -139,6 +139,64 @@ describe('brapi_export_genotype_matrix tool', () => {
     return { result, structured: result.structuredContent as Record<string, unknown>, text };
   }
 
+  it('fails a first-page error without staging an empty matrix', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockResolvedValueOnce(
+      jsonResponse({
+        metadata: { status: [{ messageType: 'ERROR', message: 'Locked' }] },
+        result: null,
+      }),
+    );
+    const { structured, text } = await run(ctx, 'matrix-json');
+    expect(structured).toMatchObject({
+      error: { data: { reason: 'upstream_error_status', upstreamMessage: 'Locked' } },
+    });
+    expect(text).toContain('Locked');
+    expect(text).toContain('check access');
+    expect(text).not.toContain('Staged dataframe');
+  });
+
+  it('distinguishes an interrupted empty matrix from a completed empty search', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockResolvedValueOnce(jsonResponse(envelope(null)));
+    const { structured, text } = await run(ctx, 'matrix-json');
+    expect(structured).toMatchObject({
+      dataframe: { truncated: true, rowCount: 0 },
+      notice: expect.stringMatching(/before the pull stopped.*Staged dataframe/),
+    });
+    expect(text).not.toContain('No calls matched');
+    expect(text).toContain('brapi_dataframe_query');
+  });
+
+  it.each(['variants', 'callsets', 'samples'])(
+    'keeps a matrix when %s reports an error with no list',
+    async (noun) => {
+      const ctx = await connect(fetcher, [
+        'search/calls',
+        'search/samples',
+        { service: 'callsets', methods: ['GET'] },
+        { service: 'variants', methods: ['GET'] },
+      ]);
+      fetcher.mockImplementation(async (url) => {
+        const path = pathnameOf(url);
+        if (path.endsWith('/search/calls')) return jsonResponse(envelope({ data: [call()] }));
+        if (path.endsWith(`/${noun}`))
+          return jsonResponse({
+            metadata: { status: [{ messageType: 'ERROR', message: 'Server offline' }] },
+            result: null,
+          });
+        if (path.endsWith('/callsets'))
+          return jsonResponse(envelope({ data: [{ callSetDbId: 'cs-1', sampleDbId: 's' }] }));
+        return jsonResponse(envelope({ data: [] }));
+      });
+      const { structured, text } = await run(ctx, 'vcf-lite');
+      expect(structured.rowCount).toBe(1);
+      expect(structured.warnings).toContainEqual(expect.stringContaining('Server offline'));
+      expect(text).toContain('Server offline');
+      expect(text).not.toContain('not listed by GET');
+    },
+  );
+
   it.each(['sync', 'async'])('keeps variant-set scope on %s search-only metadata', async (mode) => {
     const ctx = await connect(fetcher, ['search/calls', 'search/variants']);
     const bodies: unknown[] = [];

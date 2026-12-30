@@ -24,15 +24,22 @@ import {
   callKey,
   extractListRows,
   findPageWalk,
+  noteOnce,
+  pageFailure,
   pageWarning,
+  readList,
   stableStringify,
 } from './find-helpers.js';
 import { PageWalk, paginationBound } from './pagination.js';
 
 const PAGE_SIZE = 10_000;
 
-export const NO_MATCHING_CALLS_NOTICE =
-  'No calls matched the requested filters. The variant set or filter combination may not match any data on this server — broaden the scope (variantSetDbId, variantDbIds, germplasmDbIds) or verify the IDs.';
+/** Only a completed pull can establish that the requested scope is empty. */
+export function emptyCallsNotice(incomplete: boolean): string {
+  return incomplete
+    ? 'No matching calls were verified before the pull stopped. See warnings.'
+    : 'No calls matched the requested filters. The variant set or filter combination may not match any data on this server — broaden the scope (variantSetDbId, variantDbIds, germplasmDbIds) or verify the IDs.';
+}
 
 const GenotypeSchema = z
   .object({
@@ -201,7 +208,6 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
 
   const body = scope ? { ...input.body, callSetDbIds: [...scope.keys()] } : input.body;
   const fetchPage = genotypeSearchPages(input, 'calls', body, PAGE_SIZE);
-  let envelope = await fetchPage(0);
   const callFormatting: CallFormatting = {};
   const advance = findPageWalk('calls', new PageWalk(), PAGE_SIZE);
   let upstreamTotalCount: number | undefined;
@@ -210,6 +216,26 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
     if (input.ctx.signal.aborted) {
       throw requestCancelled('Genotype-call pull cancelled by the caller.');
     }
+    let envelope: Awaited<ReturnType<typeof fetchPage>>;
+    try {
+      envelope = await fetchPage(page);
+      if (input.ctx.signal.aborted)
+        throw requestCancelled('Genotype-call pull cancelled by the caller.');
+      const { note, rows: listed } = readList(envelope, input.connection, '/search/calls');
+      noteOnce(input.warnings, note);
+      if (note && listed.length === 0) {
+        stopReason = `page ${page} reported an error without any calls`;
+        break;
+      }
+    } catch (err) {
+      if (page === 0 || input.ctx.signal.aborted) throw err;
+      if (isCallDeadline(err)) stopReason = `${deadlineLabel} ran out during page ${page}`;
+      else if (err instanceof McpError && err.data?.reason === 'upstream_error_status')
+        stopReason = pageFailure(page, err);
+      else throw err;
+      break;
+    }
+    // List readers accept a missing payload as empty. A calls walk needs a real row list.
     const data = extractListRows<WireCallRow>(envelope.result);
     if (!data) {
       stopReason = `page ${page} did not return a list of calls`;
@@ -240,13 +266,6 @@ export async function collectCalls(input: CollectCallsInput): Promise<CollectCal
     if (step === 'last') break;
     if (Date.now() >= callDeadlineAt(input.ctx, callDeadlineMs)) {
       stopReason = `${deadlineLabel} ran out before page ${page + 1}`;
-      break;
-    }
-    try {
-      envelope = await fetchPage(page + 1);
-    } catch (err) {
-      if (input.ctx.signal.aborted || !isCallDeadline(err)) throw err;
-      stopReason = `${deadlineLabel} ran out during page ${page + 1}`;
       break;
     }
   }

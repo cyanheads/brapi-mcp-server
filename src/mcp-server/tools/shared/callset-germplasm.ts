@@ -19,8 +19,10 @@ import {
   type BrapiListResult,
   buildRequestOptions,
   companionRequestOptions,
-  extractRows,
   firstRowKey,
+  noteOnce,
+  pageFailure,
+  readList,
 } from './find-helpers.js';
 import { paginationBound } from './pagination.js';
 
@@ -40,7 +42,7 @@ interface ResolveCallSetGermplasmArgs {
 
 interface CallSetGermplasm {
   germplasmByCallSet: Map<string, string>;
-  /** At most one: how many rows stayed unresolved, and why. */
+  /** Server notices and the number of rows left unresolved. */
   warnings: string[];
 }
 
@@ -90,10 +92,11 @@ export async function resolveCallSetGermplasm(
   } else if (needed.size > 0) {
     let walkStopped = false;
     const walkEndsAt = Date.now() + config.companionTimeoutMs;
+    let page = 0;
     try {
       let previousFirstRow: string | undefined;
       let scanned = 0;
-      for (let page = 0; listed.size < needed.size; page++) {
+      for (; listed.size < needed.size; page++) {
         if (scanned >= MAX_CALLSET_LOOKUP_ROWS) {
           gaps.push(
             `the GET /callsets scan stopped at its ${MAX_CALLSET_LOOKUP_ROWS.toLocaleString('en-US')}-row cap`,
@@ -117,9 +120,13 @@ export async function resolveCallSetGermplasm(
           }),
           deadlineMs: walkRemainingMs,
         });
-        const rows = extractRows<Record<string, unknown>>(envelope.result).map(
-          (row) => dialect.normalizeRow?.('callsets', row) ?? row,
-        );
+        const list = readList(envelope, connection, 'GET /callsets');
+        noteOnce(warnings, list.note);
+        if (list.note) {
+          walkStopped = true;
+          noteOnce(gaps, 'GET /callsets reported an error');
+        }
+        const rows = list.rows.map((row) => dialect.normalizeRow?.('callsets', row) ?? row);
         if (rows.length === 0) break;
         const firstRow = firstRowKey(rows);
         if (firstRow === previousFirstRow) {
@@ -141,9 +148,9 @@ export async function resolveCallSetGermplasm(
         const totalPages = paginationBound(envelope.metadata?.pagination?.totalPages);
         if (totalPages === undefined ? rows.length < pageSize : page + 1 >= totalPages) break;
       }
-    } catch {
+    } catch (error) {
       if (ctx.signal.aborted) throw cancelled();
-      gaps.push('the GET /callsets lookup failed or timed out');
+      gaps.push(`GET /callsets ${pageFailure(page, error)}`);
       walkStopped = true;
     }
     const unlisted = needed.size - listed.size;
@@ -199,15 +206,21 @@ export async function resolveCallSetGermplasm(
                   ctx,
                   buildRequestOptions(connection, { page: 0, pageSize }, companion()),
                 );
-          for (const row of extractRows<Record<string, unknown>>(envelope.result)) {
+          const list = readList(envelope, connection, 'POST /search/samples');
+          noteOnce(warnings, list.note);
+          if (list.note && !searchFailed) {
+            gaps.push('POST /search/samples reported an error');
+            searchFailed = true;
+          }
+          for (const row of list.rows) {
             const sampleDbId = asString(row.sampleDbId);
             const germplasmDbId = asString(row.germplasmDbId);
             if (sampleDbId && germplasmDbId) germplasmBySample.set(sampleDbId, germplasmDbId);
           }
         }
-      } catch {
+      } catch (error) {
         if (ctx.signal.aborted) throw cancelled();
-        gaps.push('the POST /search/samples lookup failed or timed out');
+        gaps.push(`POST /search/samples ${pageFailure(0, error)}`);
         searchFailed = true;
       }
       let missing = 0;

@@ -191,6 +191,77 @@ describe('brapi_find_genotype_calls inline budget (#66)', () => {
   /** ~5 KB per call: four fit the 24,000-byte budget. */
   const wide = { genotype: { values: ['A', 'G'], depth: 'd'.repeat(4_800) } };
 
+  const locked = {
+    metadata: { status: [{ messageType: 'ERROR', message: 'Variant set is locked' }] },
+    result: null,
+  };
+
+  it.each(['sync', 'async'])('fails a %s first page with ERROR and no list', async (mode) => {
+    const ctx = await connect(fetcher);
+    if (mode === 'async')
+      fetcher.mockResolvedValueOnce(jsonResponse(envelope({ searchResultsDbId: 'job' }), 202));
+    fetcher.mockResolvedValueOnce(jsonResponse(locked));
+    const { result, structured, text } = await run(ctx, { variantSetDbIds: ['vset-1'] });
+    expect(result.isError).toBe(true);
+    expect(structured).toMatchObject({
+      error: {
+        data: {
+          reason: 'upstream_error_status',
+          upstreamMessage: 'Variant set is locked',
+          recovery: { hint: expect.stringContaining('check access') },
+        },
+      },
+    });
+    expect(text).toContain('Variant set is locked');
+    expect(text).toContain('check access');
+    expect(fetcher).toHaveBeenCalledTimes(mode === 'async' ? 2 : 1);
+  });
+
+  it('keeps both lists, warns once for their shared status and identifies the failed poll', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockResolvedValueOnce(jsonResponse(envelope({ searchResultsDbId: 'job' }), 202));
+    for (const page of [0, 1]) {
+      fetcher.mockResolvedValueOnce(
+        jsonResponse({
+          metadata: {
+            status: [{ messageType: 'error', message: 'Partial list' }],
+            pagination: { currentPage: page, pageSize: 1, totalCount: 3 },
+          },
+          result: { data: [call({ variantDbId: `v${page}` })] },
+        }),
+      );
+    }
+    fetcher.mockResolvedValueOnce(jsonResponse(locked));
+    const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1', loadLimit: 1 });
+    expect(structured).toMatchObject({
+      hasMore: true,
+      dataframe: { truncated: true, rowCount: 2 },
+      warnings: [
+        expect.stringContaining('Partial list'),
+        expect.stringMatching(/page 2.*Variant set is locked/),
+      ],
+    });
+    expect(text.match(/Partial list/g)).toHaveLength(1);
+    expect(text).toMatch(/page 2.*Variant set is locked/);
+  });
+
+  it('does not infer absence from a reported error with an empty list', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockResolvedValueOnce(jsonResponse({ ...locked, result: { data: [] } }));
+    const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+    expect(structured.warnings).toContainEqual(expect.stringContaining('Variant set is locked'));
+    expect(text).not.toContain('No calls matched');
+  });
+
+  it('keeps the warning for a malformed page without a reported error', async () => {
+    const ctx = await connect(fetcher);
+    fetcher.mockResolvedValueOnce(jsonResponse(envelope(null)));
+    const { structured, text } = await run(ctx, { variantSetDbId: 'vset-1' });
+    expect(structured).toMatchObject({ results: [], hasMore: true });
+    expect(text).toContain('page 0 did not return a list of calls');
+    expect(text).not.toContain('No calls matched');
+  });
+
   it('trims results[] to the byte budget, stages every collected call, and keeps truncated for the pull cap', async () => {
     const ctx = await connect(fetcher);
     serve(calls(8, wide));

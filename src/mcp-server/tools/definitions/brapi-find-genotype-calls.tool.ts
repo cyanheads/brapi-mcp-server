@@ -50,7 +50,7 @@ import {
   buildCallsSearchBody,
   CallRowSchema,
   collectCalls,
-  NO_MATCHING_CALLS_NOTICE,
+  emptyCallsNotice,
   toFinderCallRow,
 } from '../shared/genotype-calls.js';
 import {
@@ -122,6 +122,14 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
     'Pull genotype calls for a call set × variant set. Filter to bound cost — at minimum, set one of `variantSetDbId`, `variantSetDbIds`, `germplasmDbIds`, `callSetDbIds`, or `variantDbIds`. The upstream pull is capped by deployment policy; when the pull is truncated, narrow the filters. results[] holds the leading calls up to `loadLimit` and a 24,000-byte budget; when it holds fewer than were collected, every collected call is materialized as a dataframe — read it with brapi_dataframe_describe and brapi_dataframe_query (SQL) instead of paging row-by-row.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
+    {
+      reason: 'upstream_error_status',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The first calls page reported an error without a list of calls.',
+      recovery:
+        'Read the message from the server, then change the filters or check access before retrying.',
+      thrownBy: 'service',
+    },
     {
       reason: 'upstream_not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -211,7 +219,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_find_genotype_calls.',
       retryable: false,
@@ -459,11 +467,7 @@ export const brapiFindGenotypeCalls = tool('brapi_find_genotype_calls', {
       warnings,
     });
     if (collected.rows.length === 0)
-      ctx.enrich.notice(
-        stoppedEarly || collected.truncated
-          ? 'No matching calls were verified before the pull stopped. See warnings.'
-          : NO_MATCHING_CALLS_NOTICE,
-      );
+      ctx.enrich.notice(emptyCallsNotice(stoppedEarly || collected.truncated));
     /**
      * The output's own `truncated` means the pull cap fired, so the inline cut is
      * disclosed through shown / cap and the notice, not ctx.enrich.truncated.

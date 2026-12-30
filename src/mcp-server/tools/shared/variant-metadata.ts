@@ -16,10 +16,14 @@ import type { CapabilityProfile } from '@/services/capability-registry/types.js'
 import type { RegisteredServer } from '@/services/server-registry/index.js';
 import {
   asString,
+  type BrapiListResult,
   buildRequestOptions,
   extractListRows,
   findPageWalk,
+  noteOnce,
+  pageFailure,
   pageWarning,
+  readList,
 } from './find-helpers.js';
 import { genotypeSearchPages } from './genotype-calls.js';
 import { PageWalk } from './pagination.js';
@@ -60,6 +64,7 @@ export async function collectVariantMetadata(
 ): Promise<Map<string, VariantMeta>> {
   const { client, connection, dialect, variantSetDbId, neededIds, ctx, warnings } = args;
   const meta = new Map<string, VariantMeta>();
+  let page = 0;
   try {
     const body = { variantSetDbIds: [variantSetDbId] };
     const adapted = dialect.adaptGetFilters('variants', body);
@@ -78,7 +83,7 @@ export async function collectVariantMetadata(
 
     const advance = findPageWalk('variants', new PageWalk(), VARIANT_METADATA_PAGE_SIZE);
     let scanned = 0;
-    for (let page = 0; meta.size < neededIds.size; page++) {
+    for (; meta.size < neededIds.size; page++) {
       if (ctx.signal.aborted)
         throw requestCancelled('Genotype matrix export cancelled by the caller.');
       if (scanned >= MAX_VARIANT_METADATA_ROWS) {
@@ -91,7 +96,7 @@ export async function collectVariantMetadata(
       }
       const envelope = search
         ? await search(page)
-        : await client.get(
+        : await client.get<BrapiListResult<Record<string, unknown>>>(
             connection.baseUrl,
             '/variants',
             ctx,
@@ -104,9 +109,10 @@ export async function collectVariantMetadata(
               page,
             }),
           );
-      const rows = extractListRows(envelope.result);
       if (ctx.signal.aborted)
         throw requestCancelled('Genotype matrix export cancelled by the caller.');
+      noteOnce(warnings, readList(envelope, connection, '/variants').note);
+      const rows = extractListRows(envelope.result);
       if (!rows) {
         warnings.push(
           `Variant metadata scan stopped at page ${page} because the server did not return a list of variants. Uncovered variants use placeholders.`,
@@ -136,7 +142,7 @@ export async function collectVariantMetadata(
     if (ctx.signal.aborted || (err instanceof Error && err.name === 'AbortError'))
       throw requestCancelled('Genotype matrix export cancelled by the caller.');
     warnings.push(
-      'Variant metadata could not be fully retrieved. Coordinates and allele labels use fallbacks where metadata is missing.',
+      `Variant metadata could not be fully retrieved: ${pageFailure(page, err)}. Coordinates and allele labels use fallbacks where metadata is missing.`,
     );
   }
   return meta;

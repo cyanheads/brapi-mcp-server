@@ -64,11 +64,7 @@ import {
   stagedDataframeNotice,
   toDataframeHandle,
 } from '../shared/find-helpers.js';
-import {
-  buildCallsSearchBody,
-  collectCalls,
-  NO_MATCHING_CALLS_NOTICE,
-} from '../shared/genotype-calls.js';
+import { buildCallsSearchBody, collectCalls, emptyCallsNotice } from '../shared/genotype-calls.js';
 import {
   GERMPLASM_SCOPE_UNAVAILABLE,
   resolveGenotypeGermplasmScope,
@@ -152,6 +148,14 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
     "Pull genotype calls for a variant set and pivot them into a call set × variant matrix. Each row is one call set (one sample's calls), led by callSetDbId, callSetName, and germplasmDbId — the germplasm resolved through the call set's sample, null when unresolved. Join to brapi_build_phenotype_matrix on germplasmDbId; a germplasm with several call sets joins once per call set. `variantDbIds` restricts the pull to chosen variants, such as a region's from brapi_find_variants. `matrix-json` registers a wide canvas dataframe; `vcf-lite` adds VCF-subset text in `vcf`; `plink` adds .ped/.map text in `ped`/`map`. Text formats pull /variants metadata and convert zero-based BrAPI start to one-based positions; missing/invalid positions use `.`/`0`. Read the dataframe with brapi_dataframe_describe and brapi_dataframe_query (SQL). `variantColumnLegend` maps SQL-safe columns to original variant IDs.",
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
+    {
+      reason: 'upstream_error_status',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The first calls page reported an error without a list of calls.',
+      recovery:
+        'Read the message from the server, then change the filters or check access before retrying.',
+      thrownBy: 'service',
+    },
     {
       reason: 'upstream_not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -241,7 +245,7 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
     {
       reason: 'alias_login_invalid',
       code: JsonRpcErrorCode.ConfigurationError,
-      when: 'More than one login is configured on the server for this alias, or one that a header cannot carry',
+      when: 'This alias has an incomplete login, multiple logins or credentials that cannot be sent in a header',
       recovery:
         'Ask the operator to keep one valid login for this alias, then retry brapi_export_genotype_matrix.',
       retryable: false,
@@ -536,7 +540,9 @@ export const brapiExportGenotypeMatrix = tool('brapi_export_genotype_matrix', {
     const dataframeHandle = toDataframeHandle(dfResult);
     const stagedNotice = stagedDataframeNotice([dataframeHandle]);
     ctx.enrich.notice(
-      matrix.matrixRows.length === 0 ? `${NO_MATCHING_CALLS_NOTICE} ${stagedNotice}` : stagedNotice,
+      matrix.matrixRows.length === 0
+        ? `${emptyCallsNotice(incomplete)} ${stagedNotice}`
+        : stagedNotice,
     );
 
     const result: Output = {
