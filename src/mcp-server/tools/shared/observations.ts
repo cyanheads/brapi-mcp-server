@@ -910,10 +910,14 @@ function observationList(key: string, value: unknown) {
   return;
 }
 
-type MatchObservation = (observation: NormObs, row: RawObservationRow) => boolean;
+type MatchObservation = (
+  observation: NormObs,
+  row: RawObservationRow,
+  parentUnitId?: unknown,
+) => boolean;
 
 /** A season name or year can label a long row but does not establish its ID. */
-function observationField(field: string, o: NormObs, row: RawObservationRow) {
+function observationField(field: string, row: RawObservationRow, parentUnitId: unknown) {
   if (field === 'seasonDbId') {
     const season = row.season;
     if (season && typeof season === 'object' && 'seasonDbId' in season) {
@@ -922,7 +926,8 @@ function observationField(field: string, o: NormObs, row: RawObservationRow) {
     }
     return row.seasonDbId;
   }
-  if (field === 'observationUnitDbId') return o.observationUnitDbId;
+  // The long-row projection omits numeric IDs. Filter on the wire value, including zero.
+  if (field === 'observationUnitDbId') return designValue(parentUnitId) ?? row[field];
   if (field === 'observationUnitLevelName') return row.observationLevel ?? row[field];
   return row[field];
 }
@@ -953,7 +958,7 @@ function matcher(
       });
     }
   }
-  return (o, row) => {
+  return (o, row, parentUnitId) => {
     if (
       o.studyDbId !== studyDbId ||
       (germplasm && !germplasm.has(o.germplasmDbId)) ||
@@ -961,7 +966,7 @@ function matcher(
     )
       return false;
     for (const { key, field, values } of lists) {
-      const value = observationField(field, o, row);
+      const value = observationField(field, row, parentUnitId);
       if ((typeof value !== 'string' && typeof value !== 'number') || !String(value).trim()) {
         noteOnce(
           warnings,
@@ -1176,7 +1181,7 @@ function extractEmbeddedObservations(
         value: String(val),
         ...(season ? { season } : {}),
       };
-      if (!keep(norm, r) || repeatedObservation(seen, norm)) continue;
+      if (!keep(norm, r, unit.observationUnitDbId) || repeatedObservation(seen, norm)) continue;
       observations.push(norm);
       rawRows.push(r);
     }

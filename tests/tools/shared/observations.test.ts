@@ -31,6 +31,7 @@ import { BrapiClient, CALL_DEADLINE_MS } from '@/services/brapi-client/index.js'
 import {
   type BrapiDialect,
   brapiTestDialect,
+  breedbaseDialect,
   specDialect,
 } from '@/services/brapi-dialect/index.js';
 import type { RegisteredServer } from '@/services/server-registry/index.js';
@@ -308,6 +309,41 @@ describe('pullStudyObservations', () => {
   });
 
   describe('/observations page walk', () => {
+    it.each(['direct', 'embedded', 'sgn', 'germplasm'])(
+      'checks numeric unit IDs before counting %s matches',
+      async (route) => {
+        const ids = [1, 0, '3', '4', null, undefined, ''];
+        const rows = ids.map((observationUnitDbId, i) => ({
+          ...row(i, 'g1'),
+          observationUnitDbId,
+        }));
+        upstream((url) => {
+          if (url.pathname.endsWith('/observationunits')) {
+            if (route === 'germplasm') return pageOf(url, [{ germplasmDbId: 'g1' }]);
+            return pageOf(
+              url,
+              ids.map((observationUnitDbId, i) => ({
+                studyDbId: 's1',
+                germplasmDbId: 'g1',
+                observationUnitDbId,
+                observations: [row(i, 'g1')],
+              })),
+            );
+          }
+          return route === 'direct' || url.searchParams.has('germplasmDbId')
+            ? pageOf(url, rows)
+            : emptyPage();
+        });
+        const args = studyArgs({
+          dialect: route === 'sgn' ? breedbaseDialect : specDialect,
+          input: { extraFilters: { observationUnitDbIds: ['0', '3'] } },
+        });
+        const result = await pullStudyObservations(args);
+        expect(result?.observations.map((o) => o.value)).toEqual(['1', '2', '4', '5', '6']);
+        expect(args.warnings.filter((w) => w.includes('Could not verify'))).toHaveLength(1);
+      },
+    );
+
     it('does not mistake a projected season label for an ID', async () => {
       upstream((url) =>
         pageOf(url, [
